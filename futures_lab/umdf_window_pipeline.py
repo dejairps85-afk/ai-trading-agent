@@ -1,5 +1,6 @@
 """Offline research window assembly from externally timestamped observations."""
 from .umdf_windows import close_window
+from copy import deepcopy
 
 def build_windows(records, books, *, window_ns, max_book_age_ns, max_records=100000, **options):
     if any(type(v) is not int or v<=0 for v in (window_ns,max_records)):
@@ -24,7 +25,7 @@ def build_windows(records, books, *, window_ns, max_book_age_ns, max_records=100
         key=(stamp//window_ns*window_ns,symbol,sid)
         if key in snapshots and stamp<=snapshots[key][0]:
             raise ValueError("Unordered snapshots")
-        snapshots[key]=(stamp,book)
+        snapshots[key]=(stamp,deepcopy(book))
     result=[]
     for key in sorted(groups):
         start,symbol,sid=key
