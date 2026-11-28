@@ -18,3 +18,12 @@ class WindowPipelineTests(unittest.TestCase):
     def test_wrong_instrument(self):
         with self.assertRaises(ValueError):
             build_windows(self.records(),[(7,"WINZ26",2,object())],window_ns=10,max_book_age_ns=3)
+
+    def test_snapshot_is_independent(self):
+        book={"bid":100}
+        def snapshots():
+            yield 7,"WINZ26",1,book
+            book["bid"]=200
+        with patch("futures_lab.umdf_window_pipeline.close_window",return_value="window") as close:
+            build_windows(self.records(),snapshots(),window_ns=10,max_book_age_ns=3)
+            self.assertEqual(close.call_args.args[5]["bid"],100)
