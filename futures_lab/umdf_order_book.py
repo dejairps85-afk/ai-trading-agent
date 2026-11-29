@@ -45,6 +45,7 @@ class OrderBook:
         if not self.valid:
             raise RuntimeError("Snapshot required")
         pending=self._orders.copy()
+        changes={side:dict(added=0,removed=0,increased=0,decreased=0,repriced_out=0,repriced_in=0) for side in ('buy','sell')}
         try:
             for action,order in updates:
                 if action=="delete" and isinstance(order,DeleteOrder):
@@ -53,15 +54,26 @@ class OrderBook:
                     previous=pending.get(order.order_id)
                     if previous is None or previous.side!=order.side:
                         raise ValueError("Unknown order or side mismatch")
+                    changes[previous.side]['removed']+=previous.quantity
                     del pending[order.order_id]
                     continue
                 self._validate(order)
                 exists=order.order_id in pending
                 if action=="add" and not exists:
+                    changes[order.side]["added"]+=order.quantity
                     pending[order.order_id]=order
                 elif action=="change" and exists and pending[order.order_id].side==order.side:
+                    previous=pending[order.order_id]
+                    if previous.ticks!=order.ticks:
+                        changes[order.side]["repriced_out"]+=previous.quantity
+                        changes[order.side]["repriced_in"]+=order.quantity
+                    else:
+                        delta=order.quantity-previous.quantity
+                        changes[order.side]["increased"]+=max(delta,0)
+                        changes[order.side]["decreased"]+=max(-delta,0)
                     pending[order.order_id]=order
                 elif action=="delete" and exists and pending[order.order_id]==order:
+                    changes[order.side]["removed"]+=order.quantity
                     del pending[order.order_id]
                 else:
                     raise ValueError("Invalid order transition")
@@ -71,6 +83,7 @@ class OrderBook:
             self.valid=False
             raise
         self._orders=pending
+        return dict(changes=changes,execution_attribution_verified=False,mode='PAPER_ONLY',training_approved=False)
 
     def levels(self,side):
         if not self.valid:
