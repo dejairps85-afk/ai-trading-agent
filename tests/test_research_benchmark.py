@@ -10,7 +10,7 @@ class BenchmarkTests(unittest.TestCase):
         return [self.sample(-10,-1,0),self.sample(-8,-1,2),self.sample(8,1,4),self.sample(10,1,6)]
     def test_comparison(self):
         r=benchmark(self.train(),[self.sample(-9,-1,10),self.sample(9,1,12)])
-        self.assertEqual(set(r["scores"]),{"majority","centroid","logistic"})
+        self.assertEqual(set(r["scores"]),{"majority","centroid","logistic","forest"})
         self.assertEqual(r["scores"]["logistic"]["accuracy"],1)
         self.assertEqual(r["scores"]["centroid"]["accuracy"],1)
         self.assertFalse(r["final_test_used"])
@@ -24,3 +24,8 @@ class BenchmarkTests(unittest.TestCase):
     def test_invalid_horizon(self):
         with self.assertRaises(ValueError):
             benchmark(self.train(),[replace(self.sample(9,1,10),label_end_ns=9)])
+
+    def test_forest_metrics(self):
+        r=benchmark(self.train(),[self.sample(-9,-1,10),self.sample(9,1,12)])
+        self.assertEqual(sum(map(sum,r["scores"]["forest"]["confusion"])),2)
+        self.assertFalse(r["scores"]["forest"]["training_approved"])
