@@ -3,6 +3,7 @@ from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
 from .umdf_trade_candidate import extract_candidates
+from .research_exploratory import describe_candidates
 
 class SelectedTrades:
     def __init__(self, security_id, symbol, *, tick_size, max_trades=100000):
@@ -62,7 +63,8 @@ class SelectedTrades:
         quantity=sum(t.quantity for t in self.trades.values())
         weighted=sum(t.ticks*t.quantity for t in self.trades.values())
         vwap=Fraction(weighted,quantity)*Fraction(self.tick_size) if quantity else None
-        return dict(vwap_points=str(vwap) if vwap is not None else None,symbol=self.symbol,security_id=self.security_id,
+        return dict(exploratory=describe_candidates(self.trades.values()) if quantity else None,
+                    vwap_points=str(vwap) if vwap is not None else None,symbol=self.symbol,security_id=self.security_id,
                     candidates=len(self.trades),quantity=quantity,
                     min_ticks=min((t.ticks for t in self.trades.values()),default=None),
                     max_ticks=max((t.ticks for t in self.trades.values()),default=None),
