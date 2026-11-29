@@ -26,6 +26,7 @@ class SelectedTrades:
         self.side_field_overflow=Counter()
         self.book_actions=Counter()
         self.book_field_presence={}
+        self.book_action_fields={}
         self.definition_seen=False
         self.valid=True
 
@@ -54,6 +55,7 @@ class SelectedTrades:
                 action=e.get("MDUpdateAction")
                 code=str(action) if type(action) is int and 0<=action<=255 else "unknown"
                 self.book_actions[(kind,code)]+=1
+                self.book_action_fields.setdefault((kind,code),Counter()).update(k for k,v in e.items() if v is not None)
                 self.book_field_presence.setdefault(kind,Counter()).update(k for k,v in e.items() if v is not None)
             if e.get("SecurityID")!=self.security_id or e.get("MDEntryType")!="2":
                 continue
@@ -95,6 +97,7 @@ class SelectedTrades:
         vwap=Fraction(weighted,quantity)*Fraction(self.tick_size) if quantity else None
         return dict(book_evidence=dict(actions={kind:{code:n for (k,code),n in sorted(self.book_actions.items()) if k==kind} for kind in ('0','1')},
                         field_presence={k:dict(sorted(v.items())) for k,v in sorted(self.book_field_presence.items())},
+                        fields_by_action={kind:{code:dict(sorted(fields.items())) for (k,code),fields in sorted(self.book_action_fields.items()) if k==kind} for kind in ('0','1')},
                         book_reconstructed=False,semantics_verified=False),
                     trade_field_presence=dict(sorted(self.trade_field_presence.items())),
                     side_field_values={k:dict(v) for k,v in sorted(self.side_field_values.items())},
