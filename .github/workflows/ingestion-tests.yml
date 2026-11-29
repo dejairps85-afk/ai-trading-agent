@@ -23,7 +23,8 @@ jobs:
         run: |
           python -m futures_lab.research_model_profile > model-profile.json
           python -m futures_lab.research_speed_benchmark > quote-profile.json
-          cat model-profile.json quote-profile.json
+          python -m futures_lab.research_scaling > scaling-profile.json
+          cat model-profile.json quote-profile.json scaling-profile.json
       - name: Retain performance reports
         uses: actions/upload-artifact@v4
         with:
@@ -31,4 +32,5 @@ jobs:
           path: |
             model-profile.json
             quote-profile.json
+            scaling-profile.json
           retention-days: 7
