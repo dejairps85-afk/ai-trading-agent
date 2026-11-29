@@ -8,11 +8,11 @@ from .research_ensemble import fit_ensemble
 from .research_selective import selective_metrics
 from .research_baseline import classification_metrics
 
-def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70, walk_forward=False):
+def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70, walk_forward=False, feature_set='original'):
     if type(walk_forward) is not bool:
         raise TypeError('Invalid walk-forward option')
     rows=tuple(islice(trades,100001))
-    events=event_samples(rows,window=window,threshold_ticks=threshold_ticks)
+    events=event_samples(rows,window=window,threshold_ticks=threshold_ticks,feature_set=feature_set)
     split=split_events(events["samples"],train_percent=train_percent)
     def adapt(part):
         # Legacy benchmark names are positional indices here, never nanoseconds.
@@ -35,8 +35,8 @@ def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70, w
         for s in validation))
     if walk_forward:
         from .research_event_walk import walk_events
-        result['walk_forward']=walk_events(rows,window=window,threshold_ticks=threshold_ticks)
+        result['walk_forward']=walk_events(rows,window=window,threshold_ticks=threshold_ticks,feature_set=feature_set)
     return dict(result,feature_names=events["feature_names"],
         purged=split["purged"],window=window,threshold_ticks=threshold_ticks,
-        order_basis="capture_event_order",purpose="EXPLORATORY_ONLY",
+        order_basis="capture_event_order",feature_set=feature_set,purpose="EXPLORATORY_ONLY",
         provenance_verified=False,performance_evidence=False,training_approved=False)
