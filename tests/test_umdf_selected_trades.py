@@ -38,3 +38,12 @@ class SelectedTradesTests(unittest.TestCase):
             self.e.report()
         with self.assertRaisesRegex(ValueError,"Invalid extraction state"):
             self.e.ingest(4,158,{"MDEntries":[]})
+
+    def test_weighted_price(self):
+        self.e.ingest(1,156,{"RelatedSym":[{"SecurityID":42,"Symbol":"WINJ25"}]})
+        self.e.ingest(2,158,{"MDEntries":[self.row,dict(self.row,TradeID="008",MDEntryPx=Decimal(125010),MDEntrySize=7)]})
+        r=self.e.report()
+        self.assertEqual(r["quantity"],10)
+        self.assertEqual(r["price_quantity_ticks"],250014)
+        self.assertEqual(r["min_ticks"],25000)
+        self.assertEqual(r["max_ticks"],25002)
