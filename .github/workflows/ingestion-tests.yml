@@ -19,3 +19,16 @@ jobs:
         run: python -m pip install dpkt==1.9.8
       - name: Run regression suite
         run: python -m unittest discover -s tests -v
+      - name: Synthetic performance report
+        run: |
+          python -m futures_lab.research_model_profile > model-profile.json
+          python -m futures_lab.research_speed_benchmark > quote-profile.json
+          cat model-profile.json quote-profile.json
+      - name: Retain performance reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-performance
+          path: |
+            model-profile.json
+            quote-profile.json
+          retention-days: 7
