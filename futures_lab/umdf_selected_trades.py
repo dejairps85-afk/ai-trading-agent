@@ -1,0 +1,51 @@
+"""Offline diagnostic extraction for an explicitly selected instrument."""
+from decimal import Decimal
+from types import SimpleNamespace
+from .umdf_trade_candidate import extract_candidates
+
+class SelectedTrades:
+    def __init__(self, security_id, symbol, *, tick_size, max_trades=100000):
+        if type(security_id) is not int or security_id<=0:
+            raise ValueError("Invalid security ID")
+        if not isinstance(symbol,str) or symbol[:3] not in ("WIN","WDO"):
+            raise ValueError("Invalid symbol")
+        if not isinstance(tick_size,Decimal) or not tick_size.is_finite() or tick_size<=0:
+            raise ValueError("Invalid tick size")
+        if type(max_trades) is not int or not 0<max_trades<=100000:
+            raise ValueError("Invalid trade limit")
+        self.security_id=security_id
+        self.symbol=symbol
+        self.tick_size=tick_size
+        self.max_trades=max_trades
+        self.trades={}
+        self.definition_seen=False
+
+    def ingest(self, sequence, template_id, message):
+        if template_id==156:
+            for e in message["RelatedSym"]:
+                if e["SecurityID"]==self.security_id:
+                    if e["Symbol"]!=self.symbol:
+                        raise ValueError("Conflicting symbol")
+                    self.definition_seen=True
+        if template_id!=158:
+            return
+        rows=[]
+        for e in message["MDEntries"]:
+            if e.get("SecurityID")!=self.security_id or e.get("MDEntryType")!="2":
+                continue
+            if e.get("MDUpdateAction")!=0:
+                raise ValueError("Unsupported trade update")
+            rows.append(SimpleNamespace(fields=e,security_id=self.security_id,symbol=self.symbol))
+        batch=extract_candidates(rows,trade_type="2",new_action=0,tick_sizes={self.symbol[:3]:self.tick_size})
+        if len(self.trades)+len(batch)>self.max_trades:
+            raise ValueError("Trade capacity exceeded")
+        if any(t.trade_id in self.trades for t in batch):
+            raise ValueError("Repeated trade ID")
+        self.trades.update((t.trade_id,t) for t in batch)
+
+    def report(self):
+        if not self.definition_seen:
+            raise ValueError("Selected instrument definition absent")
+        return dict(symbol=self.symbol,security_id=self.security_id,
+                    candidates=len(self.trades),quantity=sum(t.quantity for t in self.trades.values()),
+                    mode="PAPER_ONLY",training_approved=False)
