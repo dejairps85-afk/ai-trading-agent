@@ -22,6 +22,8 @@ class SelectedTrades:
         self.max_trades=max_trades
         self.trades={}
         self.trade_field_presence=Counter()
+        self.side_field_values={}
+        self.side_field_overflow=Counter()
         self.definition_seen=False
         self.valid=True
 
@@ -58,6 +60,17 @@ class SelectedTrades:
         self.trades.update((t.trade_id,t) for t in batch)
         for row in rows:
             self.trade_field_presence.update(k for k,v in row.fields.items() if v is not None)
+            # Observe categorical values without assigning buy/sell semantics.
+            for key in ("AggressorSide","OrderSide","Side","TradeSide"):
+                value=row.fields.get(key)
+                if type(value) not in (str,int) or len(str(value))>32:
+                    continue
+                counts=self.side_field_values.setdefault(key,Counter())
+                token=f"{type(value).__name__}:{value}"
+                if token in counts or len(counts)<32:
+                    counts[token]+=1
+                else:
+                    self.side_field_overflow[key]+=1
 
     def experimental_benchmark(self, **options):
         from .research_event_benchmark import compare_events
@@ -73,6 +86,8 @@ class SelectedTrades:
         weighted=sum(t.ticks*t.quantity for t in self.trades.values())
         vwap=Fraction(weighted,quantity)*Fraction(self.tick_size) if quantity else None
         return dict(trade_field_presence=dict(sorted(self.trade_field_presence.items())),
+                    side_field_values={k:dict(v) for k,v in sorted(self.side_field_values.items())},
+                    side_field_overflow=dict(self.side_field_overflow),
                     side_mapping_verified=False,
                     exploratory=describe_candidates(self.trades.values()) if quantity else None,
                     vwap_points=str(vwap) if vwap is not None else None,symbol=self.symbol,security_id=self.security_id,
