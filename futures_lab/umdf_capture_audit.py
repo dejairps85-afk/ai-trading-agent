@@ -27,7 +27,9 @@ def udp_payloads(frames, *, source, destination, port, dpkt):
             yield bytes(udp.data)
 
 def audit_capture(capture_zip, template_zip, *, source, destination, port,
-                  max_frames=100000, template_member="templates-5.1.19.xml", on_decoded=None, internal_dates=False, instruments=False, trade_security_id=None, selected_trade_options=None):
+                  max_frames=100000, template_member="templates-5.1.19.xml", on_decoded=None, internal_dates=False, instruments=False, trade_security_id=None, selected_trade_options=None, experimental_options=None):
+    if experimental_options is not None and (selected_trade_options is None or not isinstance(experimental_options,dict)):
+        raise ValueError('Experimental benchmark requires selected trade options')
     if type(max_frames) is not int or max_frames<=0 or type(port) is not int or not 0<port<=65535:
         raise ValueError("Invalid capture limits")
     if on_decoded is not None and not callable(on_decoded):
@@ -96,4 +98,6 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
         if report['failures'] or compile_errors:
             raise ValueError('Incomplete selected trade capture')
         report['selected_trades']=selected.report()
+        if experimental_options is not None:
+            report['experimental_benchmark']=selected.experimental_benchmark(**experimental_options)
     return report
