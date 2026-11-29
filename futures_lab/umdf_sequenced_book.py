@@ -32,8 +32,9 @@ class SequencedBook:
             self._sequence(sequence)
             if sequence!=(self.last_sequence+1)%2**32:
                 raise ValueError("Sequence discontinuity")
-            self.book.apply(updates)
+            report=self.book.apply(updates)
             self.last_sequence=sequence
+            return dict(report,security_id=self.security_id,sequence=sequence,wire_sequence_verified=False)
         except Exception:
             self.book.valid=False
             raise
