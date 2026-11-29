@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from bisect import bisect_left
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Quote:
     symbol: str
     timestamp_ns: int
@@ -11,7 +11,7 @@ class Quote:
     bid_quantity: int
     ask_quantity: int
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True, init=False, slots=True)
 class QuoteIndex:
     quotes: tuple
     timestamps: tuple
