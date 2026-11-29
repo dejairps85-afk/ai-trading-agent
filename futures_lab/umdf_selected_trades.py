@@ -1,5 +1,6 @@
 """Offline diagnostic extraction for an explicitly selected instrument."""
 from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 from .umdf_trade_candidate import extract_candidates
 
@@ -58,10 +59,13 @@ class SelectedTrades:
             raise ValueError("Invalid extraction state")
         if not self.definition_seen:
             raise ValueError("Selected instrument definition absent")
-        return dict(symbol=self.symbol,security_id=self.security_id,
-                    candidates=len(self.trades),quantity=sum(t.quantity for t in self.trades.values()),
+        quantity=sum(t.quantity for t in self.trades.values())
+        weighted=sum(t.ticks*t.quantity for t in self.trades.values())
+        vwap=Fraction(weighted,quantity)*Fraction(self.tick_size) if quantity else None
+        return dict(vwap_points=str(vwap) if vwap is not None else None,symbol=self.symbol,security_id=self.security_id,
+                    candidates=len(self.trades),quantity=quantity,
                     min_ticks=min((t.ticks for t in self.trades.values()),default=None),
                     max_ticks=max((t.ticks for t in self.trades.values()),default=None),
                     tick_size=str(self.tick_size),
-                    price_quantity_ticks=sum(t.ticks*t.quantity for t in self.trades.values()),
+                    price_quantity_ticks=weighted,
                     mode="PAPER_ONLY",training_approved=False)
