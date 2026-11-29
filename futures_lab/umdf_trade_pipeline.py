@@ -20,7 +20,11 @@ class TradePipeline:
             candidates=()
             if template_id==156:
                 self.builder.ingest(message)
-            elif template_id in (81,158):
+            elif template_id==81:
+                # Template 81 has no TradeID; never synthesize trade identity.
+                if any(e.get("MDEntryType")==self.options["trade_type"] for e in message["MDEntries"]):
+                    raise ValueError("Trade identity unavailable in template 81")
+            elif template_id==158:
                 candidates=extract_candidates(route_entries(message,self.builder),**self.options)
             elif template_id not in (142,144):
                 raise ValueError("Unsupported template")
