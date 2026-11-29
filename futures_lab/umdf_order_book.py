@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Order:
-    order_id: int
+    order_id: int | str
     side: str
     ticks: int
     quantity: int
@@ -17,8 +17,12 @@ class OrderBook:
         self._orders={}
 
     @staticmethod
+    def _valid_id(value):
+        return (type(value) is int and value>0) or (type(value) is str and 0<len(value)<=128 and value.isascii() and all(33<=ord(c)<=126 for c in value))
+
+    @staticmethod
     def _validate(order):
-        if not isinstance(order,Order) or order.side not in ("buy","sell") or any(type(v) is not int or v<=0 for v in (order.order_id,order.ticks,order.quantity)):
+        if not isinstance(order,Order) or order.side not in ("buy","sell") or not OrderBook._valid_id(order.order_id) or any(type(v) is not int or v<=0 for v in (order.ticks,order.quantity)):
             raise ValueError("Invalid order")
 
     def initialize(self,orders):
