@@ -12,7 +12,17 @@ def selective_metrics(actual, decisions):
     correct=sum(a==d for a,d in accepted)
     n=len(actual)
     k=len(accepted)
-    return dict(total=n,accepted=k,abstained=n-k,coverage=Fraction(k,n),
+    directional=[(a,d) for a,d in accepted if d in (-1,1)]
+    neutral=sum(d==0 for a,d in accepted)
+    directional_correct=sum(a==d for a,d in directional)
+    directional_count=len(directional)
+    return dict(directional_signals=directional_count,neutral_predictions=neutral,
+                directional_correct=directional_correct,
+                directional_wrong_way=sum(a==-d for a,d in directional),
+                directional_flat_outcomes=sum(a==0 for a,d in directional),
+                directional_accuracy=Fraction(directional_correct,directional_count) if directional_count else None,
+                directional_coverage=Fraction(directional_count,n),
+                total=n,accepted=k,abstained=n-k,coverage=Fraction(k,n),
                 abstention_rate=Fraction(n-k,n),
                 selective_accuracy=Fraction(correct,k) if k else None,
                 correct_fraction_all=Fraction(correct,n),
