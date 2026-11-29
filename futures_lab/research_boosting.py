@@ -9,15 +9,20 @@ def softmax(scores):
     p=[exp(s-peak) for s in scores]
     return tuple(v/sum(p) for v in p)
 
+def feature_orders(xs):
+    return tuple(tuple(sorted(range(len(xs)),key=lambda i:xs[i][j])) for j in range(len(xs[0])))
+
 def stump(xs,residuals):
+    return _stump(xs,residuals,feature_orders(xs))
+
+def _stump(xs,residuals,orders):
     n=len(xs)
     total=sum(residuals)
     squares=sum(r*r for r in residuals)
     mean=total/n
     best=(0,None,mean,mean)
     loss=max(0.0,squares-total*total/n)
-    for j in range(len(xs[0])):
-        order=sorted(range(n),key=lambda i:xs[i][j])
+    for j,order in enumerate(orders):
         prefix=0.0
         for k in range(1,n):
             prefix+=residuals[order[k-1]]
@@ -62,11 +67,12 @@ def fit_boosting(train,*,rounds=30,rate=0.2):
     if len(classes)<2:
         raise ValueError("At least two classes required")
     xs=[x for x,_ in rows]
+    orders=feature_orders(xs)
     scores=[[0.0]*len(classes) for _ in rows]
     stages=[]
     for _ in range(rounds):
         probs=[softmax(s) for s in scores]
-        stage=tuple(stump(xs,[(y==c)-p[k] for (_,y),p in zip(rows,probs)]) for k,c in enumerate(classes))
+        stage=tuple(_stump(xs,[(y==c)-p[k] for (_,y),p in zip(rows,probs)],orders) for k,c in enumerate(classes))
         stages.append(stage)
         for x,score in zip(xs,scores):
             for k,s in enumerate(stage):
