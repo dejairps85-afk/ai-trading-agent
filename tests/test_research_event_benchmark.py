@@ -15,3 +15,12 @@ class EventBenchmarkTests(unittest.TestCase):
         self.assertFalse(r["training_approved"])
         self.assertFalse(r["performance_evidence"])
         self.assertFalse(r["final_test_used"])
+        a=r["ensemble"]["agreement_75"]
+        b=r["ensemble"]["agreement_100"]
+        self.assertEqual(a["total"],r["validation_count"])
+        self.assertEqual(b["total"],a["total"])
+        self.assertLessEqual(b["accepted"],a["accepted"])
+        self.assertEqual(a["accepted"]+a["abstained"],a["total"])
+        self.assertEqual(b["accepted"]+b["abstained"],b["total"])
+        self.assertFalse(r["ensemble"]["agreement_is_probability"])
+        self.assertIn("accuracy",r["persistence"])
