@@ -1,11 +1,12 @@
 """Offline softmax classifier; probabilities are not calibrated trading signals."""
 from dataclasses import dataclass
 from math import exp,sqrt,isfinite
+from operator import mul
 from .research_centroid import vector
 from .research_baseline import validate_target
 
 def probabilities(weights,x):
-    logits=[sum(a*b for a,b in zip(w,x)) for w in weights]
+    logits=[sum(map(mul,w,x)) for w in weights]
     peak=max(logits)
     values=[exp(z-peak) for z in logits]
     total=sum(values)
@@ -47,8 +48,10 @@ def fit_logistic(train,*,epochs=200,learning_rate=0.1,l2=0.01):
         grad=[[0.0]*d for _ in classes]
         for x,y in data:
             for k,p in enumerate(probabilities(weights,x)):
+                error=p-(k==y)
+                g=grad[k]
                 for j,v in enumerate(x):
-                    grad[k][j]+=(p-(k==y))*v
+                    g[j]+=error*v
         for k,w in enumerate(weights):
             for j in range(d):
                 w[j]-=learning_rate*(grad[k][j]/n+(l2*w[j] if j<d-1 else 0))
