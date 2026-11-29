@@ -40,3 +40,7 @@ class SequencedBook:
 
     def levels(self, side):
         return self.book.levels(side)
+
+    def metrics(self, *, depth=5):
+        from .umdf_book_metrics import measure_book
+        return measure_book(self, depth=depth)
