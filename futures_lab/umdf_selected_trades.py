@@ -63,4 +63,5 @@ class SelectedTrades:
                     min_ticks=min((t.ticks for t in self.trades.values()),default=None),
                     max_ticks=max((t.ticks for t in self.trades.values()),default=None),
                     tick_size=str(self.tick_size),
+                    price_quantity_ticks=sum(t.ticks*t.quantity for t in self.trades.values()),
                     mode="PAPER_ONLY",training_approved=False)
