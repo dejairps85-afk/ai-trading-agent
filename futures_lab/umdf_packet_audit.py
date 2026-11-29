@@ -1,19 +1,20 @@
 """Offline audit of empirical single-message framing, one feed/session per call."""
 import struct
 from collections import Counter
+from itertools import islice
 from .fast_cursor import Cursor
 
-def audit_packets(packets, decoders, *, max_packets=100000):
+def audit_packets(packets, decoders, *, max_packets=100000, on_decoded=None):
     if type(max_packets) is not int or max_packets<=0:
         raise ValueError("Invalid packet limit")
+    if on_decoded is not None and not callable(on_decoded):
+        raise TypeError("Invalid decoded observer")
     counts=Counter()
     failures=Counter()
     decoded=Counter()
     previous=None
     processed=0
-    for data in packets:
-        if processed>=max_packets:
-            break
+    for data in islice(packets,max_packets):
         processed+=1
         if len(data)<11:
             failures["framing"]+=1
@@ -40,10 +41,12 @@ def audit_packets(packets, decoders, *, max_packets=100000):
             failures["unsupported_template"]+=1
             continue
         try:
-            decoders[tid](payload)
+            message=decoders[tid](payload)
         except (ValueError,KeyError,TypeError,OverflowError):
             failures["decode:"+str(tid)]+=1
         else:
+            if on_decoded is not None:
+                on_decoded(seq,tid,message)
             decoded[tid]+=1
     return {"processed":processed,"templates":dict(counts),"decoded":dict(decoded),
             "failures":dict(failures),"training_approved":False,
