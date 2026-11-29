@@ -1,6 +1,6 @@
 """Paper-only single-signal execution; never submits orders."""
 from decimal import Decimal
-from .research_latency import select_fill
+from .research_latency import select_fill, QuoteIndex
 from .research_execution import round_trip
 from .research_baseline import validate_target
 
@@ -15,7 +15,7 @@ def simulate_signal(sample,direction,quotes,*,holding_ns,latency_ns,timeout_ns,q
         raise ValueError("Invalid decision horizon")
     if direction in (None,0):
         return dict(status="abstained" if direction is None else "neutral",mode="PAPER_ONLY")
-    quotes=tuple(quotes)
+    quotes=quotes if isinstance(quotes,QuoteIndex) else QuoteIndex(quotes)
     side="buy" if direction==1 else "sell"
     options=dict(symbol=sample.symbol,latency_ns=latency_ns,timeout_ns=timeout_ns,quantity=quantity)
     entry=select_fill(quotes,side=side,decision_ns=sample.end_ns,**options)
@@ -25,7 +25,7 @@ def simulate_signal(sample,direction,quotes,*,holding_ns,latency_ns,timeout_ns,q
     reason="time"
     if max_position_loss is not None:
         previous=-1
-        for q in quotes:
+        for q in quotes.from_time(entry[0]):
             if q.symbol!=sample.symbol or type(q.timestamp_ns) is not int or q.timestamp_ns<=previous or not 0<q.bid_ticks<q.ask_ticks:
                 raise ValueError("Invalid stop quote stream")
             previous=q.timestamp_ns
