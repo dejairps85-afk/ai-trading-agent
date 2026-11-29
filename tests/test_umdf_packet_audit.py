@@ -22,3 +22,18 @@ class PacketAuditTests(unittest.TestCase):
         r=audit_packets([self.packet(1),self.packet(2)],{},max_packets=1)
         self.assertEqual(r["processed"],1)
         self.assertTrue(r["limit_reached"])
+
+    def test_observer(self):
+        seen=[]
+        r=audit_packets([self.packet(1),self.packet(2)],{1:lambda p: {"value":5}},on_decoded=lambda *args: seen.append(args))
+        self.assertEqual(seen,[(1,1,{"value":5}),(2,1,{"value":5})])
+        self.assertEqual(r["decoded"],{1:2})
+    def test_observer_failure_propagates(self):
+        def observer(*args):
+            raise ValueError("observer failed")
+        with self.assertRaisesRegex(ValueError,"observer failed"):
+            audit_packets([self.packet(1)],{1:lambda p: {}},on_decoded=observer)
+    def test_limit_does_not_consume_extra(self):
+        packets=iter([self.packet(1),self.packet(2)])
+        audit_packets(packets,{},max_packets=1)
+        self.assertEqual(next(packets),self.packet(2))
