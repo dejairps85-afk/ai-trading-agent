@@ -18,3 +18,9 @@ class InstrumentEvidenceTests(unittest.TestCase):
         e.ingest(1,156,{"RelatedSym":[{"SecurityID":1,"Symbol":"WINZ26"}]})
         with self.assertRaisesRegex(ValueError,"Conflicting"):
             e.ingest(2,156,{"RelatedSym":[{"SecurityID":1,"Symbol":"WDOX26"}]})
+
+    def test_raw_types(self):
+        e=InstrumentEvidence()
+        e.ingest(1,158,{"MDEntries":[{"SecurityID":1,"MDEntryType":"2"},{"SecurityID":1,"MDEntryType":"2"},{"SecurityID":1,"MDEntryType":"0"},{"SecurityID":1}]})
+        e.ingest(2,156,{"RelatedSym":[{"SecurityID":1,"Symbol":"WINZ26"}]})
+        self.assertEqual(e.report()["target_entry_types"][1],[{"entry_type":"2","count":2},{"entry_type":"0","count":1},{"entry_type":None,"count":1}])
