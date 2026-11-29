@@ -7,7 +7,7 @@ from futures_lab.brapi_history import history_url
 
 class ClientTests(unittest.TestCase):
     def transport(self, raw):
-        opener=Mock()
+        opener=MagicMock()
         response=MagicMock()
         response.status=200
         response.geturl.return_value=history_url("WINM26")
