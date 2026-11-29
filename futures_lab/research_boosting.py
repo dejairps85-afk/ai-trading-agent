@@ -10,19 +10,24 @@ def softmax(scores):
     return tuple(v/sum(p) for v in p)
 
 def stump(xs,residuals):
-    mean=sum(residuals)/len(xs)
+    n=len(xs)
+    total=sum(residuals)
+    squares=sum(r*r for r in residuals)
+    mean=total/n
     best=(0,None,mean,mean)
-    loss=sum((r-mean)**2 for r in residuals)
+    loss=max(0.0,squares-total*total/n)
     for j in range(len(xs[0])):
-        values=sorted({x[j] for x in xs})
-        for a,b in zip(values,values[1:]):
-            cut=(a+b)/2
-            left=[r for x,r in zip(xs,residuals) if x[j]<=cut]
-            right=[r for x,r in zip(xs,residuals) if x[j]>cut]
-            l,r=sum(left)/len(left),sum(right)/len(right)
-            error=sum((v-l)**2 for v in left)+sum((v-r)**2 for v in right)
-            if error<loss:
-                loss,best=error,(j,cut,l,r)
+        order=sorted(range(n),key=lambda i:xs[i][j])
+        prefix=0.0
+        for k in range(1,n):
+            prefix+=residuals[order[k-1]]
+            a,b=xs[order[k-1]][j],xs[order[k]][j]
+            if a==b:
+                continue
+            rest=total-prefix
+            error=max(0.0,squares-prefix*prefix/k-rest*rest/(n-k))
+            if error<loss-1e-12*max(1.0,squares):
+                loss,best=error,(j,(a+b)/2,prefix/k,rest/(n-k))
     return best
 
 def apply_stump(s,x):
