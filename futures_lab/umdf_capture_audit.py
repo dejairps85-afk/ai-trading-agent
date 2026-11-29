@@ -23,9 +23,11 @@ def udp_payloads(frames, *, source, destination, port, dpkt):
             yield bytes(udp.data)
 
 def audit_capture(capture_zip, template_zip, *, source, destination, port,
-                  max_frames=100000, template_member="templates-5.1.19.xml"):
+                  max_frames=100000, template_member="templates-5.1.19.xml", on_decoded=None):
     if type(max_frames) is not int or max_frames<=0 or type(port) is not int or not 0<port<=65535:
         raise ValueError("Invalid capture limits")
+    if on_decoded is not None and not callable(on_decoded):
+        raise TypeError("Invalid decoded observer")
     import dpkt
     with ZipFile(template_zip) as z:
         info=z.getinfo(template_member)
@@ -52,7 +54,7 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
                 for stamp, raw in islice(reader,max_frames):
                     timestamps.append(stamp)
                     yield stamp, raw
-            report=audit_packets(udp_payloads(observed_frames(),source=source,destination=destination,port=port,dpkt=dpkt),decoders,max_packets=max_frames)
+            report=audit_packets(udp_payloads(observed_frames(),source=source,destination=destination,port=port,dpkt=dpkt),decoders,max_packets=max_frames,on_decoded=on_decoded)
     try:
         dates=audit_dates(members[0].filename,timestamps)
     except (ValueError,OverflowError,OSError) as exc:
