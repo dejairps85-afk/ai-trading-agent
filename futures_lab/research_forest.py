@@ -20,19 +20,27 @@ def grow(rows,depth,rng,features):
         return label
     best=None
     loss=impurity(rows)
+    n=len(rows)
     for j in rng.sample(range(len(rows[0][0])),features):
-        values=sorted({x[j] for x,_ in rows})
-        for a,b in zip(values,values[1:]):
-            cut=(a+b)/2
-            left=[r for r in rows if r[0][j]<=cut]
-            right=[r for r in rows if r[0][j]>cut]
-            score=(len(left)*impurity(left)+len(right)*impurity(right))/len(rows)
+        ordered=sorted(rows,key=lambda r:r[0][j])
+        left_counts=Counter()
+        right_counts=Counter(y for _,y in ordered)
+        for k in range(1,n):
+            y=ordered[k-1][1]
+            left_counts[y]+=1
+            right_counts[y]-=1
+            a,b=ordered[k-1][0][j],ordered[k][0][j]
+            if a==b:
+                continue
+            score=1-(Fraction(sum(c*c for c in left_counts.values()),k)+Fraction(sum(c*c for c in right_counts.values()),n-k))/n
             if score<loss:
                 loss=score
-                best=(j,cut,left,right)
+                best=(j,(a+b)/2)
     if best is None:
         return label
-    j,cut,left,right=best
+    j,cut=best
+    left=[r for r in rows if r[0][j]<=cut]
+    right=[r for r in rows if r[0][j]>cut]
     return (j,cut,grow(left,depth-1,rng,features),grow(right,depth-1,rng,features))
 
 @dataclass(frozen=True)
