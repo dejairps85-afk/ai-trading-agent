@@ -6,9 +6,9 @@ from .research_ensemble import fit_ensemble
 from .research_selective import selective_metrics
 from .research_baseline import classification_metrics
 
-def walk_events(trades, *, window=100, threshold_ticks=1):
+def walk_events(trades, *, window=100, threshold_ticks=1, feature_set='original'):
     rows=tuple(islice(trades,100001))
-    samples=event_samples(rows,window=window,threshold_ticks=threshold_ticks)["samples"]
+    samples=event_samples(rows,window=window,threshold_ticks=threshold_ticks,feature_set=feature_set)["samples"]
     n=len(samples)
     if not 20<=n<=500:
         raise ValueError("Walk requires 20 to 500 samples")
@@ -31,5 +31,5 @@ def walk_events(trades, *, window=100, threshold_ticks=1):
             agreement_75=selective_metrics(a,[v.direction for v in d])))
     return dict(folds=folds,agreement_75=selective_metrics(actual,accepted),
         agreement_100=selective_metrics(actual,unanimous),persistence=classification_metrics(actual,persistence),
-        purpose="EXPLORATORY_ONLY",mode="PAPER_ONLY",order_basis="capture_event_order",
+        feature_set=feature_set,purpose="EXPLORATORY_ONLY",mode="PAPER_ONLY",order_basis="capture_event_order",
         final_test_used=False,provenance_verified=False,performance_evidence=False,training_approved=False)
