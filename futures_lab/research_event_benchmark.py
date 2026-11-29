@@ -8,7 +8,9 @@ from .research_ensemble import fit_ensemble
 from .research_selective import selective_metrics
 from .research_baseline import classification_metrics
 
-def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70):
+def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70, walk_forward=False):
+    if type(walk_forward) is not bool:
+        raise TypeError('Invalid walk-forward option')
     rows=tuple(islice(trades,100001))
     events=event_samples(rows,window=window,threshold_ticks=threshold_ticks)
     split=split_events(events["samples"],train_percent=train_percent)
@@ -31,6 +33,9 @@ def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70):
     result["persistence"]=classification_metrics(actual,tuple(
         1 if s.inputs[0]>=threshold_ticks else -1 if s.inputs[0]<=-threshold_ticks else 0
         for s in validation))
+    if walk_forward:
+        from .research_event_walk import walk_events
+        result['walk_forward']=walk_events(rows,window=window,threshold_ticks=threshold_ticks)
     return dict(result,feature_names=events["feature_names"],
         purged=split["purged"],window=window,threshold_ticks=threshold_ticks,
         order_basis="capture_event_order",purpose="EXPLORATORY_ONLY",
