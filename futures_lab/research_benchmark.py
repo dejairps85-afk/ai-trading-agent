@@ -2,6 +2,7 @@
 from .research_baseline import evaluate_baseline, classification_metrics
 from .research_centroid import fit_centroid
 from .research_logistic import fit_logistic
+from .research_forest import fit_forest
 
 def benchmark(train, validation):
     train,validation=tuple(train),tuple(validation)
@@ -16,7 +17,7 @@ def benchmark(train, validation):
         raise ValueError("Benchmark requires one consistent contract")
     actual=tuple(s.target for s in validation)
     scores={"majority":evaluate_baseline(train,validation)}
-    for name,fit in (("centroid",fit_centroid),("logistic",fit_logistic)):
+    for name,fit in (("centroid",fit_centroid),("logistic",fit_logistic),("forest",fit_forest)):
         model=fit(train)
         scores[name]=classification_metrics(actual,(model.predict(s.inputs) for s in validation))
     return dict(scores=scores,train_count=len(train),validation_count=len(validation),
