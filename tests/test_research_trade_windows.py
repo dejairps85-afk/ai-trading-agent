@@ -11,7 +11,7 @@ class EventWindowTests(unittest.TestCase):
         a=event_samples(rows([100,102,103,105]),window=2)
         b=event_samples(rows([100,102,101,99]),window=2)
         x,y=a["samples"][0],b["samples"][0]
-        self.assertEqual(x["inputs"],(2,2,2,Fraction(1),Fraction(1)))
+        self.assertEqual(x["inputs"],(2,2,2,Fraction(1),Fraction(1),2,1,Fraction(1)))
         self.assertEqual(x["inputs"],y["inputs"])
         self.assertEqual((x["target"],y["target"]),(1,-1))
         self.assertEqual((x["start"],x["end"],x["label_end"]),(0,2,4))
