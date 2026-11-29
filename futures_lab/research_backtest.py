@@ -4,6 +4,7 @@ from .research_walk_forward import walk_forward
 from .research_ensemble import fit_ensemble
 from .research_selective import selective_metrics
 from .research_signal_replay import replay_signals
+from .research_financial_report import financial_report
 
 def backtest(samples,quotes,*,start_ns,stop_ns,train_ns,test_ns,holdout_start_ns,embargo_ns=0,min_agreement=Fraction(3,4),**execution):
     if type(holdout_start_ns) is not int or stop_ns>holdout_start_ns:
@@ -21,4 +22,4 @@ def backtest(samples,quotes,*,start_ns,stop_ns,train_ns,test_ns,holdout_start_ns
     metrics=selective_metrics((s.target for s,_ in signals),(d for _,d in signals))
     # No quote at or beyond the reserved holdout may affect execution.
     replay=replay_signals(signals,(q for q in quotes if start_ns<=q.timestamp_ns<stop_ns),**execution)
-    return dict(classification=metrics,replay=replay,fold_count=len(folds),final_test_used=False,training_approved=False,mode="PAPER_ONLY")
+    return dict(classification=metrics,replay=replay,financial=financial_report(replay,initial_equity=execution['initial_equity']),fold_count=len(folds),final_test_used=False,training_approved=False,mode="PAPER_ONLY")
