@@ -61,7 +61,7 @@ class SelectedTrades:
         for row in rows:
             self.trade_field_presence.update(k for k,v in row.fields.items() if v is not None)
             # Observe categorical values without assigning buy/sell semantics.
-            for key in ("AggressorSide","OrderSide","Side","TradeSide"):
+            for key in ("AggressorSide","OrderSide","Side","TradeSide","TickDirection","TradeCondition"):
                 value=row.fields.get(key)
                 if type(value) not in (str,int) or len(str(value))>32:
                     continue
