@@ -55,6 +55,11 @@ class SelectedTrades:
             raise ValueError("Repeated trade ID")
         self.trades.update((t.trade_id,t) for t in batch)
 
+    def experimental_benchmark(self, **options):
+        from .research_event_benchmark import compare_events
+        self.report()
+        return compare_events(self.trades.values(), **options)
+
     def report(self):
         if not self.valid:
             raise ValueError("Invalid extraction state")
