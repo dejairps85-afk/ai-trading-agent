@@ -19,8 +19,18 @@ class SelectedTrades:
         self.max_trades=max_trades
         self.trades={}
         self.definition_seen=False
+        self.valid=True
 
     def ingest(self, sequence, template_id, message):
+        if not self.valid:
+            raise ValueError("Invalid extraction state")
+        try:
+            self._ingest(sequence,template_id,message)
+        except Exception:
+            self.valid=False
+            raise
+
+    def _ingest(self, sequence, template_id, message):
         if template_id==156:
             for e in message["RelatedSym"]:
                 if e["SecurityID"]==self.security_id:
@@ -44,6 +54,8 @@ class SelectedTrades:
         self.trades.update((t.trade_id,t) for t in batch)
 
     def report(self):
+        if not self.valid:
+            raise ValueError("Invalid extraction state")
         if not self.definition_seen:
             raise ValueError("Selected instrument definition absent")
         return dict(symbol=self.symbol,security_id=self.security_id,
