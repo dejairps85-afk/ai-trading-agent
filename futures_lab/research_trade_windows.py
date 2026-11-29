@@ -21,8 +21,11 @@ def event_samples(trades, *, window=100, threshold_ticks=1):
         change=future[-1].ticks-prices[-1]
         result.append(dict(start=start,end=end,label_end=end+window,
             inputs=(prices[-1]-prices[0],max(prices)-min(prices),volume,
-                    Fraction(volume,window),Fraction(prices[-1])-vwap),
+                    Fraction(volume,window),Fraction(prices[-1])-vwap,
+                    sum(abs(b-a) for a,b in zip(prices,prices[1:])),
+                    max(t.quantity for t in current),
+                    Fraction(sum(t.quantity==1 for t in current),window)),
             target=1 if change>=threshold_ticks else -1 if change<=-threshold_ticks else 0))
-    return dict(samples=tuple(result),purpose="EXPLORATORY_ONLY",
+    return dict(samples=tuple(result),feature_names=('price_change','price_range','volume','mean_quantity','vwap_distance','absolute_price_path','max_quantity','single_contract_fraction'),purpose="EXPLORATORY_ONLY",
                 order_basis="capture_event_order",provenance_verified=False,
                 training_approved=False,performance_evidence=False,mode="PAPER_ONLY")
