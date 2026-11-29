@@ -22,3 +22,14 @@ class BacktestTests(unittest.TestCase):
     def test_boundary(self):
         with self.assertRaises(ValueError):
             self.run_case(holdout_start_ns=199)
+    def test_stress_integration(self):
+        from futures_lab.research_stress import Stress
+        scenarios=(Stress("baseline"),Stress("cost",extra_fee_per_side=Decimal(1)))
+        r=self.run_case(stress_scenarios=scenarios)
+        self.assertEqual(r["stress"]["scenarios"]["baseline"],r["financial"])
+        self.assertLess(r["stress"]["scenarios"]["cost"]["net"],r["financial"]["net"])
+        self.assertEqual(r,self.run_case([Quote("WINZ26",200,1,2,5,5)],stress_scenarios=scenarios))
+    def test_invalid_stress(self):
+        from futures_lab.research_stress import Stress
+        with self.assertRaises(ValueError):
+            self.run_case(stress_scenarios=(Stress("invalid",extra_latency_ns=-1),))
