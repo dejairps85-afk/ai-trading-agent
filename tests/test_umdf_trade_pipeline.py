@@ -28,3 +28,14 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             p.ingest(1,158,self.message())
         self.assertFalse(p.valid)
+
+    def test_template81_nontrade(self):
+        p=self.pipeline()
+        p.ingest(1,81,{"MDEntries":[{"MDEntryType":"J"}]})
+        p.ingest(2,144,{})
+        self.assertTrue(p.valid)
+    def test_template81_trade_rejected(self):
+        p=self.pipeline()
+        with self.assertRaisesRegex(ValueError,"identity unavailable"):
+            p.ingest(1,81,{"MDEntries":[{"MDEntryType":"T"}]})
+        self.assertFalse(p.valid)
