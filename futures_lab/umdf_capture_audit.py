@@ -9,6 +9,7 @@ from .umdf_packet_audit import audit_packets
 from .umdf_internal_dates import InternalDates
 from .umdf_instrument_evidence import InstrumentEvidence
 from .umdf_trade_evidence import TradeEvidence
+from .umdf_selected_trades import SelectedTrades
 
 def udp_payloads(frames, *, source, destination, port, dpkt):
     src,dst=inet_aton(source),inet_aton(destination)
@@ -26,7 +27,7 @@ def udp_payloads(frames, *, source, destination, port, dpkt):
             yield bytes(udp.data)
 
 def audit_capture(capture_zip, template_zip, *, source, destination, port,
-                  max_frames=100000, template_member="templates-5.1.19.xml", on_decoded=None, internal_dates=False, instruments=False, trade_security_id=None):
+                  max_frames=100000, template_member="templates-5.1.19.xml", on_decoded=None, internal_dates=False, instruments=False, trade_security_id=None, selected_trade_options=None):
     if type(max_frames) is not int or max_frames<=0 or type(port) is not int or not 0<port<=65535:
         raise ValueError("Invalid capture limits")
     if on_decoded is not None and not callable(on_decoded):
@@ -35,6 +36,7 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
         raise TypeError("Invalid internal date option")
     if type(instruments) is not bool:
         raise TypeError("Invalid instrument option")
+    selected=SelectedTrades(**selected_trade_options) if selected_trade_options is not None else None
     trades=TradeEvidence(trade_security_id) if trade_security_id is not None else None
     inventory=InstrumentEvidence() if instruments else None
     evidence=InternalDates() if internal_dates else None
@@ -43,6 +45,8 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
             evidence.ingest(sequence,template_id,message)
         if inventory is not None:
             inventory.ingest(sequence,template_id,message)
+        if selected is not None:
+            selected.ingest(sequence,template_id,message)
         if trades is not None:
             trades.ingest(sequence,template_id,message)
         if on_decoded is not None:
@@ -73,7 +77,7 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
                 for stamp, raw in islice(reader,max_frames):
                     timestamps.append(stamp)
                     yield stamp, raw
-            report=audit_packets(udp_payloads(observed_frames(),source=source,destination=destination,port=port,dpkt=dpkt),decoders,max_packets=max_frames,on_decoded=observe if evidence is not None or inventory is not None or trades is not None or on_decoded is not None else None)
+            report=audit_packets(udp_payloads(observed_frames(),source=source,destination=destination,port=port,dpkt=dpkt),decoders,max_packets=max_frames,on_decoded=observe if evidence is not None or inventory is not None or trades is not None or selected is not None or on_decoded is not None else None)
     try:
         dates=audit_dates(members[0].filename,timestamps)
     except (ValueError,OverflowError,OSError) as exc:
@@ -88,4 +92,8 @@ def audit_capture(capture_zip, template_zip, *, source, destination, port,
         report["instruments"]=inventory.report()
     if trades is not None:
         report["trade_evidence"]=trades.report()
+    if selected is not None:
+        if report['failures'] or compile_errors:
+            raise ValueError('Incomplete selected trade capture')
+        report['selected_trades']=selected.report()
     return report
