@@ -8,6 +8,11 @@ class Order:
     ticks: int
     quantity: int
 
+@dataclass(frozen=True)
+class DeleteOrder:
+    order_id: int | str
+    side: str
+
 class OrderBook:
     def __init__(self,max_orders=100000):
         if type(max_orders) is not int or max_orders<=0:
@@ -42,6 +47,14 @@ class OrderBook:
         pending=self._orders.copy()
         try:
             for action,order in updates:
+                if action=="delete" and isinstance(order,DeleteOrder):
+                    if not self._valid_id(order.order_id) or order.side not in ("buy","sell"):
+                        raise ValueError("Invalid deletion identity")
+                    previous=pending.get(order.order_id)
+                    if previous is None or previous.side!=order.side:
+                        raise ValueError("Unknown order or side mismatch")
+                    del pending[order.order_id]
+                    continue
                 self._validate(order)
                 exists=order.order_id in pending
                 if action=="add" and not exists:
