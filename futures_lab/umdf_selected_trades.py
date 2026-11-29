@@ -1,4 +1,5 @@
 """Offline diagnostic extraction for an explicitly selected instrument."""
+from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ class SelectedTrades:
         self.tick_size=tick_size
         self.max_trades=max_trades
         self.trades={}
+        self.trade_field_presence=Counter()
         self.definition_seen=False
         self.valid=True
 
@@ -54,6 +56,8 @@ class SelectedTrades:
         if any(t.trade_id in self.trades for t in batch):
             raise ValueError("Repeated trade ID")
         self.trades.update((t.trade_id,t) for t in batch)
+        for row in rows:
+            self.trade_field_presence.update(k for k,v in row.fields.items() if v is not None)
 
     def experimental_benchmark(self, **options):
         from .research_event_benchmark import compare_events
@@ -68,7 +72,9 @@ class SelectedTrades:
         quantity=sum(t.quantity for t in self.trades.values())
         weighted=sum(t.ticks*t.quantity for t in self.trades.values())
         vwap=Fraction(weighted,quantity)*Fraction(self.tick_size) if quantity else None
-        return dict(exploratory=describe_candidates(self.trades.values()) if quantity else None,
+        return dict(trade_field_presence=dict(sorted(self.trade_field_presence.items())),
+                    side_mapping_verified=False,
+                    exploratory=describe_candidates(self.trades.values()) if quantity else None,
                     vwap_points=str(vwap) if vwap is not None else None,symbol=self.symbol,security_id=self.security_id,
                     candidates=len(self.trades),quantity=quantity,
                     min_ticks=min((t.ticks for t in self.trades.values()),default=None),
