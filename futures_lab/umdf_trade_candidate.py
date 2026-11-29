@@ -9,7 +9,7 @@ class TradeCandidate:
     security_id: int
     price: Decimal
     quantity: int
-    trade_id: int
+    trade_id: int | str
     ticks: int
 
 def extract_candidates(entries, *, trade_type, new_action, tick_sizes):
@@ -22,7 +22,8 @@ def extract_candidates(entries, *, trade_type, new_action, tick_sizes):
         price=fields["MDEntryPx"]
         qty=fields["MDEntrySize"]
         tid=fields["TradeID"]
-        if not isinstance(price,Decimal) or type(qty) is not int or qty<=0 or type(tid) is not int or tid<=0:
+        valid_id=(type(tid) is int and tid>0) or (type(tid) is str and bool(tid.strip()) and tid.isascii() and tid.isprintable())
+        if not isinstance(price,Decimal) or type(qty) is not int or qty<=0 or not valid_id:
             raise ValueError("Invalid trade candidate")
         key=(entry.security_id,tid)
         if key in seen:
