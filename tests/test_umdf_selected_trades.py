@@ -28,3 +28,13 @@ class SelectedTradesTests(unittest.TestCase):
     def test_conflicting_definition(self):
         with self.assertRaises(ValueError):
             self.e.ingest(1,156,{"RelatedSym":[{"SecurityID":42,"Symbol":"WINM25"}]})
+
+    def test_failure_invalidates_report(self):
+        self.e.ingest(1,156,{"RelatedSym":[{"SecurityID":42,"Symbol":"WINJ25"}]})
+        self.e.ingest(2,158,{"MDEntries":[self.row]})
+        with self.assertRaises(ValueError):
+            self.e.ingest(3,158,{"MDEntries":[self.row]})
+        with self.assertRaisesRegex(ValueError,"Invalid extraction state"):
+            self.e.report()
+        with self.assertRaisesRegex(ValueError,"Invalid extraction state"):
+            self.e.ingest(4,158,{"MDEntries":[]})
