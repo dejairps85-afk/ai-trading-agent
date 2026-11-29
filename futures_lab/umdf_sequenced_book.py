@@ -1,5 +1,6 @@
 """Normalized book continuity guard; no wire mapping or provenance approval."""
 from .umdf_order_book import OrderBook
+from uuid import uuid4
 
 class SequencedBook:
     def __init__(self, security_id, max_orders=100000):
@@ -8,6 +9,7 @@ class SequencedBook:
         self.security_id=security_id
         self.book=OrderBook(max_orders)
         self.last_sequence=None
+        self.snapshot_id=None
 
     @staticmethod
     def _sequence(sequence):
@@ -22,6 +24,7 @@ class SequencedBook:
         self._sequence(sequence)
         self.book.initialize(orders)
         self.last_sequence=sequence
+        self.snapshot_id=uuid4().hex
 
     def apply(self, security_id, sequence, updates):
         try:
@@ -34,7 +37,7 @@ class SequencedBook:
                 raise ValueError("Sequence discontinuity")
             report=self.book.apply(updates)
             self.last_sequence=sequence
-            return dict(report,security_id=self.security_id,sequence=sequence,wire_sequence_verified=False)
+            return dict(report,security_id=self.security_id,sequence=sequence,snapshot_id=self.snapshot_id,wire_sequence_verified=False)
         except Exception:
             self.book.valid=False
             raise
