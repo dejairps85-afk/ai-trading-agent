@@ -45,5 +45,10 @@ class SelectedTradesTests(unittest.TestCase):
         r=self.e.report()
         self.assertEqual(r["quantity"],10)
         self.assertEqual(r["price_quantity_ticks"],250014)
+        self.assertEqual(r["vwap_points"],"125007")
         self.assertEqual(r["min_ticks"],25000)
         self.assertEqual(r["max_ticks"],25002)
+
+    def test_empty_vwap(self):
+        self.e.ingest(1,156,{"RelatedSym":[{"SecurityID":42,"Symbol":"WINJ25"}]})
+        self.assertIsNone(self.e.report()["vwap_points"])
