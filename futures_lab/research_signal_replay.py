@@ -1,5 +1,6 @@
 """Sequential paper replay; realized risk only, no broker orders."""
 from decimal import Decimal
+from .research_latency import QuoteIndex
 from .research_signal_execution import simulate_signal
 
 def replay_signals(signals,quotes,*,initial_equity,max_drawdown,max_quantity,**execution):
@@ -8,7 +9,7 @@ def replay_signals(signals,quotes,*,initial_equity,max_drawdown,max_quantity,**e
     if type(max_quantity) is not int or max_quantity<=0 or type(execution.get("quantity")) is not int or not 0<execution["quantity"]<=max_quantity:
         raise ValueError("Invalid position size")
     signals=tuple(signals)
-    quotes=tuple(quotes)
+    quotes=quotes if isinstance(quotes,QuoteIndex) else QuoteIndex(quotes)
     if len({s.symbol for s,_ in signals}|{q.symbol for q in quotes})>1:
         raise ValueError("Mixed contracts")
     previous=-1
