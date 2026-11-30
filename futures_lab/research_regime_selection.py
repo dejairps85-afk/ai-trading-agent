@@ -1,6 +1,6 @@
 """Exploratory regime selection; directional precision is not profitability."""
 from fractions import Fraction
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from dataclasses import dataclass
 from .research_flow_regime import classify_flow
 from .research_baseline import validate_target
@@ -35,7 +35,8 @@ def select_regime_models(train, validation, *, fitters, policy, min_signals, min
             groups[r].append(s)
     scores={r:{} for r in regimes}
     for name,fit in sorted(fitters.items()):
-        model=fit(train)
+        model=fit(tuple(SimpleNamespace(symbol=s.symbol,start_ns=s.start_ns,end_ns=s.end_ns,
+            label_end_ns=s.label_end_ns,inputs=s.inputs+(0,),target=s.target) for s in train))
         for r,rows in groups.items():
             side=1 if r=="buy_pressure" else -1
             accepted=[s for s in rows if validate_target(model.predict(s.inputs+(0,)))==side]
