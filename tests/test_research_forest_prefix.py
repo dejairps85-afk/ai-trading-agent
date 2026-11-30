@@ -9,7 +9,8 @@ def reference(rows,depth,rng,features):
         return label
     best=None
     loss=impurity(rows)
-    for j in rng.sample(range(len(rows[0][0])),features):
+    active=[j for j,col in enumerate(zip(*(x for x,_ in rows))) if len(set(col))>1]
+    for j in rng.sample(active,min(features,len(active))):
         values=sorted({x[j] for x,_ in rows})
         for a,b in zip(values,values[1:]):
             cut=(a+b)/2
