@@ -15,7 +15,9 @@ class JointBenchmarkTests(unittest.TestCase):
             result=compare_joint_samples(prepared)
             self.assertEqual(run.call_count,2)
             a,b=run.call_args_list
-            self.assertEqual(a.args[0][0].inputs,b.args[0][0].inputs[:5])
+            self.assertEqual(a.args[0][0].inputs[:5],b.args[0][0].inputs[:5])
+            self.assertEqual(a.args[0][0].inputs[5:],(0,0,0))
+            self.assertEqual(b.args[0][0].inputs[7:],(0,))
             self.assertEqual(a.args[1][0].target,b.args[1][0].target)
         self.assertFalse(result["final_test_used"])
         self.assertFalse(result["training_approved"])
