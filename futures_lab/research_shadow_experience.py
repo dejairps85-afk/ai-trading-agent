@@ -17,14 +17,14 @@ def observe_shadow(selection, models, inputs, *, symbol, as_of_ns,
     identity = ["adaptive_shadow_v1", symbol, result["model_id"],
                 selection.validation_end_ns, result["regime"], as_of_ns]
     key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
-    store.record(id=key, symbol=symbol, model=result["model_id"],
+    stored_key = store.record(id=key, symbol=symbol, model=result["model_id"],
         decision_ns=as_of_ns, direction=side,
         features={"kind":"adaptive_shadow_v1", "regime":result["regime"],
                   "selection_end_ns":selection.validation_end_ns,
                   "monitor_status":result["monitor_status"],
                   "inputs":[str(x) for x in inputs],
                   "paper_signal":result["direction"]})
-    return dict(result, experience_id=key)
+    return dict(result, experience_id=stored_key if stored_key is not None else key)
 
 
 def settle_shadow(store, *, experience_id, observed_ns, simulated_net):
