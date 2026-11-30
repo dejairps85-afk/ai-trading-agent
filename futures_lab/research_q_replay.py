@@ -52,6 +52,9 @@ def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_
     for state,row in test:
         if guard is not None and guard.halted:
             blocked+=1
+            if adaptive:
+                for candidate in agent.actions:
+                    agent.update(state,candidate,outcome(row,candidate)["reward"],state,terminal=True)
             continue
         action=agent.decide(state)
         r=outcome(row,action)
