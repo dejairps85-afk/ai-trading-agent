@@ -10,7 +10,7 @@ def capture_retrain(report, rows, *, symbol, split_options, min_samples):
     partitions = review["partitions"]
     # Holdout is never supplied to the fitting routine.
     samples = partitions["train"] + partitions["validation"]
-    if any(s.symbol != symbol for s in samples):
+    if any(s.symbol != symbol for s in samples + partitions["test"]):
         raise ValueError("Mixed contract samples")
     result = retrain_cycle(
         samples, symbol=symbol,
