@@ -21,10 +21,10 @@ def compare_joint_samples(prepared):
                 raise ValueError("Unpaired or incomplete features")
             result.append(SimpleNamespace(symbol=symbol,start_ns=row["start_ns"],
                 end_ns=row["end_ns"],label_end_ns=row["label_end_ns"],
-                inputs=row[variant],target=row["target"]))
+                inputs=row[variant]+(0,)*(8-len(row[variant])),target=row["target"]))
         return tuple(result)
     results={}
     for variant in ("baseline","augmented"):
         results[variant]=benchmark(adapt("train",variant),adapt("validation",variant))
     return dict(results=results,identity=(symbol,sid),final_test_used=False,
-                performance_evidence=False,training_approved=False,mode="PAPER_ONLY")
+                model_input_width=8,padding="constant_zero",performance_evidence=False,training_approved=False,mode="PAPER_ONLY")
