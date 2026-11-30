@@ -2,7 +2,7 @@
 from decimal import Decimal
 from .research_q_replay import replay
 
-def walkforward(rows, *, windows, costs, symbol, policy, tick_value, risk_penalty):
+def walkforward(rows, *, windows, costs, symbol, policy, tick_value, risk_penalty, guard_factory=None):
     rows=tuple(rows)
     windows=tuple(windows)
     costs=tuple(costs)
@@ -20,7 +20,8 @@ def walkforward(rows, *, windows, costs, symbol, policy, tick_value, risk_penalt
         folds=[]
         for start,end in windows:
             result=replay(rows,symbol=symbol,split_ns=start,cutoff_ns=end,
-                policy=policy,tick_value=tick_value,round_trip_cost=cost,risk_penalty=risk_penalty)
+                policy=policy,tick_value=tick_value,round_trip_cost=cost,risk_penalty=risk_penalty,
+                guard=None if guard_factory is None else guard_factory())
             folds.append(dict(result,start_ns=start,end_ns=end))
         scenarios.append(dict(cost=cost,folds=tuple(folds),
             net=sum((f["net"] for f in folds),Decimal(0)),
