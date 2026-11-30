@@ -12,7 +12,7 @@ class ReplayRow:
     future_ticks: tuple
     end_ns: int
 
-def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_cost, risk_penalty):
+def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_cost, risk_penalty, guard=None):
     if type(split_ns) is not int or type(cutoff_ns) is not int or not 0<split_ns<cutoff_ns:
         raise ValueError("Invalid split")
     agent=QAgent()
@@ -46,12 +46,18 @@ def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_
     net=Decimal(0)
     reward=Decimal(0)
     trades=0
+    blocked=0
     for state,row in test:
+        if guard is not None and guard.halted:
+            blocked+=1
+            continue
         action=agent.decide(state)
         r=outcome(row,action)
         net+=r["net"]
         reward+=r["reward"]
         trades+=int(action!=0)
+        if guard is not None and action!=0:
+            guard.observe(net=r["net"],observed_ns=row.end_ns)
     return dict(status="evaluated" if train and test else "insufficient_data",
-        train_count=len(train),test_count=len(test),trades=trades,net=net,reward=reward,
+        train_count=len(train),test_count=len(test),blocked=blocked,trades=trades,net=net,reward=reward,
         flat_baseline=Decimal(0),mode="PAPER_ONLY",live_approved=False)
