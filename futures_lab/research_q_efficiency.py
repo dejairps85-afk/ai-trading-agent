@@ -26,6 +26,8 @@ def benchmark():
             results[symbol+":"+scenario+":guarded"]=walkforward(rows,**args,
                 guard_factory=lambda: LossGuard(max_consecutive_losses=3,max_drawdown=D(10000)))
             results[symbol+":"+scenario+":adaptive"]=walkforward(rows,**args,adaptive=True)
+            results[symbol+":"+scenario+":hybrid"]=walkforward(rows,**args,adaptive=True,
+                guard_factory=lambda: LossGuard(max_consecutive_losses=3,max_drawdown=D(10000)))
     return dict(source="SYNTHETIC",results=results,live_approved=False)
 
 if __name__=="__main__":
