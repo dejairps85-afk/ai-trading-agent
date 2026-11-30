@@ -5,6 +5,7 @@ from fractions import Fraction as F
 from .research_q_replay import ReplayRow
 from .research_market_state import StatePolicy
 from .research_q_walkforward import walkforward
+from .research_loss_guard import LossGuard
 
 def benchmark():
     results={}
@@ -18,9 +19,12 @@ def benchmark():
                     absorption=None)
                 move=0 if scenario=="flat" else -10 if scenario=="reversal" and i>=20 else 10
                 rows.append(ReplayRow(s,100,(100+move,),t+1))
-            results[symbol+":"+scenario]=walkforward(rows,windows=((41,81),(81,121)),
+            args=dict(windows=((41,81),(81,121)),
                 costs=(D(2),D(5)),symbol=symbol,policy=StatePolicy(F(4,5),F(1,2),2,5),
                 tick_value=tick,risk_penalty=D(0))
+            results[symbol+":"+scenario]=walkforward(rows,**args)
+            results[symbol+":"+scenario+":guarded"]=walkforward(rows,**args,
+                guard_factory=lambda: LossGuard(max_consecutive_losses=3,max_drawdown=D(10000)))
     return dict(source="SYNTHETIC",results=results,live_approved=False)
 
 if __name__=="__main__":
