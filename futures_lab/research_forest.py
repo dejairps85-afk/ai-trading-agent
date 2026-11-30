@@ -21,7 +21,8 @@ def grow(rows,depth,rng,features):
     best=None
     loss=impurity(rows)
     n=len(rows)
-    for j in rng.sample(range(len(rows[0][0])),features):
+    active=[j for j in range(len(rows[0][0])) if any(x[j]!=rows[0][0][j] for x,_ in rows)]
+    for j in rng.sample(active,min(features,len(active))):
         ordered=sorted(rows,key=lambda r:r[0][j])
         left_counts=Counter()
         right_counts=Counter(y for _,y in ordered)
