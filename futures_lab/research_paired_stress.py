@@ -25,7 +25,11 @@ def paired_stress(report, samples, quotes, scenarios, *, champion, challenger,
     samples,quotes=tuple(samples),tuple(quotes)
     def freeze(model):
         digest,predict=model
-        predictions={tuple(s.inputs):predict(tuple(s.inputs)) for s in samples}
+        predictions={}
+        for s in samples:
+            key=tuple(s.inputs)
+            if key not in predictions:
+                predictions[key]=predict(key)
         return digest,lambda inputs:predictions[tuple(inputs)]
     a,b=freeze(champion),freeze(challenger)
     def run(settings):
