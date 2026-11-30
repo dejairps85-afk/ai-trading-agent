@@ -23,5 +23,11 @@ class JointBenchmarkIntegrationTests(unittest.TestCase):
             for score in report["scores"].values():
                 self.assertEqual(sum(map(sum,score["confusion"])),2)
             self.assertFalse(report["final_test_used"])
+        for name,delta in result["deltas"].items():
+            for metric in ("accuracy","balanced_accuracy"):
+                self.assertEqual(delta[metric],
+                    result["results"]["augmented"]["scores"][name][metric]-
+                    result["results"]["baseline"]["scores"][name][metric])
+        self.assertEqual(result["deltas"]["majority"]["accuracy"],0)
         self.assertFalse(result["performance_evidence"])
         self.assertFalse(result["training_approved"])
