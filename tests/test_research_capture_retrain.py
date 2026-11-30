@@ -28,3 +28,19 @@ class CaptureRetrainTests(unittest.TestCase):
         self.assertEqual(result["holdout_count"], 1)
         self.assertFalse(result["live_approved"])
         self.assertFalse(result["deployment_approved"])
+
+    @patch("futures_lab.research_capture_retrain.retrain_cycle")
+    @patch("futures_lab.research_capture_retrain.review_capture_samples")
+    def test_mixed_contract_in_any_partition_blocks_fit(self, review, fit):
+        for partition in ("train", "validation", "test"):
+            with self.subTest(partition=partition):
+                parts = {name: (SimpleNamespace(symbol="WINV26"),)
+                         for name in ("train", "validation", "test")}
+                parts[partition] = (SimpleNamespace(symbol="WDOV26"),)
+                review.return_value = dict(status="samples_prepared_for_review",
+                                           partitions=parts)
+                with self.assertRaisesRegex(ValueError, "Mixed contract"):
+                    capture_retrain({}, [], symbol="WINV26",
+                                    split_options=dict(validation_start=10,test_start=20),
+                                    min_samples=2)
+                fit.assert_not_called()
