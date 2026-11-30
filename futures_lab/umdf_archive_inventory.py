@@ -18,7 +18,7 @@ def inspect_archive(path):
                     with z.open(member) as stream:
                         header=stream.read(24)
                     magic=header[:4]
-                    endian={b"\\xd4\\xc3\\xb2\\xa1":"<",b"\\xa1\\xb2\\xc3\\xd4":">",b"\\x4d\\x3c\\xb2\\xa1":"<",b"\\xa1\\xb2\\x3c\\x4d":">"}.get(magic)
+                    endian={bytes.fromhex("d4c3b2a1"):"<",bytes.fromhex("a1b2c3d4"):">",bytes.fromhex("4d3cb2a1"):"<",bytes.fromhex("a1b23c4d"):">"}.get(magic)
                     item["pcap_header_valid"]=bool(endian and len(header)==24)
                     if item["pcap_header_valid"]:
                         item["link_type"]=struct.unpack(endian+"I",header[20:24])[0]
