@@ -26,5 +26,16 @@ def compare_joint_samples(prepared):
     results={}
     for variant in ("baseline","augmented"):
         results[variant]=benchmark(adapt("train",variant),adapt("validation",variant))
-    return dict(results=results,identity=(symbol,sid),final_test_used=False,
+    baseline_scores=results["baseline"]["scores"]
+    augmented_scores=results["augmented"]["scores"]
+    if baseline_scores.keys()!=augmented_scores.keys():
+        raise ValueError("Inconsistent benchmark methods")
+    deltas={}
+    for name,base in baseline_scores.items():
+        extra=augmented_scores[name]
+        if tuple(map(sum,base["confusion"]))!=tuple(map(sum,extra["confusion"])):
+            raise ValueError("Inconsistent validation class counts")
+        deltas[name]={metric:extra[metric]-base[metric]
+                      for metric in ("accuracy","balanced_accuracy")}
+    return dict(results=results,deltas=deltas,identity=(symbol,sid),final_test_used=False,
                 model_input_width=8,padding="constant_zero",performance_evidence=False,training_approved=False,mode="PAPER_ONLY")
