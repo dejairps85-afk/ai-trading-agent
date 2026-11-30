@@ -12,11 +12,13 @@ class ReplayRow:
     future_ticks: tuple
     end_ns: int
 
-def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_cost, risk_penalty, guard=None, adaptive=False):
+def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_cost, risk_penalty, guard=None, adaptive=False, recovery=None):
     if type(split_ns) is not int or type(cutoff_ns) is not int or not 0<split_ns<cutoff_ns:
         raise ValueError("Invalid split")
     if type(adaptive) is not bool:
         raise ValueError("Invalid adaptive flag")
+    if recovery is not None and (guard is None or not adaptive):
+        raise ValueError("Recovery requires guarded adaptive replay")
     agent=QAgent()
     train=[]
     test=[]
@@ -49,9 +51,19 @@ def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_
     reward=Decimal(0)
     trades=0
     blocked=0
+    shadow_trades=0
+    shadow_net=Decimal(0)
+    recovery_reviews=0
     for state,row in test:
         if guard is not None and guard.halted:
             blocked+=1
+            if recovery is not None:
+                shadow_action=agent.decide(state)
+                shadow_result=outcome(row,shadow_action)
+                shadow_trades+=int(shadow_action!=0)
+                shadow_net+=shadow_result["net"]
+                review=recovery.observe(net=shadow_result["net"],observed_ns=row.end_ns,direction=shadow_action)
+                recovery_reviews+=int(review["review_requested"])
             if adaptive:
                 for candidate in agent.actions:
                     agent.update(state,candidate,outcome(row,candidate)["reward"],state,terminal=True)
@@ -68,4 +80,5 @@ def replay(rows, *, symbol, split_ns, cutoff_ns, policy, tick_value, round_trip_
                 agent.update(state,candidate,outcome(row,candidate)["reward"],state,terminal=True)
     return dict(status="evaluated" if train and test else "insufficient_data",
         train_count=len(train),test_count=len(test),blocked=blocked,trades=trades,net=net,reward=reward,
+        shadow_trades=shadow_trades,shadow_net=shadow_net,recovery_reviews=recovery_reviews,
         flat_baseline=Decimal(0),mode="PAPER_ONLY",live_approved=False)
