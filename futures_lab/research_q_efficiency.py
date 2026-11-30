@@ -1,0 +1,27 @@
+"""Synthetic controls only: not evidence of market profitability."""
+import json
+from decimal import Decimal as D
+from fractions import Fraction as F
+from .research_q_replay import ReplayRow
+from .research_market_state import StatePolicy
+from .research_q_walkforward import walkforward
+
+def benchmark():
+    results={}
+    for symbol,tick in (("WINZ26",D(1)),("WDOZ26",D(5))):
+        for scenario in ("persistent","reversal","flat"):
+            rows=[]
+            for i in range(60):
+                t=2*i+1
+                s=dict(symbol=symbol,as_of_ns=t,last_trade_ns=t,
+                    profile=dict(delta=6,total_volume=10,aggression_coverage=F(1),vwap_ticks=F(100)),
+                    absorption=None)
+                move=0 if scenario=="flat" else -10 if scenario=="reversal" and i>=20 else 10
+                rows.append(ReplayRow(s,100,(100+move,),t+1))
+            results[symbol+":"+scenario]=walkforward(rows,windows=((41,81),(81,121)),
+                costs=(D(2),D(5)),symbol=symbol,policy=StatePolicy(F(4,5),F(1,2),2,5),
+                tick_value=tick,risk_penalty=D(0))
+    return dict(source="SYNTHETIC",results=results,live_approved=False)
+
+if __name__=="__main__":
+    print(json.dumps(benchmark(),default=str,indent=2))
