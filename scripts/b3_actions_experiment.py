@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from pathlib import Path
 import os
 import hashlib
+import gzip
+from dataclasses import asdict
 root=Path(os.environ.get('B3_DATA_DIR','b3-data'))
 templates=root/'templates.zip'
 with ZipFile(templates) as z:
@@ -31,6 +33,12 @@ def checkpoint(frame):
     tmp=target.with_suffix('.tmp')
     tmp.write_text(json.dumps(dict(frames=frame,frame_limit=max_frames,trade_limit=max_trades,trade_counts={k:len(v) for k,v in trades.items()},errors=dict(errors),templates=dict(counts),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False)))
     os.replace(tmp,target)
+    # Atomic snapshot of selected candidates; never includes credentials.
+    snapshot=root/'B3_selected_candidates.json.gz'
+    pending=snapshot.with_suffix('.tmp')
+    with gzip.open(pending,'wt',encoding='utf-8') as stream:
+        json.dump(dict(frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trades={k:[asdict(t) for t in v] for k,v in trades.items()}),stream,default=str)
+    os.replace(pending,snapshot)
 
 processed=0
 with pcap.open('rb') as f:
