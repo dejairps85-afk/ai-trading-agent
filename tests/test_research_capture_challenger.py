@@ -43,3 +43,28 @@ class CaptureChallengerTests(unittest.TestCase):
         for changes in (dict(dataset_id="other"), dict(test_end_ns=201), dict(train_end_ns=100)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.compare(replace(self.challenger, **changes))
+
+    def test_every_capture_gate_failure_blocks_even_superior_candidate(self):
+        invalid = {
+            "capture_fully_verified": False, "provenance_verified": False,
+            "catalog_verified": False, "decoder_verified": False,
+            "capture_kind": "certification", "date_audit": {"date_consistent": False},
+            "failures": ["sequence gap"], "template_compile_errors": {"156": "error"},
+            "capture_sha256": "invalid", "template_sha256": "invalid",
+        }
+        for field, value in invalid.items():
+            with self.subTest(field=field):
+                report = dict(self.report, **{field: value})
+                result = compare_capture_models(report, self.champion,
+                                                self.challenger, **self.policy)
+                for key in ("eligible_for_review", "screen_passed",
+                            "training_approved", "deployment_approved", "live_approved"):
+                    self.assertFalse(result[key])
+
+    def test_changed_capture_or_template_cannot_reuse_evaluations(self):
+        for field in ("capture_sha256", "template_sha256"):
+            with self.subTest(field=field):
+                report = dict(self.report, **{field: "c"*64})
+                with self.assertRaises(ValueError):
+                    compare_capture_models(report, self.champion,
+                                           self.challenger, **self.policy)
