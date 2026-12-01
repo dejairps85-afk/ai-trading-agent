@@ -1,0 +1,42 @@
+name: External WDO data audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/win-wdo-trustworthy-ingestion]
+    paths: ['.github/workflows/external-wdo-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyarrow==18.1.0
+      - name: Download and audit source
+        run: |
+          git clone --depth 1 https://github.com/arturfc/channel-breakout-analysis.git source
+          git -C source rev-parse HEAD > source-commit.txt
+          python - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          import pyarrow.parquet as pq
+          p = Path("source/WDO_dados.parquet")
+          f = pq.ParquetFile(p)
+          rows = 0
+          nulls = {}
+          for batch in f.iter_batches(batch_size=65536):
+              rows += batch.num_rows
+              for name, col in zip(batch.schema.names, batch.columns):
+                  nulls[name] = nulls.get(name, 0) + col.null_count
+          assert rows > 0 and rows == f.metadata.num_rows
+          report = dict(source_commit=Path("source-commit.txt").read_text().strip(), sha256=hashlib.sha256(p.read_bytes()).hexdigest(), rows=rows, schema=str(f.schema_arrow), nulls=nulls, license_verified=False, training_approved=False, live_approved=False)
+          Path("audit.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: external-wdo-audit
+          path: audit.json
