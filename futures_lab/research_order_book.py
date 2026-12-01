@@ -8,6 +8,7 @@ class ResearchBook:
         self.valid = False
 
     def reset(self, sequence, orders):
+        self.valid = False
         staged = {}
         for oid, side, price, qty in orders:
             price = Decimal(str(price))
@@ -58,3 +59,20 @@ class ResearchBook:
         bid = sum(q for s,p,q in self.orders.values() if s == 'bid')
         ask = sum(q for s,p,q in self.orders.values() if s == 'ask')
         return Decimal(bid-ask)/Decimal(bid+ask) if bid+ask else None
+
+    def best_quotes(self):
+        if not self.valid:
+            raise ValueError('book invalid')
+        bid = max((p for s,p,q in self.orders.values() if s == 'bid'), default=None)
+        ask = min((p for s,p,q in self.orders.values() if s == 'ask'), default=None)
+        if bid is None or ask is None or bid >= ask:
+            return None
+        return bid, ask
+
+    def depth_at(self, side, price):
+        if not self.valid:
+            raise ValueError('book invalid')
+        if side not in ('bid','ask'):
+            raise ValueError('invalid side')
+        price = Decimal(str(price))
+        return sum(q for s,p,q in self.orders.values() if s == side and p == price)
