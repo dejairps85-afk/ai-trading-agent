@@ -40,6 +40,7 @@ def checkpoint(frame):
         json.dump(dict(frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trades={k:[asdict(t) for t in v] for k,v in trades.items()}),stream,default=str)
     os.replace(pending,snapshot)
 
+validation_only=os.environ.get('B3_VALIDATION_ONLY','true').lower() == 'true'
 processed=0
 with pcap.open('rb') as f:
     for n,(_,raw) in enumerate(dpkt.pcap.Reader(f),1):
@@ -85,8 +86,9 @@ with pcap.open('rb') as f:
         if n%100000==0: print('Frames:',n,'trades:',{k:len(v) for k,v in trades.items()},flush=True)
 checkpoint(processed)
 report=dict(frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
+report['validation_only']=validation_only
 for sym,rows in trades.items():
-    if len(rows)<400: continue
+    if validation_only or len(rows)<400: continue
     try:
         report['models'][sym]={}
         for window in (20,50,100):
