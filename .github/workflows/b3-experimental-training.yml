@@ -6,6 +6,11 @@ on:
         description: Verify archive without training
         type: boolean
         default: true
+      max_trades:
+        description: Maximum selected trades per contract
+        type: choice
+        options: ['100000', '250000', '500000', '1000000']
+        default: '250000'
       capture_id:
         description: Google Drive file ID of original MBO ZIP
         required: true
@@ -105,6 +110,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && !inputs.audit_only
         env:
           PYTHONPATH: .
+          B3_MAX_TRADES: ${{ inputs.max_trades || '250000' }}
+          B3_VALIDATION_ONLY: 'true'
         run: python scripts/b3_actions_experiment.py
       - name: Summarize experimental results
         if: always()
