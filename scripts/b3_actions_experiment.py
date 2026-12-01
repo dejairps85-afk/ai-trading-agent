@@ -33,6 +33,9 @@ last_sequence=None
 last_capture_time=None
 aggressor_fields=Counter()
 trade_entries=Counter()
+entry_types=defaultdict(Counter)
+entry_actions=defaultdict(Counter)
+unmapped_entries=0
 cap_skips=Counter()
 seen=defaultdict(set)
 capture_digest=hashlib.sha256()
@@ -45,8 +48,8 @@ def checkpoint(frame):
     tmp=target.with_suffix('.tmp')
     tmp.write_text(json.dumps(dict(schema_version=1,capture_sha256=capture_sha256,frames=frame,frame_limit=max_frames,trade_limit=max_trades,trade_counts={k:len(v) for k,v in trades.items()},errors=dict(errors),templates=dict(counts),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False)))
     os.replace(tmp,target)
-    # Atomic snapshot of selected candidates; never includes credentials.
-    snapshot=root/'B3_selected_candidates.json.gz'
+    # Atomic aggregate checkpoint; not a resumable candidate snapshot.
+    snapshot=root/'B3_candidate_counts.json.gz'
     pending=snapshot.with_suffix('.tmp')
     with gzip.open(pending,'wt',encoding='utf-8') as stream:
         json.dump(dict(schema_version=1,capture_sha256=capture_sha256,frame_limit=max_frames,trade_limit=max_trades,frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trade_counts={k:len(v) for k,v in trades.items()}),stream,default=str)
@@ -98,7 +101,11 @@ with pcap.open('rb') as f:
                 for e in msg['MDEntries']:
                     sid=e.get('SecurityID')
                     sym=symbols.get(sid,'')
+                    if not sym:
+                        unmapped_entries+=1
                     if not re.fullmatch(r'(WIN[GJMQVZ]|WDO[FGHJKMNQUVXZ])[0-9]{2}',sym): continue
+                    entry_types[sym][str(e.get('MDEntryType'))]+=1
+                    entry_actions[sym][str(e.get('MDUpdateAction'))]+=1
                     if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
                     trade_entries[sym]+=1
                     for field,value in e.items():
@@ -120,6 +127,10 @@ with pcap.open('rb') as f:
 checkpoint(processed)
 report=dict(capture_sha256=capture_sha256,frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 report['validation_only']=validation_only
+report['entry_types_by_contract']={k:dict(v) for k,v in entry_types.items()}
+report['entry_actions_by_contract']={k:dict(v) for k,v in entry_actions.items()}
+report['unmapped_entries']=unmapped_entries
+report['order_book_reconstructed']=False
 report['observed_udp_destinations']=dict(udp_destinations)
 report['destination_inventory_scope']='IPv4 UDP packets in bounded capture prefix; destination alone does not identify instrument coverage.'
 report['packet_sequence_observations']=dict(sequence_audit)
@@ -144,5 +155,5 @@ out=root/'B3_experimental_training_report.json'
 out.write_text(json.dumps(report,default=str,indent=2))
 print('Contratos:',report['trade_counts'])
 print('Relatório:',out)
-print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
+print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','entry_types_by_contract','entry_actions_by_contract','unmapped_entries','order_book_reconstructed','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
 
