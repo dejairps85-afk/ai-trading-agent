@@ -1,4 +1,4 @@
-import dpkt, struct, json, re
+import dpkt, struct, json, re, socket
 from zipfile import ZipFile
 from collections import Counter, defaultdict
 from decimal import Decimal
@@ -28,6 +28,7 @@ trades=defaultdict(list)
 counts=Counter()
 errors=Counter()
 sequence_audit=Counter()
+udp_destinations=Counter()
 last_sequence=None
 last_capture_time=None
 aggressor_fields=Counter()
@@ -62,6 +63,7 @@ with pcap.open('rb') as f:
         try:
             ip=dpkt.ethernet.Ethernet(raw).data
             if not isinstance(ip,dpkt.ip.IP) or not isinstance(ip.data,dpkt.udp.UDP): continue
+            udp_destinations[f'{socket.inet_ntoa(ip.dst)}:{ip.data.dport}']+=1
             if ip.dst!=bytes([239,90,110,2]) or ip.data.dport!=22001: continue
             data=bytes(ip.data.data)
             seq,a,b,size=struct.unpack('>IHHH',data[:10])
@@ -116,6 +118,8 @@ with pcap.open('rb') as f:
 checkpoint(processed)
 report=dict(capture_sha256=capture_sha256,frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 report['validation_only']=validation_only
+report['observed_udp_destinations']=dict(udp_destinations)
+report['destination_inventory_scope']='IPv4 UDP packets in bounded capture prefix; destination alone does not identify instrument coverage.'
 report['packet_sequence_observations']=dict(sequence_audit)
 report['sequence_certified']=False
 report['exchange_trade_chronology_verified']=False
