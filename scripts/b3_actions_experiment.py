@@ -142,4 +142,5 @@ out=root/'B3_experimental_training_report.json'
 out.write_text(json.dumps(report,default=str,indent=2))
 print('Contratos:',report['trade_counts'])
 print('Relatório:',out)
+print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
 
