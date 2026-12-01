@@ -1,0 +1,59 @@
+name: B3 experimental training
+on:
+  workflow_dispatch:
+    inputs:
+      capture_id:
+        description: Google Drive file ID of recovered PCAP (not ZIP)
+        required: true
+        type: string
+      templates_id:
+        description: Google Drive file ID of templates.zip
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 google-auth requests
+      - name: Download private inputs
+        env:
+          DRIVE_CREDENTIALS: ${{ secrets.B3_DRIVE_READONLY_JSON }}
+          CAPTURE_ID: ${{ inputs.capture_id }}
+          TEMPLATES_ID: ${{ inputs.templates_id }}
+        run: |
+          python - <<'PY'
+          import os, json, re
+          from pathlib import Path
+          from google.oauth2.service_account import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          credentials = Credentials.from_service_account_info(json.loads(os.environ['DRIVE_CREDENTIALS']), scopes=['https://www.googleapis.com/auth/drive.readonly'])
+          session = AuthorizedSession(credentials)
+          root = Path('b3-data')
+          root.mkdir()
+          for key, name in [('CAPTURE_ID','capture.pcap'),('TEMPLATES_ID','templates.zip')]:
+              fid = os.environ[key]
+              if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
+                  raise ValueError('Invalid file ID')
+              with session.get('https://www.googleapis.com/drive/v3/files/'+fid,params={'alt':'media'},stream=True,timeout=120) as response:
+                  response.raise_for_status()
+                  with (root/name).open('wb') as out:
+                      for chunk in response.iter_content(1024*1024):
+                          out.write(chunk)
+          PY
+      - name: Run exploratory benchmark
+        env:
+          PYTHONPATH: .
+        run: python scripts/b3_actions_experiment.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-experimental-report
+          path: b3-data/B3_experimental_training_report.json
+          if-no-files-found: error
+          retention-days: 7
