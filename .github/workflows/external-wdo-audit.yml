@@ -60,3 +60,30 @@ jobs:
         with:
           name: external-wdo-benchmark
           path: benchmark.json
+      - name: Install research dependencies for automatic checks
+        run: pip install numpy==1.26.4 pandas==2.2.3 scikit-learn==1.5.2
+      - name: Validate historical data and fit synthetic smoke benchmark
+        run: |
+          python - <<'PY'
+          import json
+          import numpy as np
+          import pandas as pd
+          from pathlib import Path
+          from scripts.external_wdo_benchmark import prepare, benchmark
+          d = prepare(Path("source/WDO_dados.parquet"))
+          print(json.dumps({"eligible_rows":len(d),"sessions":int(d.session.nunique()),"first":str(d.time.min()),"last":str(d.time.max())}))
+          rng = np.random.default_rng(42)
+          n = 3000
+          x = rng.normal(size=(n,5))
+          synthetic = pd.DataFrame(x,columns=["r1","r5","range","body","volume"])
+          synthetic["session"] = np.repeat(pd.date_range("2020-01-01",periods=30).date,100)
+          synthetic["target_points"] = np.sign(x[:,0]+rng.normal(size=n))*0.5
+          report = benchmark(synthetic,1.0)
+          report["synthetic_only"] = True
+          Path("synthetic-benchmark.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-model-smoke-test
+          path: synthetic-benchmark.json
