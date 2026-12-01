@@ -27,6 +27,12 @@ symbols={}
 trades=defaultdict(list)
 counts=Counter()
 errors=Counter()
+sequence_audit=Counter()
+last_sequence=None
+last_capture_time=None
+aggressor_fields=Counter()
+trade_entries=Counter()
+cap_skips=Counter()
 seen=defaultdict(set)
 capture_digest=hashlib.sha256()
 with pcap.open('rb') as source:
@@ -48,7 +54,7 @@ def checkpoint(frame):
 validation_only=os.environ.get('B3_VALIDATION_ONLY','true').lower() == 'true'
 processed=0
 with pcap.open('rb') as f:
-    for n,(_,raw) in enumerate(dpkt.pcap.Reader(f),1):
+    for n,(capture_time,raw) in enumerate(dpkt.pcap.Reader(f),1):
         if n>max_frames: break
         processed=n
         if n%100000==0:
@@ -60,6 +66,18 @@ with pcap.open('rb') as f:
             data=bytes(ip.data.data)
             seq,a,b,size=struct.unpack('>IHHH',data[:10])
             if (a,b)!=(1,1) or size!=len(data)-10: raise ValueError('framing')
+            sequence_audit['packets']+=1
+            if last_sequence is not None:
+                delta=(seq-last_sequence) % (2**32)
+                if delta==0: sequence_audit['adjacent_duplicates']+=1
+                elif delta>=2**31: sequence_audit['backward_or_reset']+=1
+                elif delta>1:
+                    sequence_audit['forward_gap_events']+=1
+                    sequence_audit['forward_gap_slots']+=delta-1
+            last_sequence=seq
+            if last_capture_time is not None and capture_time<last_capture_time:
+                sequence_audit['capture_timestamp_regressions']+=1
+            last_capture_time=capture_time
             payload=data[10:]
             c=Cursor(payload)
             if not c.pmap()[0]: raise ValueError('implicit template')
@@ -78,7 +96,13 @@ with pcap.open('rb') as f:
                     sym=symbols.get(sid,'')
                     if not re.fullmatch(r'(WIN[GJMQVZ]|WDO[FGHJKMNQUVXZ])[0-9]{2}',sym): continue
                     if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
-                    if len(trades[sym])>=max_trades: continue
+                    trade_entries[sym]+=1
+                    for field,value in e.items():
+                        if 'aggress' in field.lower() and value is not None:
+                            aggressor_fields[field]+=1
+                    if len(trades[sym])>=max_trades:
+                        cap_skips[sym]+=1
+                        continue
                     row=SimpleNamespace(fields=e,security_id=sid,symbol=sym)
                     for t in extract_candidates([row],trade_type='2',new_action=0,tick_sizes={'WIN':Decimal('5'),'WDO':Decimal('0.5')}):
                         if (sid,t.trade_id) in seen[sym]:
@@ -92,6 +116,13 @@ with pcap.open('rb') as f:
 checkpoint(processed)
 report=dict(capture_sha256=capture_sha256,frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 report['validation_only']=validation_only
+report['packet_sequence_observations']=dict(sequence_audit)
+report['sequence_certified']=False
+report['exchange_trade_chronology_verified']=False
+report['aggressor_field_presence']=dict(aggressor_fields)
+report['trade_entries_before_cap']=dict(trade_entries)
+report['entries_skipped_due_to_cap']=dict(cap_skips)
+report['audit_scope']='Selected multicast stream, bounded prefix; sequence resets and fragmentation semantics not certified; capture timestamps are not exchange timestamps.'
 for sym,rows in trades.items():
     if validation_only or len(rows)<400: continue
     try:
