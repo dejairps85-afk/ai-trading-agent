@@ -1,0 +1,72 @@
+import dpkt, struct, json, re
+from zipfile import ZipFile
+from collections import Counter, defaultdict
+from decimal import Decimal
+from futures_lab.fast_xml_registry import load_decoders
+from futures_lab.fast_cursor import Cursor
+from futures_lab.umdf_trade_candidate import extract_candidates
+from futures_lab.research_event_benchmark import compare_events
+from types import SimpleNamespace
+from pathlib import Path
+import os
+root=Path(os.environ.get('B3_DATA_DIR','b3-data'))
+templates=root/'templates.zip'
+with ZipFile(templates) as z:
+    xml=z.read('templates-5.1.19.xml')
+decoders={i:load_decoders(xml,[i])[i] for i in (156,158)}
+pcap=root/'capture.pcap'
+assert pcap.exists(), 'PCAP ausente'
+symbols={}
+trades=defaultdict(list)
+counts=Counter()
+errors=Counter()
+seen=defaultdict(set)
+with pcap.open('rb') as f:
+    for n,(_,raw) in enumerate(dpkt.pcap.Reader(f),1):
+        if n>500000: break
+        try:
+            ip=dpkt.ethernet.Ethernet(raw).data
+            if not isinstance(ip,dpkt.ip.IP) or not isinstance(ip.data,dpkt.udp.UDP): continue
+            if ip.dst!=bytes([239,90,110,2]) or ip.data.dport!=22001: continue
+            data=bytes(ip.data.data)
+            seq,a,b,size=struct.unpack('>IHHH',data[:10])
+            if (a,b)!=(1,1) or size!=len(data)-10: raise ValueError('framing')
+            payload=data[10:]
+            c=Cursor(payload)
+            if not c.pmap()[0]: raise ValueError('implicit template')
+            tid=c.integer()
+            counts[tid]+=1
+            if tid not in decoders: continue
+            msg=decoders[tid](payload)
+            if tid==156:
+                for e in msg['RelatedSym']:
+                    sid,sym=e['SecurityID'],e['Symbol']
+                    if sid in symbols and symbols[sid]!=sym: raise RuntimeError('Conflicting definition')
+                    symbols[sid]=sym
+            else:
+                for e in msg['MDEntries']:
+                    sid=e.get('SecurityID')
+                    sym=symbols.get(sid,'')
+                    if not re.fullmatch(r'(WIN[GJMQVZ]|WDO[FGHJKMNQUVXZ])[0-9]{2}',sym): continue
+                    if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
+                    if len(trades[sym])>=10000: continue
+                    row=SimpleNamespace(fields=e,security_id=sid,symbol=sym)
+                    for t in extract_candidates([row],trade_type='2',new_action=0,tick_sizes={'WIN':Decimal('5'),'WDO':Decimal('0.5')}):
+                        if t.trade_id in seen[sym]: raise ValueError('duplicate trade')
+                        seen[sym].add(t.trade_id)
+                        trades[sym].append(t)
+        except (ValueError,KeyError,TypeError,IndexError,struct.error,dpkt.UnpackError) as exc:
+            errors[type(exc).__name__+':'+str(exc)[:100]]+=1
+        if n%100000==0: print('Frames:',n,'trades:',{k:len(v) for k,v in trades.items()},flush=True)
+report=dict(mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
+for sym,rows in trades.items():
+    if len(rows)<400: continue
+    try:
+        report['models'][sym]=compare_events(rows,window=20,threshold_ticks=1,train_percent=70)
+    except ValueError as exc:
+        report['models'][sym]={'status':'blocked','reason':str(exc)}
+out=root/'B3_experimental_training_report.json'
+out.write_text(json.dumps(report,default=str,indent=2))
+print('Contratos:',report['trade_counts'])
+print('Relatório:',out)
+
