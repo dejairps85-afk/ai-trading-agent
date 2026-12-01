@@ -18,7 +18,19 @@ def capture_retrain(report, rows, *, symbol, split_options, min_samples):
         cutoff_ns=split_options["test_start"],
         min_samples=min_samples,
         embargo_ns=split_options.get("embargo_ns", 0))
-    return dict(result, capture_sha256=report["capture_sha256"],
+    # Evaluate the frozen candidate only after fitting; never tune on holdout.
+    candidate = result.get("candidate")
+    holdout = partitions["test"]
+    evaluation = dict(holdout_status="not_evaluated")
+    if candidate is not None and holdout:
+        predictions = [candidate.decide(sample.inputs).direction for sample in holdout]
+        signals = sum(p in (-1, 1) for p in predictions)
+        correct = sum(p in (-1, 1) and p == sample.target
+                      for p, sample in zip(predictions, holdout))
+        evaluation = dict(holdout_status="evaluated", holdout_signals=signals,
+                          holdout_correct=correct,
+                          holdout_directional_accuracy=correct / signals if signals else None)
+    return dict(result, **evaluation, capture_sha256=report["capture_sha256"],
                 template_sha256=report["template_sha256"],
                 holdout_count=len(partitions["test"]),
                 training_approved=False, deployment_approved=False,
