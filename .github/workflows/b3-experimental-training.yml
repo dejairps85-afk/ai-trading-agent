@@ -1,7 +1,14 @@
 name: B3 experimental training
 on:
+  push:
+    branches: [feature/win-wdo-trustworthy-ingestion]
+    paths: ['.github/workflows/b3-experimental-training.yml']
   workflow_dispatch:
     inputs:
+      audit_only:
+        description: Verify archive without training
+        type: boolean
+        default: true
       capture_id:
         description: Google Drive file ID of original MBO ZIP
         required: true
@@ -38,11 +45,12 @@ jobs:
       - name: Download private inputs
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          CAPTURE_ID: ${{ inputs.capture_id }}
+          CAPTURE_ID: ${{ inputs.capture_id || '1B5CQlnrKCdbkwDhMtzgo0NVCogXBnl3h' }}
+          AUDIT_ONLY: ${{ github.event_name == 'push' || inputs.audit_only }}
           TEMPLATES_ID: ${{ inputs.templates_id }}
         run: |
           python - <<'PY'
-          import os, json, re
+          import os, json, re, hashlib, zipfile
           from pathlib import Path
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import AuthorizedSession
@@ -51,18 +59,40 @@ jobs:
           root = Path('b3-data')
           root.mkdir()
           for key, name in [('CAPTURE_ID','capture.zip'),('TEMPLATES_ID','templates.zip')]:
+              if key == 'TEMPLATES_ID' and os.environ['AUDIT_ONLY'] == 'true':
+                  continue
               fid = os.environ[key]
               if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
                   raise ValueError('Invalid file ID')
-              with session.get('https://www.googleapis.com/drive/v3/files/'+fid,params={'alt':'media'},stream=True,timeout=120) as response:
+              url = 'https://www.googleapis.com/drive/v3/files/'+fid
+              meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+              meta.raise_for_status()
+              expected = meta.json()
+              digest = hashlib.md5()
+              sha = hashlib.sha256()
+              size = 0
+              with session.get(url,params={'alt':'media'},stream=True,timeout=120) as response:
                   response.raise_for_status()
                   with (root/name).open('wb') as out:
                       for chunk in response.iter_content(1024*1024):
                           out.write(chunk)
+                          digest.update(chunk)
+                          sha.update(chunk)
+                          size += len(chunk)
+              if size != int(expected['size']) or digest.hexdigest() != expected['md5Checksum']:
+                  raise ValueError('Drive integrity mismatch')
+              with zipfile.ZipFile(root/name) as z:
+                  if not z.infolist() or z.testzip() is not None:
+                      raise ValueError('ZIP integrity failure')
+                  report = {'bytes':size,'sha256':sha.hexdigest(),'zip_crc_verified':True,'members':[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()],'provenance_verified':False,'training_approved':False}
+              (root/(name+'.integrity.json')).write_text(json.dumps(report,indent=2))
+              print(json.dumps(report))
           PY
       - name: Recover capture
+        if: github.event_name == 'workflow_dispatch' && !inputs.audit_only
         run: python scripts/recover_b3_capture.py b3-data/capture.zip b3-data/capture.pcap
       - name: Run exploratory benchmark
+        if: github.event_name == 'workflow_dispatch' && !inputs.audit_only
         env:
           PYTHONPATH: .
         run: python scripts/b3_actions_experiment.py
@@ -92,6 +122,7 @@ jobs:
         with:
           name: b3-experimental-report
           path: |
+            b3-data/*.integrity.json
             b3-data/B3_experimental_training_report.json
             b3-data/capture.pcap.recovery.json
             b3-data/B3_extraction_progress.json
