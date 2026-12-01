@@ -32,3 +32,29 @@ class BookTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.apply(2,'execute','a',qty=3)
         self.assertFalse(b.valid)
+
+    def test_quotes_and_depth(self):
+        b=ResearchBook()
+        b.reset(1,[('a','bid',100,2),('b','bid',100,3),('c','ask',105,4)])
+        self.assertEqual(b.best_quotes(),(Decimal(100),Decimal(105)))
+        self.assertEqual(b.depth_at('bid',100),5)
+        b.apply(2,'execute','a',qty=1)
+        self.assertEqual(b.depth_at('bid',100),4)
+        b.apply(3,'cancel','c')
+        self.assertIsNone(b.best_quotes())
+
+    def test_invalid_snapshot_blocks_signals(self):
+        b=ResearchBook()
+        b.reset(1,[('a','bid',100,2)])
+        with self.assertRaises(ValueError):
+            b.reset(2,[('b','ask',105,0)])
+        self.assertFalse(b.valid)
+        with self.assertRaises(ValueError):
+            b.best_quotes()
+        with self.assertRaises(ValueError):
+            b.depth_at('bid',100)
+
+    def test_crossed_quotes(self):
+        b=ResearchBook()
+        b.reset(1,[('a','bid',105,2),('b','ask',100,3)])
+        self.assertIsNone(b.best_quotes())
