@@ -22,6 +22,11 @@ def documents(data, depth=0):
         raise ValueError("Unexpected archive nesting")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for info in archive.infolist():
+            name = info.filename.rsplit("/", 1)[-1].upper()
+            if name.endswith(".ZIP") and not name.startswith("SPRD"):
+                continue
+            if not name.endswith((".ZIP", ".XML")):
+                continue
             if info.file_size > 128 * 1024**2:
                 raise ValueError("Oversized archive member")
             if info.filename.lower().endswith(".zip"):
@@ -67,6 +72,8 @@ def main():
             if key in rows and rows[key] != row:
                 raise ValueError("Conflicting archives: "+str(key))
             rows[key] = row
+    if not rows:
+        raise ValueError("No WIN/WDO daily price reports found")
     print(json.dumps({"kind":"daily_summary","training_approved":False,
         "live_approved":False,"sources":sources,"rows":[rows[k] for k in sorted(rows)]},indent=2))
 
