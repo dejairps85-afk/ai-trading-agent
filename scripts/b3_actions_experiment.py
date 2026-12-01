@@ -16,6 +16,10 @@ with ZipFile(templates) as z:
 decoders={i:load_decoders(xml,[i])[i] for i in (156,158)}
 pcap=root/'capture.pcap'
 assert pcap.exists(), 'PCAP ausente'
+max_frames=int(os.environ.get('B3_MAX_FRAMES','2000000'))
+max_trades=int(os.environ.get('B3_MAX_TRADES','100000'))
+if not 1 <= max_frames <= 20000000 or not 400 <= max_trades <= 1000000:
+    raise ValueError('Invalid research limits')
 symbols={}
 trades=defaultdict(list)
 counts=Counter()
@@ -23,7 +27,7 @@ errors=Counter()
 seen=defaultdict(set)
 with pcap.open('rb') as f:
     for n,(_,raw) in enumerate(dpkt.pcap.Reader(f),1):
-        if n>500000: break
+        if n>max_frames: break
         try:
             ip=dpkt.ethernet.Ethernet(raw).data
             if not isinstance(ip,dpkt.ip.IP) or not isinstance(ip.data,dpkt.udp.UDP): continue
@@ -49,20 +53,27 @@ with pcap.open('rb') as f:
                     sym=symbols.get(sid,'')
                     if not re.fullmatch(r'(WIN[GJMQVZ]|WDO[FGHJKMNQUVXZ])[0-9]{2}',sym): continue
                     if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
-                    if len(trades[sym])>=10000: continue
+                    if len(trades[sym])>=max_trades: continue
                     row=SimpleNamespace(fields=e,security_id=sid,symbol=sym)
                     for t in extract_candidates([row],trade_type='2',new_action=0,tick_sizes={'WIN':Decimal('5'),'WDO':Decimal('0.5')}):
-                        if t.trade_id in seen[sym]: raise ValueError('duplicate trade')
-                        seen[sym].add(t.trade_id)
+                        if (sid,t.trade_id) in seen[sym]:
+                            errors['duplicate trade']+=1
+                            continue
+                        seen[sym].add((sid,t.trade_id))
                         trades[sym].append(t)
         except (ValueError,KeyError,TypeError,IndexError,struct.error,dpkt.UnpackError) as exc:
             errors[type(exc).__name__+':'+str(exc)[:100]]+=1
         if n%100000==0: print('Frames:',n,'trades:',{k:len(v) for k,v in trades.items()},flush=True)
-report=dict(mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
+report=dict(frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 for sym,rows in trades.items():
     if len(rows)<400: continue
     try:
-        report['models'][sym]=compare_events(rows,window=20,threshold_ticks=1,train_percent=70)
+        report['models'][sym]={}
+        for window in (20,50,100):
+            try:
+                report['models'][sym][str(window)]=compare_events(rows,window=window,threshold_ticks=1,train_percent=70,walk_forward=True)
+            except ValueError as exc:
+                report['models'][sym][str(window)]={'status':'blocked','reason':str(exc)}
     except ValueError as exc:
         report['models'][sym]={'status':'blocked','reason':str(exc)}
 out=root/'B3_experimental_training_report.json'
