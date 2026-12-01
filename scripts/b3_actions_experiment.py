@@ -28,16 +28,21 @@ trades=defaultdict(list)
 counts=Counter()
 errors=Counter()
 seen=defaultdict(set)
+capture_digest=hashlib.sha256()
+with pcap.open('rb') as source:
+    for chunk in iter(lambda: source.read(8*1024*1024), b''):
+        capture_digest.update(chunk)
+capture_sha256=capture_digest.hexdigest()
 def checkpoint(frame):
     target=root/'B3_extraction_progress.json'
     tmp=target.with_suffix('.tmp')
-    tmp.write_text(json.dumps(dict(frames=frame,frame_limit=max_frames,trade_limit=max_trades,trade_counts={k:len(v) for k,v in trades.items()},errors=dict(errors),templates=dict(counts),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False)))
+    tmp.write_text(json.dumps(dict(schema_version=1,capture_sha256=capture_sha256,frames=frame,frame_limit=max_frames,trade_limit=max_trades,trade_counts={k:len(v) for k,v in trades.items()},errors=dict(errors),templates=dict(counts),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False)))
     os.replace(tmp,target)
     # Atomic snapshot of selected candidates; never includes credentials.
     snapshot=root/'B3_selected_candidates.json.gz'
     pending=snapshot.with_suffix('.tmp')
     with gzip.open(pending,'wt',encoding='utf-8') as stream:
-        json.dump(dict(frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trades={k:[asdict(t) for t in v] for k,v in trades.items()}),stream,default=str)
+        json.dump(dict(schema_version=1,capture_sha256=capture_sha256,frame_limit=max_frames,trade_limit=max_trades,frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trades={k:[asdict(t) for t in v] for k,v in trades.items()}),stream,default=str)
     os.replace(pending,snapshot)
 
 validation_only=os.environ.get('B3_VALIDATION_ONLY','true').lower() == 'true'
@@ -85,7 +90,7 @@ with pcap.open('rb') as f:
             errors[type(exc).__name__+':'+str(exc)[:100]]+=1
         if n%100000==0: print('Frames:',n,'trades:',{k:len(v) for k,v in trades.items()},flush=True)
 checkpoint(processed)
-report=dict(frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
+report=dict(capture_sha256=capture_sha256,frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 report['validation_only']=validation_only
 for sym,rows in trades.items():
     if validation_only or len(rows)<400: continue
