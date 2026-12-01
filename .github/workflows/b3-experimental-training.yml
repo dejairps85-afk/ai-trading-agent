@@ -66,6 +66,27 @@ jobs:
         env:
           PYTHONPATH: .
         run: python scripts/b3_actions_experiment.py
+      - name: Summarize experimental results
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path('b3-data/B3_experimental_training_report.json')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('## B3 exploratory research\n\n')
+              out.write('Production and live trading approval: **false**\n\n')
+              if not p.exists():
+                  out.write('No completed training report. Inspect progress and job logs.\n')
+              else:
+                  report = json.loads(p.read_text())
+                  out.write(f"Frames processed: {report.get('frames_processed', 'unknown')}\n\n")
+                  out.write('| Contract | Selected trades | Evaluated windows |\n|---|---:|---|\n')
+                  for symbol, count in sorted(report['trade_counts'].items()):
+                      windows = report.get('models', {}).get(symbol, {})
+                      out.write(f"| {symbol} | {count} | {', '.join(w for w in windows if w.isdigit()) or 'none'} |\n")
+                  out.write('\nResults remain exploratory; capture provenance is not verified.\n')
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
