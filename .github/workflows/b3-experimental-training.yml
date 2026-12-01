@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       capture_id:
-        description: Google Drive file ID of recovered PCAP (not ZIP)
+        description: Google Drive file ID of original MBO ZIP
         required: true
         type: string
       templates_id:
@@ -37,7 +37,7 @@ jobs:
           session = AuthorizedSession(credentials)
           root = Path('b3-data')
           root.mkdir()
-          for key, name in [('CAPTURE_ID','capture.pcap'),('TEMPLATES_ID','templates.zip')]:
+          for key, name in [('CAPTURE_ID','capture.zip'),('TEMPLATES_ID','templates.zip')]:
               fid = os.environ[key]
               if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
                   raise ValueError('Invalid file ID')
@@ -47,6 +47,8 @@ jobs:
                       for chunk in response.iter_content(1024*1024):
                           out.write(chunk)
           PY
+      - name: Recover capture
+        run: python scripts/recover_b3_capture.py b3-data/capture.zip b3-data/capture.pcap
       - name: Run exploratory benchmark
         env:
           PYTHONPATH: .
@@ -54,6 +56,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: b3-experimental-report
-          path: b3-data/B3_experimental_training_report.json
+          path: |
+            b3-data/B3_experimental_training_report.json
+            b3-data/capture.pcap.recovery.json
           if-no-files-found: error
           retention-days: 7
