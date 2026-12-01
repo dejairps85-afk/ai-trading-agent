@@ -47,3 +47,6 @@ Pasta dataset 1e_zPP79XS-W9HtVMaoyUoGLGpv831que: B3_trades_experimental_clean.pa
 
 ## Checkpoint — auditoria Parquet eb20ed7
 Arquivo Parquet recuperado integralmente (71365570 bytes); ambiente local sem pyarrow/duckdb/polars/fastparquet. Commit eb20ed71c3040a87ad1e3fbfda9d8d1cd1c0c9b9 cria scripts/audit_existing_parquet.py, leitura em lotes, SHA256, schema, contagem de linhas/nulos/contratos. Ainda não executado; próximo integrar ao ambiente remoto existente ou usar CSV para auditoria local. Cronologia, duplicidades e validade econômica ainda pendentes. Sem aprovação de treino/live.
+
+## Checkpoint — workflow Parquet d1033f1
+Criado .github/workflows/recovered-parquet-audit.yml no commit d1033f1c4edb05ac083c5fcf26f22eae2c46f2ad. OIDC existente, download somente do parquet 71365570 bytes com verificação MD5/tamanho, PyArrow 18.1.0, auditoria em lotes, artefato audit.json, timeout 20 minutos. Push restrito aos arquivos do auditor e workflow; dispatch manual disponível na configuração. Consulta inicial: {"workflow_runs":[]} . Não afirmar execução sem run confirmado; verificar acesso do service account ao parquet e resultado antes de avançar. Sem treinamento ou alteração de modelos.
