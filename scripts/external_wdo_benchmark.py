@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -55,7 +56,7 @@ def benchmark(d, cost):
         equity = np.r_[0,np.cumsum(pnl)]
         gains = pnl[pnl>0].sum()
         losses = -pnl[pnl<0].sum()
-        return dict(rows=len(frame),accuracy=float(np.mean(pred==actual)),trades=int(np.count_nonzero(pred)),net_points=float(pnl.sum()),max_drawdown_points=float(np.max(np.maximum.accumulate(equity)-equity)),profit_factor=float(gains/losses) if losses else None)
+        return dict(balanced_accuracy=float(balanced_accuracy_score(actual,pred)),confusion_matrix=confusion_matrix(actual,pred,labels=[-1,0,1]).tolist(),rows=len(frame),accuracy=float(np.mean(pred==actual)),trades=int(np.count_nonzero(pred)),net_points=float(pnl.sum()),max_drawdown_points=float(np.max(np.maximum.accumulate(equity)-equity)),profit_factor=float(gains/losses) if losses else None)
     result = {}
     majority = int(y.value_counts().index[0])
     for name,model in models.items():
@@ -63,7 +64,7 @@ def benchmark(d, cost):
         result[name] = {k:metrics(f,model.predict(f[features])) for k,f in [("validation",validation),("test",test)]}
     for name,value in [("flat",0),("majority",majority)]:
         result[name] = {k:metrics(f,np.full(len(f),value)) for k,f in [("validation",validation),("test",test)]}
-    return dict(sessions=[a,b-a,len(days)-b],cost_points=cost,models=result,training_approved=False,live_approved=False)
+    return dict(split_dates={"train":[str(days[0]),str(days[a-1])],"validation":[str(days[a]),str(days[b-1])],"test":[str(days[b]),str(days[-1])]},sessions=[a,b-a,len(days)-b],cost_points=cost,models=result,training_approved=False,live_approved=False)
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser()
