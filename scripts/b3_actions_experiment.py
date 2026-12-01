@@ -49,10 +49,12 @@ def checkpoint(frame):
     snapshot=root/'B3_selected_candidates.json.gz'
     pending=snapshot.with_suffix('.tmp')
     with gzip.open(pending,'wt',encoding='utf-8') as stream:
-        json.dump(dict(schema_version=1,capture_sha256=capture_sha256,frame_limit=max_frames,trade_limit=max_trades,frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trades={k:[asdict(t) for t in v] for k,v in trades.items()}),stream,default=str)
+        json.dump(dict(schema_version=1,capture_sha256=capture_sha256,frame_limit=max_frames,trade_limit=max_trades,frames=frame,template_sha256=hashlib.sha256(xml).hexdigest(),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,trade_counts={k:len(v) for k,v in trades.items()}),stream,default=str)
     os.replace(pending,snapshot)
 
-validation_only=os.environ.get('B3_VALIDATION_ONLY','true').lower() == 'true'
+if os.environ.get('B3_VALIDATION_ONLY','true').lower() != 'true':
+    raise ValueError('Real capture fitting is disabled pending provenance and license approval')
+validation_only=True
 processed=0
 with pcap.open('rb') as f:
     for n,(capture_time,raw) in enumerate(dpkt.pcap.Reader(f),1):
