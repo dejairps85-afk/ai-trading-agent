@@ -1,0 +1,33 @@
+# AI Trading Agent — memória persistente
+Atualizado: 2026-12-01. Leia este arquivo antes de qualquer intervenção. Atualize após cada avanço material; preserve histórico e diferencie evidência de relato.
+
+## Objetivo e regras
+Robô inteligente WIN/WDO, tape reading, ML supervisionado, ensemble, Q-learning e aprendizado adaptativo. Usuário autorizou evolução autônoma sem confirmações repetitivas. Não alterar main, não substituir modelos existentes automaticamente, não habilitar ordens reais, não treinar capturas não verificadas. Disponibilidade pública dos dados não substitui verificação técnica. Não publicar segredos.
+Branch: feature/win-wdo-trustworthy-ingestion.
+
+## Infraestrutura existente
+Google Drive (pasta 1hZtQZbTYN_icYhim_Q0JPyY86iSy546d), Google Cloud service account, OIDC/Workload Identity Federation, GitHub Actions. Workflow .github/workflows/b3-experimental-training.yml. Notebook notebooks/B3_Experimental_Training.ipynb. Script scripts/b3_actions_experiment.py. Não reconfigurar credenciais sem evidência de falha.
+Fonte B3: https://www.b3.com.br/en_us/solutions/platforms/puma-trading-system/for-developers-and-vendors/fix-fast-umdf/
+
+## Evidências confirmadas
+- CI 46727264800, commit 53eca7af20f05008ca84fe987c02d62d1f4ce365: 602 testes, 601 aprovados, 1 ignorado; teste frozen candidate holdout aprovado.
+- Commit 024912444920e57ff0ddc8e4b4efdb04920d568d: avaliação direcional do candidato congelado em holdout; commit 53eca7a adiciona testes.
+- research_capture_retrain.py separa holdout do fit. research_capture_gate.py exige proveniência, catálogo, decoder, origem e datas verificadas.
+- Notebook anterior contém extração de 500 mil frames e comparação experimental. Script Actions atual força validation_only=True; não confundir extração com treinamento.
+- research_event_benchmark.py limita treino experimental a 500 amostras; research_forest.py a 1000, research_boosting.py a 500, research_event_walk.py a 500. Procurar implementações alternativas e histórico antes de modificar.
+
+## Histórico relatado, verificar nos logs antes de usar como evidência
+- Colab: 500 mil frames, 10.518 negócios; treino experimental 348/150 amostras WINJ25.
+- Captura de 6,96 GB; 2 milhões de frames, 101.553 negócios selecionados; execução 46674328523.
+- Execução 46692134439: relatados 5 milhões de frames, 1.054.276 negócios identificados, 255.667 selecionados, zero erros. Auditoria 46698597578. Limites de extração relatados 5 milhões/250 mil por contrato; não confundir com capacidade ML.
+- Arquivos relatados: MBO_DRV_Incremental_FeedA.zip, SPRD261130.zip, IN261201.zip, PR261130.zip, boletins de outubro WIN/WDO. Verificar inventário e identidade antes de uso.
+
+## Próxima ação concreta
+1. Conferir HEAD e workflows recentes, especialmente auditoria 46698597578 e artefatos de dados. Registrar evidências e bloqueios específicos.
+2. Localizar pipeline mais avançado e resultados de treino anteriores. Reutilizar, não reconstruir. Verificar origem, integridade e cronologia; não inferir agressor ausente.
+3. Avançar treinamento offline somente com dados verificados; separar treino/validação/teste cronológicos; preservar modelos; comparar baseline, custos, drawdown e retorno fora da amostra. Se não houver dados elegíveis, resolver causa concreta ou informar ação necessária.
+4. Conector atual não oferece dispatch direto; não afirmar execução sem run ID. Evitar gatilhos caros ou repetidos sem limites.
+5. Registrar commit, run ID, resultado, dados/modelos utilizados, limitações e próximo passo aqui. Testes de software não equivalem a treino ou rentabilidade.
+
+## Protocolo de retomada
+Ler este arquivo, verificar HEAD e logs atuais, comparar com último checkpoint, executar próximo trabalho não concluído, atualizar este arquivo com evidência. Não repetir relatórios sem mudança; não inventar progresso. Se automação e sessão manual concorrerem, reler SHA antes de escrever e reconciliar.
