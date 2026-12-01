@@ -32,6 +32,9 @@ udp_destinations=Counter()
 last_sequence=None
 last_capture_time=None
 aggressor_fields=Counter()
+trade_field_presence=defaultdict(Counter)
+quote_field_presence=defaultdict(Counter)
+entry_type_actions=defaultdict(Counter)
 trade_entries=Counter()
 entry_types=defaultdict(Counter)
 entry_actions=defaultdict(Counter)
@@ -106,8 +109,12 @@ with pcap.open('rb') as f:
                     if not re.fullmatch(r'(WIN[GJMQVZ]|WDO[FGHJKMNQUVXZ])[0-9]{2}',sym): continue
                     entry_types[sym][str(e.get('MDEntryType'))]+=1
                     entry_actions[sym][str(e.get('MDUpdateAction'))]+=1
+                    entry_type_actions[sym][str(e.get('MDEntryType'))+':'+str(e.get('MDUpdateAction'))]+=1
+                    if e.get('MDEntryType') in ('0','1'):
+                        quote_field_presence[sym].update(k for k,v in e.items() if v is not None)
                     if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
                     trade_entries[sym]+=1
+                    trade_field_presence[sym].update(k for k,v in e.items() if v is not None)
                     for field,value in e.items():
                         if 'aggress' in field.lower() and value is not None:
                             aggressor_fields[field]+=1
@@ -137,6 +144,9 @@ report['packet_sequence_observations']=dict(sequence_audit)
 report['sequence_certified']=False
 report['exchange_trade_chronology_verified']=False
 report['aggressor_field_presence']=dict(aggressor_fields)
+report['trade_field_presence']={k:dict(v) for k,v in trade_field_presence.items()}
+report['quote_field_presence']={k:dict(v) for k,v in quote_field_presence.items()}
+report['entry_type_actions']={k:dict(v) for k,v in entry_type_actions.items()}
 report['trade_entries_before_cap']=dict(trade_entries)
 report['entries_skipped_due_to_cap']=dict(cap_skips)
 report['audit_scope']='Selected multicast stream, bounded prefix; sequence resets and fragmentation semantics not certified; capture timestamps are not exchange timestamps.'
@@ -155,5 +165,5 @@ out=root/'B3_experimental_training_report.json'
 out.write_text(json.dumps(report,default=str,indent=2))
 print('Contratos:',report['trade_counts'])
 print('Relatório:',out)
-print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','entry_types_by_contract','entry_actions_by_contract','unmapped_entries','order_book_reconstructed','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
+print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','entry_types_by_contract','entry_actions_by_contract','unmapped_entries','order_book_reconstructed','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_field_presence','quote_field_presence','entry_type_actions','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
 
