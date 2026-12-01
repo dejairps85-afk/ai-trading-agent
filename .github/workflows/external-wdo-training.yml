@@ -1,0 +1,34 @@
+name: External WDO research training
+on:
+  workflow_dispatch:
+    inputs:
+      research_rights_confirmed:
+        description: Data-specific research usage rights verified
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    if: inputs.research_rights_confirmed
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4 pandas==2.2.3 pyarrow==18.1.0 scikit-learn==1.5.2
+      - name: Fetch pinned dataset
+        run: |
+          git clone https://github.com/arturfc/channel-breakout-analysis.git source
+          git -C source checkout --detach fbee55622c7b5889c1fb90cf1d4b5facbd1e5937
+      - name: Fit and evaluate three models
+        run: |
+          set -o pipefail
+          python scripts/external_wdo_benchmark.py source/WDO_dados.parquet --research-license-confirmed --cost-points 1.0 | tee benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: external-wdo-benchmark
+          path: benchmark.json
