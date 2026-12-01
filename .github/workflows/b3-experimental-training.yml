@@ -12,6 +12,7 @@ on:
         type: string
 permissions:
   contents: read
+  id-token: write
 jobs:
   experiment:
     runs-on: ubuntu-latest
@@ -22,18 +23,27 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install dpkt==1.9.8 google-auth requests
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
       - name: Download private inputs
         env:
-          DRIVE_CREDENTIALS: ${{ secrets.B3_DRIVE_READONLY_JSON }}
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           CAPTURE_ID: ${{ inputs.capture_id }}
           TEMPLATES_ID: ${{ inputs.templates_id }}
         run: |
           python - <<'PY'
           import os, json, re
           from pathlib import Path
-          from google.oauth2.service_account import Credentials
+          from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import AuthorizedSession
-          credentials = Credentials.from_service_account_info(json.loads(os.environ['DRIVE_CREDENTIALS']), scopes=['https://www.googleapis.com/auth/drive.readonly'])
+          credentials = Credentials(token=os.environ['DRIVE_ACCESS_TOKEN'])
           session = AuthorizedSession(credentials)
           root = Path('b3-data')
           root.mkdir()
