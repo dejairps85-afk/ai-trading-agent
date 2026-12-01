@@ -38,3 +38,6 @@ Job 142825460655 concluído com sucesso. Logs confirmam OIDC, ZIP CRC, arquivo 2
 
 ## Checkpoint — instrumentação cronológica 43e997e
 Commit 43e997eb2304c3d58432d82aa173621d7059f512 adiciona observações por contrato de MDEntryDate, MDEntryTime e RptSeq antes do cap, contagem de regressões e campos inválidos, limites brutos e resumo nos logs. Não certifica semântica nem autoriza treino. Próximo: validar CI e executar auditoria instrumentada, verificar tipos e semântica dos campos, localizar WDO. Nenhuma execução nova confirmada; não repetir alteração.
+
+## Checkpoint — acionamento remoto 116a03e
+CI 46730159747 do commit 43e997e concluído com sucesso. Commit 116a03e882479c39a3d27f8f5f482758d291ab58 configura push restrito à branch e ao próprio workflow B3, com limite automático de 2 milhões de frames e 100 mil negócios por contrato, validation_only preservado. IDs de entrada reutilizados dos logs do job 142825460655. Consulta inicial de workflows retornou lista vazia; verificar novamente antes de qualquer novo disparo. Não modificar workflow repetidamente para forçar execução. Após resultado, considerar retirar gatilho push para evitar custos. Nenhum treinamento novo confirmado.
