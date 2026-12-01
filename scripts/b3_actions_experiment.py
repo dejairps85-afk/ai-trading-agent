@@ -36,6 +36,9 @@ trade_field_presence=defaultdict(Counter)
 quote_field_presence=defaultdict(Counter)
 entry_type_actions=defaultdict(Counter)
 trade_entries=Counter()
+chronology=defaultdict(Counter)
+last_trade_key={}
+trade_ranges={}
 entry_types=defaultdict(Counter)
 entry_actions=defaultdict(Counter)
 unmapped_entries=0
@@ -114,6 +117,24 @@ with pcap.open('rb') as f:
                         quote_field_presence[sym].update(k for k,v in e.items() if v is not None)
                     if e.get('MDEntryType')!='2' or e.get('MDUpdateAction')!=0: continue
                     trade_entries[sym]+=1
+                    # Observe raw exchange fields before the selection cap.
+                    date,time,rpt=(e.get(k) for k in ('MDEntryDate','MDEntryTime','RptSeq'))
+                    audit=chronology[sym]
+                    audit['entries']+=1
+                    if any(type(v) is not int or v<0 for v in (date,time,rpt)):
+                        audit['invalid_or_missing_integer']+=1
+                    else:
+                        key=(date,time,rpt)
+                        if sym in last_trade_key:
+                            pd,pt,pr=last_trade_key[sym]
+                            if (date,time)<(pd,pt): audit['datetime_regressions']+=1
+                            if date==pd and rpt<=pr: audit['nonincreasing_trade_rptseq']+=1
+                            if date!=pd: audit['date_transitions']+=1
+                        last_trade_key[sym]=key
+                        bounds=trade_ranges.setdefault(sym,{'first':key,'min':key,'max':key})
+                        bounds['min']=min(bounds['min'],key)
+                        bounds['max']=max(bounds['max'],key)
+                        bounds['last']=key
                     trade_field_presence[sym].update(k for k,v in e.items() if v is not None)
                     for field,value in e.items():
                         if 'aggress' in field.lower() and value is not None:
@@ -143,6 +164,9 @@ report['destination_inventory_scope']='IPv4 UDP packets in bounded capture prefi
 report['packet_sequence_observations']=dict(sequence_audit)
 report['sequence_certified']=False
 report['exchange_trade_chronology_verified']=False
+report['trade_chronology_observations']={k:dict(v) for k,v in chronology.items()}
+report['trade_chronology_raw_ranges']=trade_ranges
+report['trade_chronology_scope']='Raw integer field observations before cap; no certified time encoding or RptSeq semantics.'
 report['aggressor_field_presence']=dict(aggressor_fields)
 report['trade_field_presence']={k:dict(v) for k,v in trade_field_presence.items()}
 report['quote_field_presence']={k:dict(v) for k,v in quote_field_presence.items()}
@@ -165,5 +189,5 @@ out=root/'B3_experimental_training_report.json'
 out.write_text(json.dumps(report,default=str,indent=2))
 print('Contratos:',report['trade_counts'])
 print('Relatório:',out)
-print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','entry_types_by_contract','entry_actions_by_contract','unmapped_entries','order_book_reconstructed','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_field_presence','quote_field_presence','entry_type_actions','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','training_approved')}, sort_keys=True), flush=True)
+print('AUDIT_SUMMARY:', json.dumps({k: report[k] for k in ('frames_processed','validation_only','entry_types_by_contract','entry_actions_by_contract','unmapped_entries','order_book_reconstructed','observed_udp_destinations','packet_sequence_observations','aggressor_field_presence','trade_field_presence','quote_field_presence','entry_type_actions','trade_entries_before_cap','entries_skipped_due_to_cap','trade_counts','errors','sequence_certified','exchange_trade_chronology_verified','trade_chronology_observations','trade_chronology_raw_ranges','training_approved')}, sort_keys=True), flush=True)
 
