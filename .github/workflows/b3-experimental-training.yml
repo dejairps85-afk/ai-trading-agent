@@ -13,6 +13,9 @@ on:
 permissions:
   contents: read
   id-token: write
+concurrency:
+  group: b3-experimental-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   experiment:
     runs-on: ubuntu-latest
@@ -64,10 +67,12 @@ jobs:
           PYTHONPATH: .
         run: python scripts/b3_actions_experiment.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: b3-experimental-report
           path: |
             b3-data/B3_experimental_training_report.json
             b3-data/capture.pcap.recovery.json
+            b3-data/B3_extraction_progress.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
