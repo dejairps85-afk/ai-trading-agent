@@ -31,3 +31,7 @@ Fonte B3: https://www.b3.com.br/en_us/solutions/platforms/puma-trading-system/fo
 
 ## Protocolo de retomada
 Ler este arquivo, verificar HEAD e logs atuais, comparar com último checkpoint, executar próximo trabalho não concluído, atualizar este arquivo com evidência. Não repetir relatórios sem mudança; não inventar progresso. Se automação e sessão manual concorrerem, reler SHA antes de escrever e reconciliar.
+
+## Checkpoint confirmado — auditoria 46698597578
+Job 142825460655 concluído com sucesso. Logs confirmam OIDC, ZIP CRC, arquivo 20250408_MBO_010_Incremental_FeedA.pcap de 6960352846 bytes, ZIP SHA256 177e856bc7e9c4c4726464d5cec8d4de4282d8b68968b1a0d5582cead549f8f8.
+5.000.000 frames, 1.054.276 entradas de negócio antes do cap, 255.667 selecionadas (WINJ25 250000, WINM25 5664, WINQ25 3), 798609 descartadas pelo cap, errors={}, unmapped_entries=0. Nenhum WDO no trecho. Nenhuma anomalia de sequência registrada no prefixo, mas sequence_certified=false e exchange_trade_chronology_verified=false. MDEntryDate, MDEntryTime e RptSeq presentes em todas as entradas de negócio desses três contratos; aggressor_field_presence={}. Book não reconstruído. validation_only=true, training_approved=false. Não repetir extração idêntica: próximo passo auditar valores e semântica de MDEntryDate/Time e RptSeq, verificar origem e localizar dados WDO independentes. Não há novo treinamento confirmado.
