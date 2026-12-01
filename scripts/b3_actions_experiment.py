@@ -9,6 +9,7 @@ from futures_lab.research_event_benchmark import compare_events
 from types import SimpleNamespace
 from pathlib import Path
 import os
+import hashlib
 root=Path(os.environ.get('B3_DATA_DIR','b3-data'))
 templates=root/'templates.zip'
 with ZipFile(templates) as z:
@@ -25,9 +26,19 @@ trades=defaultdict(list)
 counts=Counter()
 errors=Counter()
 seen=defaultdict(set)
+def checkpoint(frame):
+    target=root/'B3_extraction_progress.json'
+    tmp=target.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(frames=frame,frame_limit=max_frames,trade_limit=max_trades,trade_counts={k:len(v) for k,v in trades.items()},errors=dict(errors),templates=dict(counts),mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False)))
+    os.replace(tmp,target)
+
+processed=0
 with pcap.open('rb') as f:
     for n,(_,raw) in enumerate(dpkt.pcap.Reader(f),1):
         if n>max_frames: break
+        processed=n
+        if n%100000==0:
+            checkpoint(n-1)
         try:
             ip=dpkt.ethernet.Ethernet(raw).data
             if not isinstance(ip,dpkt.ip.IP) or not isinstance(ip.data,dpkt.udp.UDP): continue
@@ -64,7 +75,8 @@ with pcap.open('rb') as f:
         except (ValueError,KeyError,TypeError,IndexError,struct.error,dpkt.UnpackError) as exc:
             errors[type(exc).__name__+':'+str(exc)[:100]]+=1
         if n%100000==0: print('Frames:',n,'trades:',{k:len(v) for k,v in trades.items()},flush=True)
-report=dict(frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
+checkpoint(processed)
+report=dict(frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 for sym,rows in trades.items():
     if len(rows)<400: continue
     try:
