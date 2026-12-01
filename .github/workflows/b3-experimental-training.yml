@@ -6,6 +6,11 @@ on:
         description: Verify archive without training
         type: boolean
         default: true
+      max_frames:
+        description: Maximum capture frames to audit
+        type: choice
+        options: ['2000000', '5000000', '10000000', '20000000']
+        default: '5000000'
       max_trades:
         description: Maximum selected trades per contract
         type: choice
@@ -110,6 +115,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && !inputs.audit_only
         env:
           PYTHONPATH: .
+          B3_MAX_FRAMES: ${{ inputs.max_frames || '5000000' }}
           B3_MAX_TRADES: ${{ inputs.max_trades || '250000' }}
           B3_VALIDATION_ONLY: 'true'
         run: python scripts/b3_actions_experiment.py
@@ -143,5 +149,6 @@ jobs:
             b3-data/B3_experimental_training_report.json
             b3-data/capture.pcap.recovery.json
             b3-data/B3_extraction_progress.json
+            b3-data/B3_candidate_counts.json.gz
           if-no-files-found: error
           retention-days: 30
