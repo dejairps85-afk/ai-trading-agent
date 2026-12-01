@@ -44,3 +44,29 @@ class CaptureRetrainTests(unittest.TestCase):
                                     split_options=dict(validation_start=10,test_start=20),
                                     min_samples=2)
                 fit.assert_not_called()
+
+    @patch("futures_lab.research_capture_retrain.retrain_cycle")
+    @patch("futures_lab.research_capture_retrain.review_capture_samples")
+    def test_frozen_candidate_holdout(self, review, fit):
+        train = SimpleNamespace(symbol="WINV26")
+        val = SimpleNamespace(symbol="WINV26")
+        holdout = tuple(SimpleNamespace(symbol="WINV26", inputs=(i,), target=t)
+                        for i, t in enumerate((1, -1, 1, 0)))
+        review.return_value = dict(status="samples_prepared_for_review",
+            partitions=dict(train=(train,), validation=(val,), test=holdout))
+        for directions, expected in (((1, 1, None, 0), (2, 1, 0.5)),
+                                     ((None, 0, None, 0), (0, 0, None))):
+            with self.subTest(directions=directions):
+                candidate = SimpleNamespace(decide=lambda x: SimpleNamespace(
+                    direction=directions[x[0]]))
+                fit.return_value = dict(candidate=candidate, status="candidate_trained")
+                result = capture_retrain(
+                    dict(capture_sha256="a"*64, template_sha256="b"*64), [],
+                    symbol="WINV26", split_options=dict(validation_start=10, test_start=20),
+                    min_samples=2)
+                self.assertEqual(fit.call_args.args[0], (train, val))
+                self.assertEqual(result["holdout_status"], "evaluated")
+                self.assertEqual((result["holdout_signals"], result["holdout_correct"],
+                                  result["holdout_directional_accuracy"]), expected)
+                self.assertFalse(result["live_approved"])
+                self.assertFalse(result["training_approved"])
