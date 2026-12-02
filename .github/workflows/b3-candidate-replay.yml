@@ -81,3 +81,4 @@ jobs:
           path: |
             b3-data/*.integrity.json
             b3-data/candidate-replay.json
+            b3-data/pretrade-candidates.json
