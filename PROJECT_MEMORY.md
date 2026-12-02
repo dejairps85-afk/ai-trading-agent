@@ -77,3 +77,6 @@ Execução External WDO data audit #1, 18s, sucesso, log fornecido pelo usuário
 
 ## Checkpoint — motor WDO
  a7416fa implementa benchmark cronológico; dedb32f cria workflow manual; bb78108 integra ao workflow externo existente, auditoria #2 sucesso 14s conforme screenshot; dbe6171 adiciona teste sintético automático e validação técnica. CI regressão 46760068995 sucesso, execução externa ainda não confirmada. README da fonte declara MT5 WDO@N M1 e MIT para projeto, direitos específicos dos dados não explícitos. Benchmark agora inclui acurácia balanceada, matriz de confusão, sensibilidade a custos e datas dos splits. Não houve treinamento histórico confirmado, main e modelos existentes preservados. Próximo verificar execução externa e direitos específicos.
+
+## Checkpoint — abstencao WDO
+175cf40 calibra limiar por lucro liquido na validacao, congela para teste, inclui opcao flat e sensibilidade a custos. Workflow externo atualizado para disparar em mudancas do benchmark e verificar limiares em dados sinteticos. Resultados ainda pendentes; direitos especificos dos dados externos nao confirmados. Sem promocao ou ordens reais.
