@@ -3,7 +3,10 @@ from .umdf_fast import uint
 from .fast_primitives import signed, presence_map
 
 class Cursor:
-    def __init__(self, data):
+    def __init__(self, data, *, max_sequence_entries=10000):
+        if type(max_sequence_entries) is not int or not 1 <= max_sequence_entries <= 250000:
+            raise ValueError("Invalid sequence limit")
+        self.max_sequence_entries = max_sequence_entries
         self.data = bytes(data)
         self.pos = 0
 
