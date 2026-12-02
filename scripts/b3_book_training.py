@@ -1,0 +1,54 @@
+"""Experimental fitting on candidate replay; no model promotion."""
+import json
+import math
+from pathlib import Path
+from collections import defaultdict
+from types import SimpleNamespace
+from futures_lab.research_benchmark import benchmark
+
+def samples(rows, size, augmented):
+    # Keep packets indivisible; one observation per packet.
+    groups=defaultdict(list)
+    for row in rows:
+        groups[row["sequence"]].append(row)
+    seq=list(groups)
+    if seq!=sorted(seq): raise ValueError("Nonmonotonic sequence")
+    blocks=[seq[i:i+size] for i in range(0,len(seq)-size+1,size)]
+    out=[]
+    for a,b in zip(blocks,blocks[1:]):
+        current=[r for s in a for r in groups[s]]
+        future=[r for s in b for r in groups[s]]
+        p=[r["price_ticks"] for r in current]
+        q=[r["quantity"] for r in current]
+        mean=lambda key:sum(float(r[key]) for r in current)/len(current)
+        inputs=(p[-1]-p[0],max(p)-min(p),sum(q),len(q))
+        inputs+= (mean("spread"),mean("imbalance"),mean("bid_quantity"),mean("ask_quantity")) if augmented else (0,0,0,0)
+        if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
+        delta=future[-1]["price_ticks"]-p[-1]
+        out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,target=(delta>0)-(delta<0)))
+    return out
+
+def main():
+    root=Path("b3-data")
+    rows=json.loads((root/"pretrade-candidates.json").read_text())
+    grouped=defaultdict(list)
+    for r in rows:
+        if r["quote_scope"]!="previous_packet" or r["aggressor_verified"] is not False: raise ValueError("Unexpected schema")
+        grouped[r["symbol"]].append(r)
+    results={}
+    for symbol,items in grouped.items():
+        for size in (20,50):
+            key=f"{symbol}/{size}"
+            base=samples(items,size,False)
+            book=samples(items,size,True)
+            n=len(base)
+            a,b=int(n*.6),int(n*.8)
+            if a<20 or b-a<10 or n-b<10:
+                results[key]={"skipped":"insufficient windows","windows":n}
+                continue
+            results[key]={"trade_only":benchmark(base[:a-1],base[a:b-1]),"with_book":benchmark(book[:a-1],book[a:b-1]),"holdout_count":n-b}
+    report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
+    output=json.dumps(report,default=float,indent=2)
+    (root/"book-training.json").write_text(output)
+    print(output)
+if __name__=="__main__": main()
