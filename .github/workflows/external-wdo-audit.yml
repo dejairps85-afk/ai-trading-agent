@@ -80,6 +80,15 @@ jobs:
           synthetic["target_points"] = np.sign(x[:,0]+rng.normal(size=n))*0.5
           report = benchmark(synthetic,0.1)
           assert all("confidence_threshold" in report["models"][name] for name in ["logistic","forest","boosting"])
+          altered = synthetic.copy()
+          test_days = sorted(altered.session.unique())[24:]
+          altered.loc[altered.session.isin(test_days),"target_points"] *= -1
+          second = benchmark(altered,0.1)
+          for name in ["logistic","forest","boosting"]:
+              assert report["models"][name]["confidence_threshold"] == second["models"][name]["confidence_threshold"]
+              assert report["models"][name]["validation"] == second["models"][name]["validation"]
+              assert report["models"][name]["validation"]["net_points"] >= -1e-9
+          report["holdout_isolation_test_passed"] = True
           report["synthetic_only"] = True
           Path("synthetic-benchmark.json").write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
