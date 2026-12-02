@@ -9,6 +9,7 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
     Include every channel packet, even those without target updates.
     """
     previous=boundary
+    flow={side:dict(added=0,removed=0,increased=0,decreased=0,repriced_out=0,repriced_in=0) for side in ('buy','sell')}
     tick=Decimal("5" if symbol.startswith("WIN") else "0.5")
     for sequence,message in packets:
         try:
@@ -42,9 +43,11 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                             qty=entry['MDEntrySize']
                             if type(qty) is not int or qty<=0: continue
                         except (ValueError,KeyError,TypeError): continue
-                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),quote_scope='previous_packet',aggressor_verified=False))
+                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},quote_scope='previous_packet',aggressor_verified=False))
             if updates:
-                book.apply(updates)
+                changes=book.apply(updates)['changes']
+                for side,values in changes.items():
+                    for key,value in values.items(): flow[side][key]+=value
             previous=sequence
         except Exception:
             book.valid=False
