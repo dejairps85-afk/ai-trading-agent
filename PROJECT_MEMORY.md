@@ -80,3 +80,6 @@ Execução External WDO data audit #1, 18s, sucesso, log fornecido pelo usuário
 
 ## Checkpoint — abstencao WDO
 175cf40 calibra limiar por lucro liquido na validacao, congela para teste, inclui opcao flat e sensibilidade a custos. Workflow externo atualizado para disparar em mudancas do benchmark e verificar limiares em dados sinteticos. Resultados ainda pendentes; direitos especificos dos dados externos nao confirmados. Sem promocao ou ordens reais.
+
+## Checkpoint — autorização WDO
+Usuário confirmou direitos de pesquisa e autorizou uso da base externa em 2026-12-01. 41f114e adicionou teste sintético de isolamento do holdout; 2ef3589 habilitou benchmark histórico em push na branch de desenvolvimento, mantendo hash e validação técnica obrigatórios. CI regressão 46777502452 (#979), job 143106743711, sucesso. Consulta filtrada não retornou workflow externo; resultado histórico não confirmado. Não promover modelos nem repetir treinamento sem verificar benchmark.json.
