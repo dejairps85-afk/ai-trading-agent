@@ -122,3 +122,6 @@ Commit 57c001134989b20bb26a9f405cfad728048a6b77 restaura fitting offline solicit
 
 ## 2026-12-02 — nova rodada solicitada
 CI 46889922791 e 46889978680 success. Commit 5952c1bddf9bf6b4a956f6eb75e00acabdcd9571 amplia capacidade pretrade 500 para 5000; CI 46890281365 success. Usuário solicitou iniciar treino; commit 13d7226d741b01e789941661e603b15996e0b0dc altera comentário do workflow para disparo automático restrito, 5M frames/100k trades por contrato, fitting experimental habilitado. CI 46890473541 success. Run B3 não retornado pelo conector; execução e métricas ainda não confirmadas. Não disparar novamente até obter run ID/artefato. Main e modelos preservados; ordens reais bloqueadas.
+
+## 2026-12-02 — confirmação visual das execuções automáticas
+Screenshot IMG_3728 enviado pelo usuário confirma B3 experimental training #14 success 15m41s e #15 success 24m, ambas por commit na branch correta. #15 corresponde ao gatilho 13d7226. Run IDs numéricos e artefatos ainda não disponíveis; não inferir métricas ou fitting bem-sucedido apenas pelo status verde. Próximo obter relatório #15 e comparar modelos/janelas com #13/#14, sem novo disparo.
