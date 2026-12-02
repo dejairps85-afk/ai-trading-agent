@@ -95,3 +95,6 @@ Usuário determinou retomar fluxo de ordens com ML, sem desvio para candles. 66d
 
 ## Inventário confirmado dos modelos originais
 Leitura direta de futures_lab/research_benchmark.py e research_ensemble.py confirma centroid, logistic, forest, boosting e ensemble de quatro votos com limiar padrão 3/4. Majority é baseline, não quinto estimador. research_capture_retrain.py já integra revisão, retrain_cycle e holdout congelado. Reutilizar estes módulos, não criar substitutos redundantes. Memória registra Colab anterior 348/150 amostras WINJ25, mas pesos persistidos e métricas originais ainda não recuperados. Próximo localizar artefatos originais e conectar fluxo verificado ao pipeline existente.
+
+## Integração dos modelos originais com liquidez
+CI 46781096769 (#1001) sucesso. Localizados research_joint_samples.py e research_joint_benchmark.py, pipeline pareado de negócios e liquidez com split cronológico e holdout intocado. Benchmark ampliado para incluir ensemble original nas variantes baseline e augmented, sem alterar estimadores ou capacidade. Novo CI pendente. Próximo validar testes e conectar janelas reais verificadas ao preparador existente. Nenhum treino histórico novo confirmado.
