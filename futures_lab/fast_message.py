@@ -16,8 +16,8 @@ def compile_message(node):
         fields.append(compiler(field))
     if len({n for n,_ in fields})!=len(fields):
         raise ValueError("Duplicate field")
-    def decode(payload):
-        cursor=Cursor(payload)
+    def decode(payload, *, max_sequence_entries=10000):
+        cursor=Cursor(payload,max_sequence_entries=max_sequence_entries)
         flags=iter(cursor.pmap())
         if not next(flags,False) or cursor.integer()!=tid:
             raise ValueError("Explicit matching template required")
