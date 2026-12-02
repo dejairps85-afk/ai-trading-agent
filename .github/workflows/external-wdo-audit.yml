@@ -8,7 +8,7 @@ on:
         default: false
   push:
     branches: [feature/win-wdo-trustworthy-ingestion]
-    paths: ['.github/workflows/external-wdo-audit.yml']
+    paths: ['.github/workflows/external-wdo-audit.yml', 'scripts/external_wdo_benchmark.py']
 permissions:
   contents: read
 jobs:
@@ -78,7 +78,8 @@ jobs:
           synthetic = pd.DataFrame(x,columns=["r1","r5","range","body","volume"])
           synthetic["session"] = np.repeat(pd.date_range("2020-01-01",periods=30).date,100)
           synthetic["target_points"] = np.sign(x[:,0]+rng.normal(size=n))*0.5
-          report = benchmark(synthetic,1.0)
+          report = benchmark(synthetic,0.1)
+          assert all("confidence_threshold" in report["models"][name] for name in ["logistic","forest","boosting"])
           report["synthetic_only"] = True
           Path("synthetic-benchmark.json").write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
