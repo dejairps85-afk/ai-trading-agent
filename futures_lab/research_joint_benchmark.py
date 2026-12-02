@@ -1,8 +1,7 @@
 """Paired validation comparison; never access final test samples."""
 from types import SimpleNamespace
 from .research_benchmark import benchmark
-from .research_ensemble import fit_ensemble
-from .research_selective import selective_metrics
+from .research_selective import evaluate_ensemble
 from .research_joint_inputs import FEATURES
 
 def compare_joint_samples(prepared):
@@ -30,8 +29,7 @@ def compare_joint_samples(prepared):
     for variant in ("baseline","augmented"):
         train,validation=adapt("train",variant),adapt("validation",variant)
         results[variant]=benchmark(train,validation)
-        model=fit_ensemble(train)
-        ensembles[variant]=selective_metrics(tuple(s.target for s in validation),tuple(model.decide(s.inputs).direction for s in validation))
+        ensembles[variant]=evaluate_ensemble(train,validation)
     baseline_scores=results["baseline"]["scores"]
     augmented_scores=results["augmented"]["scores"]
     if baseline_scores.keys()!=augmented_scores.keys():
