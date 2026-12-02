@@ -55,6 +55,7 @@ def samples(rows, size, augmented):
         inputs=(p[-1]-p[0],max(p)-min(p),sum(q),len(q))
         inputs+= (mean("spread"),mean("imbalance"),mean("bid_quantity"),mean("ask_quantity")) if augmented else (0,0,0,0)
         if augmented=="dynamic": inputs=inputs[:4]+dynamic_features(current)
+        if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
         out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,target=(delta>0)-(delta<0)))
@@ -83,6 +84,9 @@ def main():
                 dynamic=samples(items,size,"dynamic")
                 results[key]["dynamic_flow"]=benchmark(dynamic[:a-1],dynamic[a:b-1])
                 results[key]["dynamic_walk_forward"]=walk_forward(base,dynamic,b)
+                hybrid=samples(items,size,"hybrid")
+                results[key]["hybrid_flow"]=benchmark(hybrid[:a-1],hybrid[a:b-1])
+                results[key]["hybrid_walk_forward"]=walk_forward(base,hybrid,b)
     report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
     output=json.dumps(report,default=float,indent=2)
     (root/"book-training.json").write_text(output)
