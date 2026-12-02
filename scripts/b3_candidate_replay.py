@@ -52,8 +52,11 @@ def main():
         except (ValueError,KeyError,TypeError) as exc:
             rejected[str(exc)]+=1
     results={}
+    feature_rows=[]
     for sid,(symbol,boundary,book) in candidates.items():
         stats=Counter()
+        seen=set()
+        local_rows=[]
         def packets():
             started=False
             for seq,tid,payload in records(root/"incremental.zip",(bytes([239,90,110,2]),22001),100000):
@@ -68,11 +71,21 @@ def main():
                 stats["packets"]+=1
                 stats["updates"]+=row["updates"]
                 stats["trades"]+=row["trades"]
-                if stats["packets"]>=10000: break
+                for trade in row["pretrade"]:
+                    if trade["trade_id"] in seen:
+                        stats["duplicate_trade_ids"]+=1
+                        continue
+                    seen.add(trade["trade_id"])
+                    local_rows.append(dict(symbol=symbol,sequence=row["sequence"],**trade))
+                if stats["packets"]>=50000: break
         except (ValueError,KeyError,TypeError,RuntimeError) as exc:
             error=str(exc)
+        if error is None and book.valid:
+            feature_rows.extend(local_rows)
+        stats['pretrade_rows']=len(local_rows)
         results[symbol]=dict(boundary=boundary,counts=stats,error=error,book_valid=book.valid,matched=stats["packets"]>0)
     report=dict(results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
     (root/"candidate-replay.json").write_text(json.dumps(report,indent=2))
+    (root/'pretrade-candidates.json').write_text(json.dumps(feature_rows))
     print(json.dumps(report))
 if __name__=="__main__": main()
