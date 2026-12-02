@@ -1,5 +1,7 @@
 """Candidate channel replay, not certified wire semantics."""
 from decimal import Decimal
+from .umdf_book_metrics import measure_book
+from .fast_decimal import price_ticks
 from .umdf_mbo_candidate import normalize_offer
 
 def replay_book(book, sid, symbol, boundary, packets, expected_date):
@@ -26,11 +28,26 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                             action_codes={0:"add",1:"change",2:"delete"}))
                     elif kind=="2":
                         trades.append(entry)
+            pretrade=[]
+            if trades:
+                try:
+                    metrics=measure_book(book)
+                except ValueError:
+                    metrics=None
+                if metrics is not None:
+                    for entry in trades:
+                        if entry.get('MDUpdateAction')!=0 or not entry.get('TradeID'): continue
+                        try:
+                            price=price_ticks(entry['MDEntryPx'],tick)
+                            qty=entry['MDEntrySize']
+                            if type(qty) is not int or qty<=0: continue
+                        except (ValueError,KeyError,TypeError): continue
+                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),quote_scope='previous_packet',aggressor_verified=False))
             if updates:
                 book.apply(updates)
             previous=sequence
         except Exception:
             book.valid=False
             raise
-        yield dict(sequence=sequence,updates=len(updates),trades=len(trades),
+        yield dict(sequence=sequence,updates=len(updates),trades=len(trades),pretrade=pretrade,
                    wire_sequence_verified=False,training_approved=False,live_approved=False)
