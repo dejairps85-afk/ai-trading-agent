@@ -134,3 +134,5 @@ ZIP b3-experimental-report 2.zip, JSON B3_experimental_training_report.json efet
 
 ## Snapshot Recovery real — 2026-12-02
 CI anterior 46899322673 success. 6bf63a8 inventário PCAP recovery limitado a 500 mil frames, amostras FAST por template. 844a14c workflow B3 snapshot recovery usa Drive OIDC existente, arquivo MBO recovery 1rfet9rxF6PlWhk6OBPf6GqSfUuI9xk3, templates e verificação MD5/CRC; push dispara auditoria. Run ID e resultado ainda não confirmados. Próximo ler snapshot-audit.json e validar campos de fronteira e completude antes de replay; não afirmar reconstrução ou fitting novo. Main preservada.
+
+Snapshot run #1: OIDC success, metadata GET HTTP 404. Drive folder listing confirms correct case-sensitive ID 1rfet9rxF6PlWhWk6OBPf6GqSfUuI9xk3 (378131500 bytes). Workflow corrected; push triggers retry. Result pending.
