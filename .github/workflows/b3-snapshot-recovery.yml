@@ -29,7 +29,7 @@ jobs:
       - name: Download private inputs
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          CAPTURE_ID: '1rfet9rxF6PlWhk6OBPf6GqSfUuI9xk3'
+          CAPTURE_ID: '1rfet9rxF6PlWhWk6OBPf6GqSfUuI9xk3'
           AUDIT_ONLY: 'false'
           TEMPLATES_ID: ${{ inputs.templates_id || '1zpJjddpBiNnBTIYz8bbwuLYqfT4_6mhW' }}
         run: |
