@@ -6,6 +6,21 @@ from pathlib import Path
 from collections import defaultdict
 from types import SimpleNamespace
 from futures_lab.research_benchmark import benchmark
+from futures_lab.research_selective import evaluate_ensemble
+
+def walk_forward(base, book, cutoff):
+    folds=[]
+    # Expanding training, disjoint validation, never enter reserved holdout.
+    for i in range(4,8):
+        start=cutoff*i//8
+        end=cutoff*(i+1)//8
+        if start<21 or end-start<11: continue
+        fold=dict(start=start,end=end-1)
+        for name,rows in [('trade_only',base),('with_book',book)]:
+            train,val=rows[:start-1],rows[start:end-1]
+            fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val))
+        folds.append(fold)
+    return folds
 
 def samples(rows, size, augmented):
     # Keep packets indivisible; one observation per packet.
@@ -47,7 +62,7 @@ def main():
             if a<20 or b-a<10 or n-b<10:
                 results[key]={"skipped":"insufficient windows","windows":n}
                 continue
-            results[key]={"trade_only":benchmark(base[:a-1],base[a:b-1]),"with_book":benchmark(book[:a-1],book[a:b-1]),"holdout_count":n-b}
+            results[key]={"trade_only":benchmark(base[:a-1],base[a:b-1]),"with_book":benchmark(book[:a-1],book[a:b-1]),"holdout_count":n-b,"walk_forward":walk_forward(base,book,b)}
     report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
     output=json.dumps(report,default=float,indent=2)
     (root/"book-training.json").write_text(output)
