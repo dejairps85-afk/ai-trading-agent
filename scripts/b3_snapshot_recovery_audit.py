@@ -6,6 +6,7 @@ from zipfile import ZipFile
 import xml.etree.ElementTree as ET
 import dpkt
 from futures_lab.fast_cursor import Cursor
+from futures_lab.umdf_recovery_fragments import RecoveryFragments
 from futures_lab.fast_xml_registry import load_decoders
 
 def main():
@@ -22,6 +23,7 @@ def main():
     framing_examples={}
     decoders={}
     frames=0
+    assembler=RecoveryFragments()
     with ZipFile(root/"snapshot.zip") as z:
         members=[i for i in z.infolist() if i.filename.lower().endswith(".pcap")]
         if len(members)!=1:
@@ -40,30 +42,28 @@ def main():
                     framing[key]+=1
                     if key not in framing_examples and len(framing_examples)<100:
                         framing_examples[key]=dict(sequence=seq,header=data[:10].hex(),udp_bytes=len(data),declared_size=size)
-                    if (a,b)!=(1,1) or size!=len(data)-10:
-                        raise ValueError("Unsupported framing")
-                    payload=data[10:]
-                    c=Cursor(payload)
-                    if not c.pmap()[0]:
-                        raise ValueError("Implicit template")
-                    tid=c.integer()
-                    counts[tid]+=1
-                    if tid not in decoders:
-                        try:
-                            decoders[tid]=load_decoders(xml,[tid])[tid]
-                        except (ValueError,KeyError,NotImplementedError) as exc:
-                            decoders[tid]=None
-                            errors[f"template {tid}: {exc}"]+=1
-                    if decoders[tid] is not None and len(samples.get(tid,[]))<3:
-                        msg=decoders[tid](payload)
-                        samples.setdefault(tid,[]).append(dict(sequence=seq,destination=dest,message=msg))
+                    for seq,payload in assembler.feed(data):
+                        c=Cursor(payload)
+                        if not c.pmap()[0]:
+                            raise ValueError("Implicit template")
+                        tid=c.integer()
+                        counts[tid]+=1
+                        if tid not in decoders:
+                            try:
+                                decoders[tid]=load_decoders(xml,[tid])[tid]
+                            except (ValueError,KeyError,NotImplementedError) as exc:
+                                decoders[tid]=None
+                                errors[f"template {tid}: {exc}"]+=1
+                        if decoders[tid] is not None and len(samples.get(tid,[]))<3:
+                            msg=decoders[tid](payload)
+                            samples.setdefault(tid,[]).append(dict(sequence=seq,destination=dest,message=msg))
                 except (ValueError,KeyError,TypeError,IndexError,struct.error,dpkt.UnpackError) as exc:
                     errors[str(exc)[:160]]+=1
                 if frames>=500000:
                     break
     report=dict(frames=frames,template_names=schema,template_counts=counts,
                 destinations=destinations,errors=errors,samples=samples,
-                framing=framing,framing_examples=framing_examples,
+                framing=framing,framing_examples=framing_examples,dropped_fragments=assembler.dropped,
                 template_sha256=hashlib.sha256(xml).hexdigest(),
                 order_book_reconstructed=False,training_approved=False,live_approved=False)
     (root/"snapshot-audit.json").write_text(json.dumps(report,default=str,indent=2))
