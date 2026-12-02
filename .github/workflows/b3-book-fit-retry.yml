@@ -2,7 +2,7 @@ name: B3 book fit retry
 on:
   push:
     branches: ['feature/win-wdo-trustworthy-ingestion']
-    paths: ['.github/workflows/b3-book-fit-retry.yml']
+    paths: ['.github/workflows/b3-book-fit-retry.yml', 'scripts/b3_book_training.py']
   workflow_dispatch:
     inputs:
       replay_run:
