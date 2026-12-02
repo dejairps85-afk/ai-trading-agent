@@ -24,7 +24,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.replay_run || '46966138853' }}
+          run-id: ${{ inputs.replay_run || '46971343997' }}
           name: b3-candidate-replay
           path: b3-data
       - run: PYTHONPATH=. python scripts/b3_book_training.py
