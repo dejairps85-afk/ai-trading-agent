@@ -1,5 +1,6 @@
 """Experimental PCAP replay; channel equivalence and action semantics remain candidates."""
 import json
+import os
 from collections import Counter
 from pathlib import Path
 from zipfile import ZipFile
@@ -51,6 +52,8 @@ def main():
             candidates[sid]=(symbol,boundary,book)
         except (ValueError,KeyError,TypeError) as exc:
             rejected[str(exc)]+=1
+    max_packets=int(os.environ.get("B3_REPLAY_PACKETS","200000"))
+    if not 50000<=max_packets<=500000: raise ValueError("Invalid replay limit")
     results={}
     feature_rows=[]
     for sid,(symbol,boundary,book) in candidates.items():
@@ -59,7 +62,7 @@ def main():
         local_rows=[]
         def packets():
             started=False
-            for seq,tid,payload in records(root/"incremental.zip",(bytes([239,90,110,2]),22001),100000):
+            for seq,tid,payload in records(root/"incremental.zip",(bytes([239,90,110,2]),22001),max_packets+100000):
                 if not started:
                     if seq!=(boundary+1)%2**32: continue
                     started=True
@@ -77,14 +80,14 @@ def main():
                         continue
                     seen.add(trade["trade_id"])
                     local_rows.append(dict(symbol=symbol,sequence=row["sequence"],**trade))
-                if stats["packets"]>=50000: break
+                if stats["packets"]>=max_packets: break
         except (ValueError,KeyError,TypeError,RuntimeError) as exc:
             error=str(exc)
         if error is None and book.valid:
             feature_rows.extend(local_rows)
         stats['pretrade_rows']=len(local_rows)
         results[symbol]=dict(boundary=boundary,counts=stats,error=error,book_valid=book.valid,matched=stats["packets"]>0)
-    report=dict(feature_schema='candidate_prior_flow_v2',results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
+    report=dict(max_packets_per_contract=max_packets,feature_schema='candidate_prior_flow_v2',results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
     (root/"candidate-replay.json").write_text(json.dumps(report,indent=2))
     (root/'pretrade-candidates.json').write_text(json.dumps(feature_rows))
     print(json.dumps(report))
