@@ -47,8 +47,10 @@ def compile_sequence(node):
             count=decode_length(cursor,ints,strings,(scope,name,"length"),flags)
             if count is None:
                 return None
-            if count>10000:
-                raise ValueError("Sequence too large")
+            if count>cursor.max_sequence_entries:
+                raise ValueError(f"Sequence too large: {name} count={count}")
+            if mapped and count>len(cursor.data)-cursor.pos:
+                raise ValueError("Sequence exceeds remaining presence-map bytes")
             result=[]
             for _ in range(count):
                 entry_flags=iter(cursor.pmap() if mapped else ())
