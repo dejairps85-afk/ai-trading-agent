@@ -110,3 +110,6 @@ Quando disser continue, executar trabalho concreto no repositório ou infraestru
 
 ## 2026-12-02 — capacidade experimental
 HEAD anterior ee1d8263dce83345b111c4a17047b50410155486; CI anterior 46793239651 success. Limites ampliados para 5000: forest 75c1c2f, boosting 5905060, walk 3af91a3, benchmark ef047f5. Modelos e main preservados. CI do último commit ainda não retornado. Workflow B3 manual mantém B3_VALIDATION_ONLY false; conector não oferece dispatch. Próxima execução manual na branch com parquet_only=false, audit_only=false, max_frames=5000000, max_trades=100000. Treinamento ainda não confirmado; sem promoção ou ordens reais. Capacidade e tempo precisam de validação.
+
+## 2026-12-02 — OIDC automático
+Usuário confirmou atualização do provedor GCP por screenshot: condição mantém repository_id, repository, ref e permite workflow_dispatch ou push. CI 46881775149 success antes da alteração. Commit 364a498e7e7c0c1d6c821c8072a5a46ad043d8b2 habilita push restrito à branch e ao arquivo do workflow B3, job experiment habilitado em push, defaults 5M frames/100k trades, Drive readonly. Não alterada main. Consulta de runs (conector só retorna PR): {"workflow_runs":[]}. Autenticação e treinamento automático ainda não confirmados; verificar Actions e relatório antes de concluir. Não repetir disparo sem verificar execução.
