@@ -61,7 +61,17 @@ def benchmark(d, cost):
     majority = int(y.value_counts().index[0])
     for name,model in models.items():
         model.fit(train[features],y)
-        result[name] = {k:metrics(f,model.predict(f[features])) for k,f in [("validation",validation),("test",test)]}
+        def signals(frame, threshold):
+            prob = model.predict_proba(frame[features])
+            index = prob.argmax(axis=1)
+            return np.where(prob.max(axis=1) >= threshold, model.classes_[index], 0)
+        thresholds = [0.0, 0.5, 0.6, 0.7, 0.8, 1.01]
+        chosen = max(thresholds, key=lambda t: (metrics(validation, signals(validation,t))["net_points"], t))
+        result[name] = {"confidence_threshold":chosen}
+        for k,frame in [("validation",validation),("test",test)]:
+            pred = signals(frame,chosen)
+            result[name][k] = metrics(frame,pred)
+            result[name][k]["cost_sensitivity"] = {str(c):float((pred*frame.target_points.to_numpy()-c*(pred!=0)).sum()) for c in [0,0.5,1,2]}
     for name,value in [("flat",0),("majority",majority)]:
         result[name] = {k:metrics(f,np.full(len(f),value)) for k,f in [("validation",validation),("test",test)]}
     return dict(split_dates={"train":[str(days[0]),str(days[a-1])],"validation":[str(days[a]),str(days[b-1])],"test":[str(days[b]),str(days[-1])]},sessions=[a,b-a,len(days)-b],cost_points=cost,models=result,training_approved=False,live_approved=False)
