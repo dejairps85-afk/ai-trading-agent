@@ -6,9 +6,6 @@ on:
         description: Data-specific research rights verified
         type: boolean
         default: false
-  push:
-    branches: [feature/win-wdo-trustworthy-ingestion]
-    paths: ['.github/workflows/external-wdo-audit.yml', 'scripts/external_wdo_benchmark.py']
 permissions:
   contents: read
 jobs:
