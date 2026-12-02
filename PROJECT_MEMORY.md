@@ -131,3 +131,6 @@ ZIP b3-experimental-report 2.zip, JSON B3_experimental_training_report.json efet
 
 ## 2026-12-02 — ponte MBO
 9f929d1 cria replay de snapshot normalizado com sequência de canal; b5038d8 testes, CI 46898825602 success. 028ce7f cria normalizador de ofertas com mapeamento explícito de campos e ações; testes publicados nesta rodada. Sem certificação de mapeamento wire, integração PCAP ou novo treinamento. Próximo inspecionar snapshot real e mapear sequência de recuperação antes de conectar ao replay. Main preservada.
+
+## Snapshot Recovery real — 2026-12-02
+CI anterior 46899322673 success. 6bf63a8 inventário PCAP recovery limitado a 500 mil frames, amostras FAST por template. 844a14c workflow B3 snapshot recovery usa Drive OIDC existente, arquivo MBO recovery 1rfet9rxF6PlWhk6OBPf6GqSfUuI9xk3, templates e verificação MD5/CRC; push dispara auditoria. Run ID e resultado ainda não confirmados. Próximo ler snapshot-audit.json e validar campos de fronteira e completude antes de replay; não afirmar reconstrução ou fitting novo. Main preservada.
