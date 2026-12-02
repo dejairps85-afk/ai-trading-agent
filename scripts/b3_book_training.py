@@ -1,6 +1,7 @@
 """Experimental fitting on candidate replay; no model promotion."""
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 from collections import defaultdict
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ def samples(rows, size, augmented):
         future=[r for s in b for r in groups[s]]
         p=[r["price_ticks"] for r in current]
         q=[r["quantity"] for r in current]
-        mean=lambda key:sum(float(r[key]) for r in current)/len(current)
+        mean=lambda key:sum(Fraction(str(r[key])).limit_denominator(1000000) for r in current)/len(current)
         inputs=(p[-1]-p[0],max(p)-min(p),sum(q),len(q))
         inputs+= (mean("spread"),mean("imbalance"),mean("bid_quantity"),mean("ask_quantity")) if augmented else (0,0,0,0)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
