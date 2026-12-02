@@ -19,6 +19,13 @@ def main():
     errors=Counter()
     destinations=Counter()
     samples={}
+    decoded=Counter()
+    dates=Counter()
+    entry_types=Counter()
+    offer_fields=Counter()
+    securities=Counter()
+    offer_samples=[]
+    boundaries={}
     framing=Counter()
     framing_examples={}
     decoders={}
@@ -54,9 +61,32 @@ def main():
                             except (ValueError,KeyError,NotImplementedError) as exc:
                                 decoders[tid]=None
                                 errors[f"template {tid}: {exc}"]+=1
-                        if decoders[tid] is not None and len(samples.get(tid,[]))<3:
-                            msg=decoders[tid](payload)
-                            samples.setdefault(tid,[]).append(dict(sequence=seq,destination=dest,message=msg))
+                        if decoders[tid] is not None:
+                            try:
+                                msg=decoders[tid](payload)
+                            except (ValueError,KeyError,TypeError,IndexError,OverflowError) as exc:
+                                errors[f"decode {tid}: {str(exc)[:120]}"]+=1
+                                continue
+                            decoded[tid]+=1
+                            if len(samples.get(tid,[]))<3:
+                                samples.setdefault(tid,[]).append(dict(sequence=seq,destination=dest,message=msg))
+                            if tid==159:
+                                sid=str(msg.get("SecurityID"))
+                                securities[sid]+=1
+                                dates[str(msg.get("SendingTime"))[:8]]+=1
+                                boundary=msg.get("LastMsgSeqNumProcessed")
+                                if type(boundary) is int:
+                                    old=boundaries.get(sid,[boundary,boundary])
+                                    boundaries[sid]=[min(old[0],boundary),max(old[1],boundary)]
+                                for entry in msg.get("MDEntries") or []:
+                                    kind=str(entry.get("MDEntryType"))
+                                    entry_types[kind]+=1
+                                    if kind in ("0","1"):
+                                        for field in ("OrderID","MDEntryPx","MDEntrySize","MDEntryPositionNo","MDEntryDate"):
+                                            if entry.get(field) is not None:
+                                                offer_fields[field]+=1
+                                        if len(offer_samples)<12:
+                                            offer_samples.append(dict(security_id=sid,boundary=boundary,entry=entry))
                 except (ValueError,KeyError,TypeError,IndexError,struct.error,dpkt.UnpackError) as exc:
                     errors[str(exc)[:160]]+=1
                 if frames>=500000:
@@ -64,9 +94,12 @@ def main():
     report=dict(frames=frames,template_names=schema,template_counts=counts,
                 destinations=destinations,errors=errors,samples=samples,
                 framing=framing,framing_examples=framing_examples,dropped_fragments=assembler.dropped,
+                decoded=decoded,dates=dates,entry_types=entry_types,offer_fields=offer_fields,
+                securities=securities,boundaries=boundaries,offer_samples=offer_samples,
+                pending_fragment=assembler.pending is not None,
                 template_sha256=hashlib.sha256(xml).hexdigest(),
                 order_book_reconstructed=False,training_approved=False,live_approved=False)
     (root/"snapshot-audit.json").write_text(json.dumps(report,default=str,indent=2))
-    print(json.dumps(dict(frames=frames,counts=counts,destinations=destinations,errors=errors,framing=framing,framing_examples=framing_examples,samples=samples),default=str))
+    print(json.dumps(dict(frames=frames,counts=counts,destinations=destinations,errors=errors,decoded=decoded,dates=dates,entry_types=entry_types,offer_fields=offer_fields,security_count=len(securities),offer_samples=offer_samples[:3],dropped_fragments=assembler.dropped,pending_fragment=assembler.pending is not None),default=str))
 if __name__=="__main__":
     main()
