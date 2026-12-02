@@ -61,7 +61,7 @@ def fit_forest(train,*,trees=15,max_depth=3,features=3,seed=42):
         raise ValueError("Invalid forest settings")
     rows=[]
     for s in train:
-        if len(rows)>=1000:
+        if len(rows)>=5000:
             raise ValueError("Experimental sample limit exceeded")
         rows.append((vector(s.inputs),validate_target(s.target)))
     if len({y for _,y in rows})<2:
