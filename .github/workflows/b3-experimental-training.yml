@@ -218,3 +218,5 @@ jobs:
             audit.json
             flow-window-audit.json
           retention-days: 14
+
+# Explicit offline training request: 2026-12-02; expanded model capacity.
