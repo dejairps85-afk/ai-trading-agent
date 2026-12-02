@@ -10,8 +10,8 @@ def walk_events(trades, *, window=100, threshold_ticks=1, feature_set='original'
     rows=tuple(islice(trades,100001))
     samples=event_samples(rows,window=window,threshold_ticks=threshold_ticks,feature_set=feature_set)["samples"]
     n=len(samples)
-    if not 20<=n<=500:
-        raise ValueError("Walk requires 20 to 500 samples")
+    if not 20<=n<=5000:
+        raise ValueError("Walk requires 20 to 5000 samples")
     actual,accepted,unanimous,persistence=[],[],[],[]
     folds=[]
     majority=[]
