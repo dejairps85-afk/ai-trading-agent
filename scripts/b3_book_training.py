@@ -22,6 +22,21 @@ def walk_forward(base, book, cutoff):
         folds.append(fold)
     return folds
 
+def dynamic_features(current):
+    # Cumulative counters are sampled before each packet; differences exclude
+    # updates in the final packet and never use a future packet.
+    first,last=current[0]["prior_flow"],current[-1]["prior_flow"]
+    def delta(side,key):
+        value=last[side][key]-first[side][key]
+        if type(value) is not int or value<0: raise ValueError("Invalid cumulative flow")
+        return value
+    def net(side):
+        return sum(delta(side,k) for k in ("added","increased","repriced_in"))-sum(delta(side,k) for k in ("removed","decreased","repriced_out"))
+    buy=sum(r["quantity"] for r in current if r["inferred_side"]=="buy")
+    sell=sum(r["quantity"] for r in current if r["inferred_side"]=="sell")
+    total=sum(r["quantity"] for r in current)
+    return (Fraction(buy-sell,total),Fraction(buy+sell,total),net("buy"),net("sell"))
+
 def samples(rows, size, augmented):
     # Keep packets indivisible; one observation per packet.
     groups=defaultdict(list)
@@ -39,6 +54,7 @@ def samples(rows, size, augmented):
         mean=lambda key:sum(Fraction(str(r[key])).limit_denominator(1000000) for r in current)/len(current)
         inputs=(p[-1]-p[0],max(p)-min(p),sum(q),len(q))
         inputs+= (mean("spread"),mean("imbalance"),mean("bid_quantity"),mean("ask_quantity")) if augmented else (0,0,0,0)
+        if augmented=="dynamic": inputs=inputs[:4]+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
         out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,target=(delta>0)-(delta<0)))
@@ -63,6 +79,10 @@ def main():
                 results[key]={"skipped":"insufficient windows","windows":n}
                 continue
             results[key]={"trade_only":benchmark(base[:a-1],base[a:b-1]),"with_book":benchmark(book[:a-1],book[a:b-1]),"holdout_count":n-b,"walk_forward":walk_forward(base,book,b)}
+            if all("prior_flow" in row and "inferred_side" in row for row in items):
+                dynamic=samples(items,size,"dynamic")
+                results[key]["dynamic_flow"]=benchmark(dynamic[:a-1],dynamic[a:b-1])
+                results[key]["dynamic_walk_forward"]=walk_forward(base,dynamic,b)
     report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
     output=json.dumps(report,default=float,indent=2)
     (root/"book-training.json").write_text(output)
