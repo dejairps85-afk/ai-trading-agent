@@ -63,7 +63,7 @@ def main():
                                 errors[f"template {tid}: {exc}"]+=1
                         if decoders[tid] is not None:
                             try:
-                                msg=decoders[tid](payload)
+                                msg=decoders[tid](payload,max_sequence_entries=250000)
                             except (ValueError,KeyError,TypeError,IndexError,OverflowError) as exc:
                                 errors[f"decode {tid}: {str(exc)[:120]}"]+=1
                                 continue
