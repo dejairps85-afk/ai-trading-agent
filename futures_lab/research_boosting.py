@@ -60,7 +60,7 @@ def fit_boosting(train,*,rounds=30,rate=0.2):
         raise ValueError("Invalid boosting settings")
     rows=[]
     for s in train:
-        if len(rows)>=500:
+        if len(rows)>=5000:
             raise ValueError("Experimental sample limit exceeded")
         rows.append((vector(s.inputs),validate_target(s.target)))
     classes=tuple(sorted({y for _,y in rows}))
