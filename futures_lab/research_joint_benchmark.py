@@ -1,6 +1,8 @@
 """Paired validation comparison; never access final test samples."""
 from types import SimpleNamespace
 from .research_benchmark import benchmark
+from .research_ensemble import fit_ensemble
+from .research_selective import selective_metrics
 from .research_joint_inputs import FEATURES
 
 def compare_joint_samples(prepared):
@@ -24,8 +26,12 @@ def compare_joint_samples(prepared):
                 inputs=row[variant]+(0,)*(8-len(row[variant])),target=row["target"]))
         return tuple(result)
     results={}
+    ensembles={}
     for variant in ("baseline","augmented"):
-        results[variant]=benchmark(adapt("train",variant),adapt("validation",variant))
+        train,validation=adapt("train",variant),adapt("validation",variant)
+        results[variant]=benchmark(train,validation)
+        model=fit_ensemble(train)
+        ensembles[variant]=selective_metrics(tuple(s.target for s in validation),tuple(model.decide(s.inputs).direction for s in validation))
     baseline_scores=results["baseline"]["scores"]
     augmented_scores=results["augmented"]["scores"]
     if baseline_scores.keys()!=augmented_scores.keys():
@@ -37,5 +43,5 @@ def compare_joint_samples(prepared):
             raise ValueError("Inconsistent validation class counts")
         deltas[name]={metric:extra[metric]-base[metric]
                       for metric in ("accuracy","balanced_accuracy")}
-    return dict(results=results,deltas=deltas,identity=(symbol,sid),final_test_used=False,
+    return dict(results=results,ensembles=ensembles,deltas=deltas,identity=(symbol,sid),final_test_used=False,
                 model_input_width=8,padding="constant_zero",performance_evidence=False,training_approved=False,mode="PAPER_ONLY")
