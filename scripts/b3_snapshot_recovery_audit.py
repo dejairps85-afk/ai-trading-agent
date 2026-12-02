@@ -18,6 +18,8 @@ def main():
     errors=Counter()
     destinations=Counter()
     samples={}
+    framing=Counter()
+    framing_examples={}
     decoders={}
     frames=0
     with ZipFile(root/"snapshot.zip") as z:
@@ -34,6 +36,10 @@ def main():
                     destinations[dest]+=1
                     data=bytes(ip.data.data)
                     seq,a,b,size=struct.unpack(">IHHH",data[:10])
+                    key=f"{a}:{b}:size_match={size==len(data)-10}"
+                    framing[key]+=1
+                    if key not in framing_examples and len(framing_examples)<100:
+                        framing_examples[key]=dict(sequence=seq,header=data[:10].hex(),udp_bytes=len(data),declared_size=size)
                     if (a,b)!=(1,1) or size!=len(data)-10:
                         raise ValueError("Unsupported framing")
                     payload=data[10:]
@@ -57,9 +63,10 @@ def main():
                     break
     report=dict(frames=frames,template_names=schema,template_counts=counts,
                 destinations=destinations,errors=errors,samples=samples,
+                framing=framing,framing_examples=framing_examples,
                 template_sha256=hashlib.sha256(xml).hexdigest(),
                 order_book_reconstructed=False,training_approved=False,live_approved=False)
     (root/"snapshot-audit.json").write_text(json.dumps(report,default=str,indent=2))
-    print(json.dumps(dict(frames=frames,counts=counts,destinations=destinations,errors=errors)))
+    print(json.dumps(dict(frames=frames,counts=counts,destinations=destinations,errors=errors,framing=framing,framing_examples=framing_examples,samples=samples),default=str))
 if __name__=="__main__":
     main()
