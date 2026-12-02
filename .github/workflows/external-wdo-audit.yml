@@ -14,7 +14,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -99,3 +99,13 @@ jobs:
         with:
           name: synthetic-model-smoke-test
           path: synthetic-benchmark.json
+      - name: Round two multiscale historical training
+        if: github.event_name == 'push' || inputs.research_rights_confirmed
+        run: |
+          set -o pipefail
+          python scripts/external_wdo_round2.py source/WDO_dados.parquet | tee round2.json
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || inputs.research_rights_confirmed
+        with:
+          name: external-wdo-round2
+          path: round2.json
