@@ -16,7 +16,7 @@ def compare_pretrade(windows, *, symbol, security_id, horizon, threshold_ticks,
     split=chronological_split(labeled,validation_start=validation_start,
                               test_start=test_start,embargo_ns=embargo_ns)
     def adapt(items):
-        if not 1<=len(items)<=500:
+        if not 1<=len(items)<=5000:
             raise ValueError("Experimental capacity exceeded")
         return tuple(SimpleNamespace(symbol=symbol,start_ns=r["start_ns"],
             end_ns=r["end_ns"],label_end_ns=r["label_end_ns"],
