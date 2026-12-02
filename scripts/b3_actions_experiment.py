@@ -155,8 +155,10 @@ with pcap.open('rb') as f:
 checkpoint(processed)
 report=dict(capture_sha256=capture_sha256,frames_processed=processed,template_sha256=hashlib.sha256(xml).hexdigest(),frame_limit=max_frames,trade_limit=max_trades,provenance_verified=False,mode='EXPLORATORY_ONLY',training_approved=False,live_approved=False,templates=dict(counts),symbols=symbols,errors=dict(errors),trade_counts={k:len(v) for k,v in trades.items()},models={})
 report['training_requested']=not validation_only
-report['validation_only']=validation_only or report['training_approved'] is not True
-report['training_block_reason']='Capture not technically certified' if report['training_approved'] is not True else None
+report['validation_only']=validation_only
+report['experimental_fit_allowed']=not validation_only
+report['training_block_reason']='Validation-only requested' if validation_only else None
+report['promotion_block_reason']='Capture not technically certified'
 report['entry_types_by_contract']={k:dict(v) for k,v in entry_types.items()}
 report['entry_actions_by_contract']={k:dict(v) for k,v in entry_actions.items()}
 report['unmapped_entries']=unmapped_entries
@@ -177,7 +179,7 @@ report['trade_entries_before_cap']=dict(trade_entries)
 report['entries_skipped_due_to_cap']=dict(cap_skips)
 report['audit_scope']='Selected multicast stream, bounded prefix; sequence resets and fragmentation semantics not certified; capture timestamps are not exchange timestamps.'
 for sym,rows in trades.items():
-    if report['validation_only'] or report['training_approved'] is not True or len(rows)<400: continue
+    if report['validation_only'] or len(rows)<400: continue
     try:
         report['models'][sym]={}
         for window in (20,50,100):
