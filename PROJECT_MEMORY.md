@@ -98,3 +98,5 @@ Leitura direta de futures_lab/research_benchmark.py e research_ensemble.py confi
 
 ## Integração dos modelos originais com liquidez
 CI 46781096769 (#1001) sucesso. Localizados research_joint_samples.py e research_joint_benchmark.py, pipeline pareado de negócios e liquidez com split cronológico e holdout intocado. Benchmark ampliado para incluir ensemble original nas variantes baseline e augmented, sem alterar estimadores ou capacidade. Novo CI pendente. Próximo validar testes e conectar janelas reais verificadas ao preparador existente. Nenhum treino histórico novo confirmado.
+
+f06d881 reutiliza evaluate_ensemble existente (validação temporal, isolamento de contrato e métricas de abstenção); 1a316b0 atualiza teste pareado para verificar mesmos argumentos de treino/validação e ausência de holdout. CI consultado: {"workflow_runs":[]}. Nenhum treino histórico novo; próximo conectar pipeline de janelas reais verificadas.
