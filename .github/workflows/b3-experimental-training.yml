@@ -122,7 +122,7 @@ jobs:
           PYTHONPATH: .
           B3_MAX_FRAMES: ${{ inputs.max_frames || '2000000' }}
           B3_MAX_TRADES: ${{ inputs.max_trades || '100000' }}
-          B3_VALIDATION_ONLY: 'true'
+          B3_VALIDATION_ONLY: 'false'
         run: python scripts/b3_actions_experiment.py
       - name: Summarize experimental results
         if: always()
