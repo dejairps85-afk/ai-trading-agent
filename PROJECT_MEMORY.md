@@ -92,3 +92,6 @@ Arquivo round2.json recebido e lido: 12 experimentos, 182 sessões, custo 1 pont
 
 ## Prioridade exclusiva — Tape Reading WIN/WDO
 Usuário determinou retomar fluxo de ordens com ML, sem desvio para candles. 66dc790 prepara janelas de negócios sem atribuir agressor; b7041c2 integra Drive/OIDC existente, CI 46780285814 sucesso, execução real do novo preparador ainda não confirmada. 3f0d0f7 remove gatilho automático da pesquisa candles. Novo contrato de features exige agressor e book verificados, calcula delta e imbalance; testes sintéticos adicionados. Próximo integrar reconstrutor existente com eventos sincronizados e comprovar semântica do agressor, sem treinar captura não verificada. Main e modelos preservados, ordens reais bloqueadas.
+
+## Inventário confirmado dos modelos originais
+Leitura direta de futures_lab/research_benchmark.py e research_ensemble.py confirma centroid, logistic, forest, boosting e ensemble de quatro votos com limiar padrão 3/4. Majority é baseline, não quinto estimador. research_capture_retrain.py já integra revisão, retrain_cycle e holdout congelado. Reutilizar estes módulos, não criar substitutos redundantes. Memória registra Colab anterior 348/150 amostras WINJ25, mas pesos persistidos e métricas originais ainda não recuperados. Próximo localizar artefatos originais e conectar fluxo verificado ao pipeline existente.
