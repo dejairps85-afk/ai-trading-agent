@@ -74,6 +74,7 @@ jobs:
               print(json.dumps(report))
           PY
       - run: PYTHONPATH=. python scripts/b3_candidate_replay.py
+      - run: PYTHONPATH=. python scripts/b3_book_training.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -82,3 +83,4 @@ jobs:
             b3-data/*.integrity.json
             b3-data/candidate-replay.json
             b3-data/pretrade-candidates.json
+            b3-data/book-training.json
