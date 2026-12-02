@@ -20,7 +20,7 @@ def compare_events(trades, *, window=100, threshold_ticks=1, train_percent=70, w
             end_ns=r["end"],label_end_ns=r["label_end"],inputs=r["inputs"],
             target=r["target"]) for r in part)
     train,validation=adapt(split["train"]),adapt(split["validation"])
-    if len(train)>500:
+    if len(train)>5000:
         raise ValueError("Experimental model capacity exceeded")
     result=benchmark(train,validation)
     ensemble=fit_ensemble(train)
