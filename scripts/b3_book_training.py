@@ -30,7 +30,23 @@ def selective_markout(model, train, val):
     _,threshold=max(options)
     return dict(policy=str(threshold),**evaluate(model,val,threshold))
 
-def walk_forward(base, book, cutoff):
+def execution_report(quotes, rows, decisions, fold_boundary):
+    from futures_lab.research_quote_execution import quote_crossing
+    reports={}
+    for delay in (1,5,20):
+        fills=[]
+        signals=0
+        for sample,direction in zip(rows,decisions):
+            if direction not in (-1,1): continue
+            signals+=1
+            fill=quote_crossing(quotes,sample.end_ns-1,sample.label_end_ns-1,direction,delay_packets=delay)
+            if fill is not None and fill["exit_sequence"]<fold_boundary:
+                fills.append(fill)
+        gross=sum(f["gross_ticks"] for f in fills)
+        reports[str(delay)]=dict(signals=signals,scenarios=len(fills),missing_or_outside_fold=signals-len(fills),gross_ticks=gross,net_ticks_sensitivity={str(fee):gross-fee*len(fills) for fee in (0,1,2,4)},fill_verified=False)
+    return reports
+
+def walk_forward(base, book, cutoff, quotes=None):
     folds=[]
     # Expanding training, disjoint validation, never enter reserved holdout.
     for i in range(4,8):
@@ -45,6 +61,8 @@ def walk_forward(base, book, cutoff):
             signed=[d*s.future_delta_ticks for d,s in zip(decisions,val) if d in (-1,1)]
             # Endpoint markout, not executable PnL; no fill or latency assumptions.
             fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val),selective_cost_policy=selective_markout(model,train,val),markout=dict(signals=len(signed),gross_ticks=sum(signed),net_ticks_sensitivity={str(cost):sum(signed)-cost*len(signed) for cost in (0,1,2,4)}))
+            if quotes is not None:
+                fold[name]["quote_crossing"]=execution_report(quotes,val,decisions,rows[end].start_ns)
         folds.append(fold)
     return folds
 
@@ -126,7 +144,16 @@ def main():
                 # Fixed cost-aware target: moves <= one tick cannot cover assumed cost.
                 cost_base=samples(items,size,False,neutral_ticks=1)
                 cost_dynamic=samples(items,size,"dynamic",neutral_ticks=1)
-                results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b)
+                quotes_by_sequence={}
+                for row in items:
+                    if "bid_ticks" not in row or "ask_ticks" not in row: continue
+                    q=(row["sequence"],row["bid_ticks"],row["ask_ticks"])
+                    if q[0] in quotes_by_sequence and quotes_by_sequence[q[0]]!=q:
+                        raise ValueError("Conflicting prepacket quote")
+                    quotes_by_sequence[q[0]]=q
+                quotes=sorted(q for q in quotes_by_sequence.values() if 0<q[1]<q[2])
+                results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b,quotes=quotes)
+                results[key]["quote_execution_scope"]="sparse trade-bearing prepacket quotes; packet delay not time; independent hypothetical signals, not portfolio PnL"
                 absorption=samples(items,size,"absorption",neutral_ticks=1)
                 results[key]["absorption_cost_walk_forward"]=walk_forward(cost_dynamic,absorption,b)
                 if all("liquidity_features" in row for row in items):
