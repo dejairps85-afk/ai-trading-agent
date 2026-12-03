@@ -27,7 +27,8 @@ jobs:
           run-id: ${{ inputs.replay_run || '47016558306' }}
           name: b3-candidate-replay
           path: b3-data
-      - run: PYTHONPATH=. python scripts/b3_book_training.py
+      - name: Evaluate offline book models with bid-ask crossing
+        run: PYTHONPATH=. python scripts/b3_book_training.py
       - uses: actions/upload-artifact@v4
         with:
           name: b3-book-fit-report
