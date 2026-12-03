@@ -1,0 +1,84 @@
+name: New B3 incremental inventory
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-new-incremental-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Inventory ZIP central directories using bounded range reads
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import io, os, json, zipfile, re
+          import requests
+          from pathlib import Path
+          session = requests.Session()
+          session.headers['Authorization'] = 'Bearer ' + os.environ['DRIVE_ACCESS_TOKEN']
+          class RemoteZip(io.RawIOBase):
+              def __init__(self, url, size):
+                  self.url, self.size, self.pos, self.total = url, size, 0, 0
+              def seekable(self): return True
+              def readable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  self.pos = (0 if whence==0 else self.pos if whence==1 else self.size) + offset
+                  if self.pos < 0: raise ValueError('negative seek')
+                  return self.pos
+              def read(self, n=-1):
+                  n = min(self.size-self.pos, n if n>=0 else self.size)
+                  if n<=0: return b''
+                  if self.total+n>32*1024*1024: raise ValueError('range budget exceeded')
+                  end=self.pos+n-1
+                  with session.get(self.url,params={'alt':'media'},headers={'Range':f'bytes={self.pos}-{end}'},stream=True,timeout=60) as response:
+                      if response.status_code!=206: raise ValueError(f'Range request HTTP {response.status_code}')
+                      if response.headers.get('Content-Range')!=f'bytes {self.pos}-{end}/{self.size}': raise ValueError('Unexpected range')
+                      data=response.raw.read(n+1)
+                  if len(data)!=n: raise ValueError('Incomplete range')
+                  self.pos+=n
+                  self.total+=n
+                  return data
+          reports=[]
+          for kind,fid in [('MBO','1lNb4HyNYOPxj5T8TOq__ZUeo_i6Rdq5Y'),('MBP','1KR4tFAg8YVrLLqhcILzo1kXpbal8u-li')]:
+              url='https://www.googleapis.com/drive/v3/files/'+fid
+              report={'kind':kind,'file_id':fid,'wdo_confirmed':False,'training_approved':False}
+              try:
+                  meta=session.get(url,params={'fields':'name,size,md5Checksum'},timeout=60)
+                  meta.raise_for_status()
+                  report['metadata']=meta.json()
+                  remote=RemoteZip(url,int(meta.json()['size']))
+                  with zipfile.ZipFile(remote) as z:
+                      report['members']=[{'name':i.filename,'bytes':i.file_size,'crc32':format(i.CRC,'08x')} for i in z.infolist()]
+                  report['channel_011_candidates']=[i['name'] for i in report['members'] if re.search(r'(?<!\d)011(?!\d)',i['name'])]
+                  report['range_bytes']=remote.total
+              except Exception as exc:
+                  report['error']=type(exc).__name__+': '+str(exc)
+              reports.append(report)
+              print(json.dumps(report))
+          Path('incremental-inventory.json').write_text(json.dumps(reports,indent=2))
+          if any('error' in r for r in reports): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: incremental-inventory
+          path: incremental-inventory.json
