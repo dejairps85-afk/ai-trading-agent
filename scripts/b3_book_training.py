@@ -88,6 +88,7 @@ def samples(rows, size, augmented, neutral_ticks=0):
             coverage=Fraction(sum(last["prior_ofi_counts"][i]-first["prior_ofi_counts"][i] for i in range(5)),5*max(1,a[-1]-a[0]))
             inputs=(flows[0],sum(flows[1:]),coverage,mean("spread"),mean("imbalance"),mean("microprice_offset"),*dynamic_features(current)[:2])
         if augmented=="absorption": inputs=(mean("spread"),mean("imbalance"),mean("microprice_offset"),dynamic_features(current)[0],*absorption_features(current))
+        if augmented=="liquidity": inputs=(mean("spread"),mean("imbalance"),mean("microprice_offset"),dynamic_features(current)[0],*current[-1]["liquidity_features"])
         if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
@@ -126,6 +127,9 @@ def main():
                 results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b)
                 absorption=samples(items,size,"absorption",neutral_ticks=1)
                 results[key]["absorption_cost_walk_forward"]=walk_forward(cost_dynamic,absorption,b)
+                if all("liquidity_features" in row for row in items):
+                    liquidity=samples(items,size,"liquidity",neutral_ticks=1)
+                    results[key]["liquidity_cost_walk_forward"]=walk_forward(cost_dynamic,liquidity,b)
                 if all("prior_ofi" in row and "prior_ofi_counts" in row for row in items):
                     ofi=samples(items,size,"ofi",neutral_ticks=1)
                     results[key]["ofi_cost_walk_forward"]=walk_forward(cost_dynamic,ofi,b)
