@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from futures_lab.research_benchmark import benchmark
 from futures_lab.research_selective import evaluate_ensemble
 from futures_lab.research_ensemble import fit_ensemble
+from futures_lab.research_absorption_proxy import absorption_features
 
 def selective_markout(model, train, val):
     # Choose agreement threshold on a separate, purged inner validation.
@@ -86,6 +87,7 @@ def samples(rows, size, augmented, neutral_ticks=0):
             flows=[Fraction(last["prior_ofi"][i]-first["prior_ofi"][i],1)/depth for i in range(5)]
             coverage=Fraction(sum(last["prior_ofi_counts"][i]-first["prior_ofi_counts"][i] for i in range(5)),5*max(1,a[-1]-a[0]))
             inputs=(flows[0],sum(flows[1:]),coverage,mean("spread"),mean("imbalance"),mean("microprice_offset"),*dynamic_features(current)[:2])
+        if augmented=="absorption": inputs=(mean("spread"),mean("imbalance"),mean("microprice_offset"),dynamic_features(current)[0],*absorption_features(current))
         if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
@@ -122,6 +124,8 @@ def main():
                 cost_base=samples(items,size,False,neutral_ticks=1)
                 cost_dynamic=samples(items,size,"dynamic",neutral_ticks=1)
                 results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b)
+                absorption=samples(items,size,"absorption",neutral_ticks=1)
+                results[key]["absorption_cost_walk_forward"]=walk_forward(cost_dynamic,absorption,b)
                 if all("prior_ofi" in row and "prior_ofi_counts" in row for row in items):
                     ofi=samples(items,size,"ofi",neutral_ticks=1)
                     results[key]["ofi_cost_walk_forward"]=walk_forward(cost_dynamic,ofi,b)
