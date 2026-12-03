@@ -49,14 +49,15 @@ def main():
         try:
             sid,symbol,boundary,book=snapshot_book(msg,symbols,"20261015")
             if not book.levels("buy") or not book.levels("sell"): continue
-            candidates[sid]=(symbol,boundary,book)
+            candidates[sid]=(symbol,boundary,book,str(msg["SendingTime"]))
         except (ValueError,KeyError,TypeError) as exc:
             rejected[str(exc)]+=1
     max_packets=int(os.environ.get("B3_REPLAY_PACKETS","200000"))
     if not 50000<=max_packets<=500000: raise ValueError("Invalid replay limit")
     results={}
     feature_rows=[]
-    for sid,(symbol,boundary,book) in candidates.items():
+    for sid,(symbol,boundary,book,snapshot_time) in candidates.items():
+        chronology={"snapshot_sending_time":snapshot_time,"first_incremental_sending_time":None,"incrementals_before_snapshot_send":0}
         stats=Counter()
         seen=set()
         local_rows=[]
@@ -67,7 +68,14 @@ def main():
                     if seq!=(boundary+1)%2**32: continue
                     started=True
                 if tid==122: raise ValueError("Sequence reset")
-                yield seq,dec[158](payload) if tid==158 else None
+                message=dec[158](payload) if tid==158 else None
+                if message is not None:
+                    stamp=str(message.get("SendingTime"))
+                    if chronology["first_incremental_sending_time"] is None:
+                        chronology["first_incremental_sending_time"]=stamp
+                    if stamp<snapshot_time:
+                        chronology["incrementals_before_snapshot_send"]+=1
+                yield seq,message
         error=None
         try:
             for row in replay_book(book,sid,symbol,boundary,packets(),"20261015"):
@@ -86,8 +94,8 @@ def main():
         if error is None and book.valid:
             feature_rows.extend(local_rows)
         stats['pretrade_rows']=len(local_rows)
-        results[symbol]=dict(boundary=boundary,counts=stats,error=error,book_valid=book.valid,matched=stats["packets"]>0)
-    report=dict(max_packets_per_contract=max_packets,feature_schema='candidate_prior_flow_v2',results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
+        results[symbol]=dict(boundary=boundary,chronology=chronology,counts=stats,error=error,book_valid=book.valid,matched=stats["packets"]>0)
+    report=dict(max_packets_per_contract=max_packets,feature_schema='candidate_prior_flow_v2',snapshot_chronology_verified=False,results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
     (root/"candidate-replay.json").write_text(json.dumps(report,indent=2))
     (root/'pretrade-candidates.json').write_text(json.dumps(feature_rows))
     print(json.dumps(report))
