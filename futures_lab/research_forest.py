@@ -47,14 +47,16 @@ def grow(rows,depth,rng,features):
 @dataclass(frozen=True)
 class Forest:
     trees: tuple
-    def predict(self,inputs):
+    def votes(self,inputs):
         x=vector(inputs)
         def vote(node):
             while isinstance(node,tuple):
                 j,cut,left,right=node
                 node=left if x[j]<=cut else right
             return node
-        return majority(vote(tree) for tree in self.trees)
+        return tuple(vote(tree) for tree in self.trees)
+    def predict(self,inputs):
+        return majority(self.votes(inputs))
 
 def fit_forest(train,*,trees=15,max_depth=3,features=3,seed=42):
     if any(type(v) is not int for v in (trees,max_depth,features,seed)) or not 1<=trees<=50 or not 1<=max_depth<=6 or not 1<=features<=8:
