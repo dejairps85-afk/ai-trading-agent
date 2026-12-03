@@ -7,6 +7,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 from futures_lab.research_benchmark import benchmark
 from futures_lab.research_selective import evaluate_ensemble
+from futures_lab.research_ensemble import fit_ensemble
 
 def walk_forward(base, book, cutoff):
     folds=[]
@@ -18,7 +19,11 @@ def walk_forward(base, book, cutoff):
         fold=dict(start=start,end=end-1)
         for name,rows in [('trade_only',base),('with_book',book)]:
             train,val=rows[:start-1],rows[start:end-1]
-            fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val))
+            model=fit_ensemble(train)
+            decisions=[model.decide(s.inputs,min_agreement=Fraction(3,4)).direction for s in val]
+            signed=[d*s.future_delta_ticks for d,s in zip(decisions,val) if d in (-1,1)]
+            # Endpoint markout, not executable PnL; no fill or latency assumptions.
+            fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val),markout=dict(signals=len(signed),gross_ticks=sum(signed),net_ticks_sensitivity={str(cost):sum(signed)-cost*len(signed) for cost in (0,1,2,4)}))
         folds.append(fold)
     return folds
 
@@ -58,7 +63,7 @@ def samples(rows, size, augmented):
         if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
-        out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,target=(delta>0)-(delta<0)))
+        out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,future_delta_ticks=delta,target=(delta>0)-(delta<0)))
     return out
 
 def main():
