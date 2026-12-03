@@ -232,3 +232,6 @@ Fit #15 run47023093804 job143969372776 success, artifact15679359721 SHA256 46b16
 
 
 2026-12-03: MBP prefix audit run47122910124 job144311374554 success, artifact15731347458 SHA256 582bb23a3d9cf955aa659539d2cf0828c8ea722bd100831bab58b55f024c882a. 10000 packets, Ethernet linktype1, zero timestamp regressions/truncation, 303372 range bytes. Capture clock 2026-10-15T15:39:45.773947Z to 15:47:32.436278Z differs from member filename 20250408; do not infer exchange session from capture clock or filename. Next decode version-matched exchange SendingTime and instrument IDs before cross-feed synchronization; WDO unconfirmed. CI47122910176 safety47122909850 and HEAD 8cf9b95 CI47122935443 safety47122935634 success. No duplicate extraction or fit, full CRC unverified, main/models/live unchanged.
+
+
+2026-12-03: Explicit user request to resume offline WIN fitting. Commit 96ff018b57c03ac769c364e279e9ce69dc92d910 triggers existing artifact-only workflow with current bid-ask evaluation code, reuses replay #9 run47016558306 artifact15679597555, no extraction. Workflow status at check: {"workflow_runs":[]}. Results pending; no model promotion or main/live changes; WDO unavailable. Next inspect fit logs and quote-crossing metrics, do not duplicate this run.
