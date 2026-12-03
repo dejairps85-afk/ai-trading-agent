@@ -1,5 +1,6 @@
 """Candidate channel replay, not certified wire semantics."""
 from decimal import Decimal
+from .umdf_ofi import ranked_ofi
 from .umdf_book_metrics import measure_book
 from .fast_decimal import price_ticks
 from .umdf_mbo_candidate import normalize_offer
@@ -10,6 +11,10 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
     """
     previous=boundary
     previous_time=None
+    ofi=[0]*5
+    ofi_counts=[0]*5
+    def levels():
+        return (book.levels('buy')[:5],book.levels('sell')[:5])
     flow={side:dict(added=0,removed=0,increased=0,decreased=0,repriced_out=0,repriced_in=0) for side in ('buy','sell')}
     tick=Decimal("5" if symbol.startswith("WIN") else "0.5")
     for sequence,message in packets:
@@ -50,9 +55,15 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                             qty=entry['MDEntrySize']
                             if type(qty) is not int or qty<=0: continue
                         except (ValueError,KeyError,TypeError): continue
-                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},quote_scope='previous_packet',aggressor_verified=False))
+                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},prior_ofi=list(ofi),prior_ofi_counts=list(ofi_counts),quote_scope='previous_packet',aggressor_verified=False))
             if updates:
+                before=levels()
                 changes=book.apply(updates)['changes']
+                after=levels()
+                for i,value in enumerate(ranked_ofi(before,after)):
+                    if value is not None:
+                        ofi[i]+=value
+                        ofi_counts[i]+=1
                 for side,values in changes.items():
                     for key,value in values.items(): flow[side][key]+=value
             previous=sequence
