@@ -95,7 +95,7 @@ def main():
             feature_rows.extend(local_rows)
         stats['pretrade_rows']=len(local_rows)
         results[symbol]=dict(boundary=boundary,chronology=chronology,counts=stats,error=error,book_valid=book.valid,matched=stats["packets"]>0)
-    report=dict(max_packets_per_contract=max_packets,feature_schema='candidate_prior_flow_ofi_v3',snapshot_chronology_verified=False,results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
+    report=dict(max_packets_per_contract=max_packets,feature_schema='candidate_prior_flow_ofi_superdom_v4',snapshot_chronology_verified=False,results=results,rejected=rejected,wire_sequence_verified=False,training_approved=False,live_approved=False)
     (root/"candidate-replay.json").write_text(json.dumps(report,indent=2))
     (root/'pretrade-candidates.json').write_text(json.dumps(feature_rows))
     print(json.dumps(report))
