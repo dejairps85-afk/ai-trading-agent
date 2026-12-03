@@ -117,6 +117,46 @@ def execution_forest_walk_forward(base, dynamic, cutoff, quotes):
                 result["balanced_forest"]=dict(resampled_train_count=len(balanced),confusion_matrix=matrix,accuracy=Fraction(sum(p==s.target for s,p in zip(val,pred)),len(val)),neutral_baseline=Fraction(sum(s.target==0 for s in val),len(val)),macro_recall=sum(recalls)/len(recalls),directional_precision=Fraction(hits,signals) if signals else None,quote_crossing=execution_report(quotes,val,pred,rows[end].start_ns))
             else:
                 result["balanced_forest"]=dict(skipped="requires all three training classes and sufficient windows")
+            # Inner chronological selection; no outer validation or holdout tuning.
+            if "balanced_forest" in result and "skipped" not in result["balanced_forest"]:
+                split=start*3//4
+                inner_train=[v for s in rows[:split-1] if (v:=label(s,rows[split].start_ns)) is not None]
+                inner_val=[v for s in rows[split:start-1] if (v:=label(s,rows[start].start_ns)) is not None]
+                policy=dict(selected="flat",inner_train_count=len(inner_train),inner_validation_count=len(inner_val),candidates=[])
+                def gated(votes,threshold):
+                    from futures_lab.research_forest import majority
+                    direction=majority(votes)
+                    return direction if direction and Fraction(votes.count(direction),len(votes))>=threshold else 0
+                if len(inner_train)>=20 and len(inner_val)>=10 and set(s.target for s in inner_train)=={-1,0,1}:
+                    rng=Random(42)
+                    classes={c:[s for s in inner_train if s.target==c] for c in (-1,0,1)}
+                    count=min(1666,max(map(len,classes.values())))
+                    inner_balanced=[s for c in (-1,0,1) for s in rng.choices(classes[c],k=count)]
+                    rng.shuffle(inner_balanced)
+                    inner_model=fit_forest(inner_balanced,trees=25,max_depth=4)
+                    votes=[inner_model.votes(s.inputs) for s in inner_val]
+                    eligible=[]
+                    for threshold in map(Fraction,("0.60","0.70","0.80","0.90")):
+                        directions=[gated(v,threshold) for v in votes]
+                        report=execution_report(quotes,inner_val,directions,rows[start].start_ns)
+                        scenarios=[report[str(delay)] for delay in (1,5,20)]
+                        worst=min(t["net_ticks_sensitivity"]["1"] for t in scenarios)
+                        accepted=all(t["signals"]>=5 and t["scenarios"]==t["signals"] for t in scenarios) and worst>0
+                        policy["candidates"].append(dict(threshold=str(threshold),eligible=accepted,worst_net_ticks=worst,quote_crossing=report))
+                        if accepted: eligible.append((worst,threshold))
+                    if eligible:
+                        _,threshold=max(eligible)
+                        policy["selected"]=str(threshold)
+                        outer_pred=[gated(model.votes(s.inputs),threshold) for s in val]
+                    else:
+                        outer_pred=[0]*len(val)
+                else:
+                    policy["reason"]="insufficient inner windows or classes"
+                    outer_pred=[0]*len(val)
+                hits=sum(p!=0 and p==s.target for p,s in zip(outer_pred,val))
+                signals=sum(p!=0 for p in outer_pred)
+                policy.update(signals=signals,directional_hits=hits,directional_precision=Fraction(hits,signals) if signals else None,quote_crossing=execution_report(quotes,val,outer_pred,rows[end].start_ns))
+                result["confidence_filtered_forest"]=policy
             fold[name]=result
         folds.append(fold)
     return folds
