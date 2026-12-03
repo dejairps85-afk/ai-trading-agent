@@ -66,7 +66,7 @@ def walk_forward(base, book, cutoff, quotes=None):
         folds.append(fold)
     return folds
 
-def execution_forest_walk_forward(base, dynamic, cutoff, quotes):
+def execution_forest_walk_forward(base, dynamic, cutoff, quotes, extra=()):
     """Fixed one-tick fee and one-packet delay; labels purged at each boundary."""
     from bisect import bisect_left
     from collections import Counter
@@ -89,7 +89,7 @@ def execution_forest_walk_forward(base, dynamic, cutoff, quotes):
         start,end=cutoff*k//8,cutoff*(k+1)//8
         if start<21 or end-start<11: continue
         fold=dict(start=start,end=end-1)
-        for name,rows in (("trade_only",base),("dynamic",dynamic)):
+        for name,rows in (("trade_only",base),("dynamic",dynamic),*extra):
             train=[v for s in rows[:start-1] if (v:=label(s,rows[start].start_ns)) is not None]
             val=[v for s in rows[start:end-1] if (v:=label(s,rows[end].start_ns)) is not None]
             result=dict(train_count=len(train),validation_count=len(val),train_classes=dict(Counter(s.target for s in train)),validation_classes=dict(Counter(s.target for s in val)),missing_train=start-1-len(train),missing_validation=end-start-1-len(val))
@@ -204,6 +204,20 @@ def samples(rows, size, augmented, neutral_ticks=0):
         if augmented in ("liquidity","liquidity_volume"):
             # Matched eight-dimensional ablation: identical wall and context features.
             inputs=(mean("spread"),dynamic_features(current)[0],*current[-1]["liquidity_features"],*(current[-1]["liquidity_executed_volume"] if augmented=="liquidity_volume" else (0,0)))
+        if augmented=="fusion":
+            # Eight-dimensional causal fusion; wall features are the prepacket snapshot.
+            first,last=current[0],current[-1]
+            depth=mean("bid_quantity")+mean("ask_quantity")
+            if depth<=0: raise ValueError("Invalid mean depth")
+            flows=[Fraction(last["prior_ofi"][i]-first["prior_ofi"][i],1)/depth for i in range(5)]
+            packet_delta=defaultdict(int)
+            for row in current:
+                sign={"buy":1,"sell":-1}.get(row["inferred_side"],0)
+                packet_delta[row["sequence"]]+=sign*row["quantity"]
+            persistence=Fraction(sum((v>0)-(v<0) for v in packet_delta.values()),len(packet_delta))
+            buy_abs,sell_abs,ask_replen,bid_replen=absorption_features(current)
+            absorption_pressure=(buy_abs-sell_abs)+(ask_replen-bid_replen)
+            inputs=(flows[0],sum(flows[1:]),persistence,absorption_pressure,*last["liquidity_features"])
         if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
@@ -248,7 +262,13 @@ def main():
                     quotes_by_sequence[q[0]]=q
                 quotes=sorted(q for q in quotes_by_sequence.values() if 0<q[1]<q[2])
                 results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b,quotes=quotes)
-                results[key]["execution_target_forest"]=execution_forest_walk_forward(cost_base,cost_dynamic,b,quotes)
+                extra=[]
+                if all(all(k in row for k in ("prior_ofi","prior_ofi_counts","liquidity_features")) for row in items):
+                    fusion=samples(items,size,"fusion",neutral_ticks=1)
+                    extra.append(("fusion",fusion))
+                else:
+                    results[key]["fusion_skipped"]="missing OFI or liquidity fields"
+                results[key]["execution_target_forest"]=execution_forest_walk_forward(cost_base,cost_dynamic,b,quotes,extra=extra)
                 results[key]["quote_execution_scope"]="sparse trade-bearing prepacket quotes; packet delay not time; independent hypothetical signals, not portfolio PnL"
                 absorption=samples(items,size,"absorption",neutral_ticks=1)
                 results[key]["absorption_cost_walk_forward"]=walk_forward(cost_dynamic,absorption,b)
@@ -264,5 +284,11 @@ def main():
     report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
     output=json.dumps(report,default=float,indent=2)
     (root/"book-training.json").write_text(output)
+    # Compact log first, full report retained in artifact even if log transport truncates.
+    summary={}
+    for key,value in results.items():
+        folds=value.get("execution_target_forest",[])
+        summary[key]={name:[dict(selected=fold[name].get("confidence_filtered_forest",{}).get("selected"),signals=fold[name].get("confidence_filtered_forest",{}).get("signals"),net=fold[name].get("confidence_filtered_forest",{}).get("quote_crossing",{}).get("1",{}).get("net_ticks_sensitivity",{}).get("1"),balanced=fold[name].get("balanced_forest",{}).get("quote_crossing",{}).get("1"),candidates=[dict(threshold=c["threshold"],eligible=c["eligible"],worst_net_ticks=c["worst_net_ticks"]) for c in fold[name].get("confidence_filtered_forest",{}).get("candidates",[])]) for fold in folds if name in fold] for name in ("trade_only","dynamic","fusion")}
+    print("FOREST_SUMMARY "+json.dumps(summary,default=float,separators=(",",":")))
     print(output)
 if __name__=="__main__": main()
