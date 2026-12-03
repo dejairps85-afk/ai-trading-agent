@@ -9,6 +9,26 @@ from futures_lab.research_benchmark import benchmark
 from futures_lab.research_selective import evaluate_ensemble
 from futures_lab.research_ensemble import fit_ensemble
 
+def selective_markout(model, train, val):
+    # Choose agreement threshold on a separate, purged inner validation.
+    split=int(len(train)*.75)
+    if split<20 or len(train)-split<10:
+        return dict(skipped="insufficient inner validation")
+    inner=fit_ensemble(train[:split-1])
+    def evaluate(m, rows, threshold):
+        signed=[d.direction*s.future_delta_ticks for s in rows
+                if (d:=m.decide(s.inputs,min_agreement=threshold)).direction in (-1,1)]
+        return dict(signals=len(signed),gross_ticks=sum(signed),net_ticks=sum(signed)-len(signed))
+    options=[]
+    for threshold in (Fraction(3,4),Fraction(1)):
+        result=evaluate(inner,train[split:],threshold)
+        if result["signals"]>=10 and result["net_ticks"]>0:
+            options.append((result["net_ticks"],threshold))
+    if not options:
+        return dict(policy="flat",signals=0,gross_ticks=0,net_ticks=0)
+    _,threshold=max(options)
+    return dict(policy=str(threshold),**evaluate(model,val,threshold))
+
 def walk_forward(base, book, cutoff):
     folds=[]
     # Expanding training, disjoint validation, never enter reserved holdout.
@@ -23,7 +43,7 @@ def walk_forward(base, book, cutoff):
             decisions=[model.decide(s.inputs,min_agreement=Fraction(3,4)).direction for s in val]
             signed=[d*s.future_delta_ticks for d,s in zip(decisions,val) if d in (-1,1)]
             # Endpoint markout, not executable PnL; no fill or latency assumptions.
-            fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val),markout=dict(signals=len(signed),gross_ticks=sum(signed),net_ticks_sensitivity={str(cost):sum(signed)-cost*len(signed) for cost in (0,1,2,4)}))
+            fold[name]=dict(benchmark=benchmark(train,val),ensemble=evaluate_ensemble(train,val),selective_cost_policy=selective_markout(model,train,val),markout=dict(signals=len(signed),gross_ticks=sum(signed),net_ticks_sensitivity={str(cost):sum(signed)-cost*len(signed) for cost in (0,1,2,4)}))
         folds.append(fold)
     return folds
 
