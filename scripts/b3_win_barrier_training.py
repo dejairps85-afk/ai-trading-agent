@@ -12,6 +12,8 @@ from scripts.b3_book_training import samples
 FEE=2
 CONFIGS=((10,5),(20,10))
 DELAYS=(1,5,20)
+LOOKBACK=50
+HORIZONS=(500,1000,2000)
 THRESHOLDS=tuple(map(Fraction,("0.60","0.70","0.80","0.90")))
 
 class QuotePath:
@@ -59,6 +61,18 @@ def gate(votes,threshold):
     d=majority(votes)
     return d if d and Fraction(votes.count(d),len(votes))>=threshold else 0
 
+def extend_horizon(items, mode, horizon):
+    """Use causal lookback features, with a separate forward packet horizon."""
+    sequences=sorted({r["sequence"] for r in items})
+    result=[]
+    for s in samples(items,LOOKBACK,mode):
+        i=bisect_left(sequences,s.end_ns)
+        j=i+horizon-1
+        if j>=len(sequences): continue
+        result.append(SimpleNamespace(symbol=s.symbol,start_ns=s.start_ns,end_ns=s.end_ns,
+                                     label_end_ns=sequences[j]+1,inputs=s.inputs))
+    return result
+
 def experiment(rows,path,gain,stop):
     cutoff=int(len(rows)*.8)
     folds=[]
@@ -74,19 +88,28 @@ def experiment(rows,path,gain,stop):
     def report(val,pred):
         result={}
         for delay in DELAYS:
-            outcomes=[s.outcomes[d,delay] for s,d in zip(val,pred) if d]
+            outcomes=[]
+            lock=-1
+            candidates=sum(d!=0 for d in pred)
+            for s,d in zip(val,pred):
+                if not d or s.end_ns-1<=lock: continue
+                outcomes.append(s.outcomes[d,delay])
+                # Conservative: remain unavailable until the full scheduled horizon
+                # even if the barrier was hit earlier. No overlapping positions.
+                lock=path.seq[bisect_left(path.seq,s.label_end_ns-1+delay)]
             counts=Counter(t for t,_ in outcomes)
-            result[str(delay)]=dict(signals=len(outcomes),gain=counts["gain"],stop=counts["stop"],timeout=counts["timeout"],net_ticks=sum(v for _,v in outcomes),positive=sum(v>0 for _,v in outcomes))
+            result[str(delay)]=dict(candidates=candidates,signals=len(outcomes),overlap_skipped=candidates-len(outcomes),gain=counts["gain"],stop=counts["stop"],timeout=counts["timeout"],net_ticks=sum(v for _,v in outcomes),positive=sum(v>0 for _,v in outcomes))
         return result
-    for k in range(4,8):
-        start,end=cutoff*k//8,cutoff*(k+1)//8
+    # Two wider outer folds leave room for long labels and boundary purges.
+    for k in (2,3):
+        start,end=cutoff*k//4,cutoff*(k+1)//4
         if start<30 or end-start<12: continue
-        split=start*3//4
+        split=start*2//3
         inner_train=partition(0,split-1,rows[split].start_ns)
         inner_val=partition(split,start-1,rows[start].start_ns)
         train=partition(0,start-1,rows[start].start_ns)
         val=partition(start,end-1,rows[end].start_ns)
-        fold=dict(train=len(train),validation=len(val),train_classes=dict(Counter(s.target for s in train)),validation_classes=dict(Counter(s.target for s in val)),selected="flat",candidates=[])
+        fold=dict(train=len(train),validation=len(val),inner_train=len(inner_train),inner_validation=len(inner_val),purged_train=start-1-len(train),purged_validation=end-start-1-len(val),train_classes=dict(Counter(s.target for s in train)),validation_classes=dict(Counter(s.target for s in val)),selected="flat",candidates=[])
         inner=fit_balanced(inner_train)
         model=fit_balanced(train)
         pred=[0]*len(val)
@@ -123,13 +146,13 @@ def main():
         if 0<q[1]<q[2]: quotes[q[0]]=q
     path=QuotePath(sorted(quotes.values()))
     results={}
-    for size in (100,200):
+    for horizon in HORIZONS:
         for mode in ("dynamic","fusion"):
             if mode=="fusion" and not all("prior_ofi" in r and "liquidity_features" in r for r in items): continue
-            rows=samples(items,size,mode)
+            rows=extend_horizon(items,mode,horizon)
             for gain,stop in CONFIGS:
-                results[f"{mode}/{size}/{gain}:{stop}"]=experiment(rows,path,gain,stop)
-    result=dict(symbol="WINJ25",fee_ticks=FEE,barriers_gross=True,quote_scope="sparse prepacket, gain capped, stop overshoot retained, timeout crossed; no verified fills or portfolio simulation",training_approved=False,live_approved=False,final_test_used=False,results=results)
+                results[f"{mode}/{LOOKBACK}/{horizon}/{gain}:{stop}"]=experiment(rows,path,gain,stop)
+    result=dict(symbol="WINJ25",fee_ticks=FEE,lookback_packets=LOOKBACK,forward_horizons=HORIZONS,barriers_gross=True,quote_scope="sparse prepacket, gain capped, stop overshoot retained, timeout crossed; conservative serial scenarios locked through horizon, no verified fills",training_approved=False,live_approved=False,final_test_used=False,results=results)
     (root/"win-barrier-report.json").write_text(json.dumps(result,indent=2))
     print("BARRIER_SUMMARY "+json.dumps(result,separators=(",",":")))
 
