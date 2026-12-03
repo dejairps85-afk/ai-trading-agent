@@ -15,3 +15,11 @@ class CandidateReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(replay_book(book,1,"WINV26",12,[(14,None)],"20261015"))
         self.assertFalse(book.valid)
+
+    def test_timestamp_regression_and_clear(self):
+        for messages in ([dict(SendingTime=20261015120000001),dict(SendingTime=20261015120000000)], [dict(SendingTime=20261015120000000,MDEntries=[dict(SecurityID=1,MDEntryType="J")])]):
+            book=OrderBook()
+            book.initialize([Order("a","buy",20,2)])
+            with self.assertRaises(ValueError):
+                list(replay_book(book,1,"WINV26",10,enumerate(messages,11),"20261015"))
+            self.assertFalse(book.valid)
