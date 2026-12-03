@@ -99,6 +99,24 @@ def execution_forest_walk_forward(base, dynamic, cutoff, quotes):
                 model=fit_forest(train)
                 predictions=[model.predict(s.inputs) for s in val]
                 result.update(correct=sum(p==s.target for p,s in zip(predictions,val)),accuracy=Fraction(sum(p==s.target for p,s in zip(predictions,val)),len(val)),predicted_classes=dict(Counter(predictions)),quote_crossing=execution_report(quotes,val,predictions,rows[end].start_ns))
+            # Fixed research comparison: oversample only the training fold.
+            # Validation retains its natural class distribution.
+            if len(train)>=20 and len(val)>=10 and set(s.target for s in train)=={-1,0,1}:
+                from random import Random
+                rng=Random(42)
+                classes={c:[s for s in train if s.target==c] for c in (-1,0,1)}
+                count=min(1666,max(map(len,classes.values())))
+                balanced=[s for c in (-1,0,1) for s in rng.choices(classes[c],k=count)]
+                rng.shuffle(balanced)
+                model=fit_forest(balanced,trees=25,max_depth=4)
+                pred=[model.predict(s.inputs) for s in val]
+                matrix={str(c):{str(d):sum(s.target==c and p==d for s,p in zip(val,pred)) for d in (-1,0,1)} for c in (-1,0,1)}
+                recalls=[Fraction(matrix[str(c)][str(c)],sum(matrix[str(c)].values())) for c in (-1,0,1) if sum(matrix[str(c)].values())]
+                signals=sum(p!=0 for p in pred)
+                hits=sum(p!=0 and p==s.target for s,p in zip(val,pred))
+                result["balanced_forest"]=dict(resampled_train_count=len(balanced),confusion_matrix=matrix,accuracy=Fraction(sum(p==s.target for s,p in zip(val,pred)),len(val)),neutral_baseline=Fraction(sum(s.target==0 for s in val),len(val)),macro_recall=sum(recalls)/len(recalls),directional_precision=Fraction(hits,signals) if signals else None,quote_crossing=execution_report(quotes,val,pred,rows[end].start_ns))
+            else:
+                result["balanced_forest"]=dict(skipped="requires all three training classes and sufficient windows")
             fold[name]=result
         folds.append(fold)
     return folds
