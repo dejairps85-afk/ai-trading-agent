@@ -1,6 +1,7 @@
 """Candidate channel replay, not certified wire semantics."""
 from decimal import Decimal
 from .umdf_ofi import ranked_ofi
+from .research_liquidity_map import LiquidityMap
 from .umdf_book_metrics import measure_book
 from .fast_decimal import price_ticks
 from .umdf_mbo_candidate import normalize_offer
@@ -9,6 +10,7 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
     """Packets are (channel sequence, decoded message or None).
     Include every channel packet, even those without target updates.
     """
+    liquidity=LiquidityMap(20)
     previous=boundary
     previous_time=None
     ofi=[0]*5
@@ -48,6 +50,13 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                 except ValueError:
                     metrics=None
                 if metrics is not None:
+                    bids,asks=levels()
+                    liquidity.observe(sequence,bids,asks)
+                    walls=liquidity.levels(100) if len(liquidity.history)==20 else []
+                    wall_features=[]
+                    for side in ('support','resistance'):
+                        nearest=next((w for w in walls if w['side']==side),None)
+                        wall_features.extend([nearest['quantity'],nearest['distance_ticks']] if nearest else [0,-1])
                     for entry in trades:
                         if entry.get('MDUpdateAction')!=0 or not entry.get('TradeID'): continue
                         try:
@@ -55,7 +64,7 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                             qty=entry['MDEntrySize']
                             if type(qty) is not int or qty<=0: continue
                         except (ValueError,KeyError,TypeError): continue
-                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},prior_ofi=list(ofi),prior_ofi_counts=list(ofi_counts),quote_scope='previous_packet',aggressor_verified=False))
+                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},liquidity_features=wall_features,prior_ofi=list(ofi),prior_ofi_counts=list(ofi_counts),quote_scope='previous_packet',aggressor_verified=False))
             if updates:
                 before=levels()
                 changes=book.apply(updates)['changes']
