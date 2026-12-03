@@ -66,6 +66,43 @@ def walk_forward(base, book, cutoff, quotes=None):
         folds.append(fold)
     return folds
 
+def execution_forest_walk_forward(base, dynamic, cutoff, quotes):
+    """Fixed one-tick fee and one-packet delay; labels purged at each boundary."""
+    from bisect import bisect_left
+    from collections import Counter
+    from futures_lab.research_forest import fit_forest
+    seq=[q[0] for q in quotes]
+    if any(y<=x for x,y in zip(seq,seq[1:])):
+        raise ValueError("Nonmonotonic quotes")
+    def label(s,boundary):
+        i=bisect_left(seq,s.end_ns)
+        j=bisect_left(seq,s.label_end_ns)
+        if j>=len(seq) or i>=j or seq[i]>=s.label_end_ns-1 or seq[j]>=boundary:
+            return None
+        _,bid,ask=quotes[i]
+        _,end_bid,end_ask=quotes[j]
+        long_net=end_bid-ask-1
+        short_net=bid-end_ask-1
+        return SimpleNamespace(**{**vars(s),"target":int(long_net>0)-int(short_net>0)})
+    folds=[]
+    for k in range(4,8):
+        start,end=cutoff*k//8,cutoff*(k+1)//8
+        if start<21 or end-start<11: continue
+        fold=dict(start=start,end=end-1)
+        for name,rows in (("trade_only",base),("dynamic",dynamic)):
+            train=[v for s in rows[:start-1] if (v:=label(s,rows[start].start_ns)) is not None]
+            val=[v for s in rows[start:end-1] if (v:=label(s,rows[end].start_ns)) is not None]
+            result=dict(train_count=len(train),validation_count=len(val),train_classes=dict(Counter(s.target for s in train)),validation_classes=dict(Counter(s.target for s in val)),missing_train=start-1-len(train),missing_validation=end-start-1-len(val))
+            if len(train)<20 or len(val)<10 or len({s.target for s in train})<2:
+                result["skipped"]="insufficient labeled windows or classes"
+            else:
+                model=fit_forest(train)
+                predictions=[model.predict(s.inputs) for s in val]
+                result.update(correct=sum(p==s.target for p,s in zip(predictions,val)),accuracy=Fraction(sum(p==s.target for p,s in zip(predictions,val)),len(val)),predicted_classes=dict(Counter(predictions)),quote_crossing=execution_report(quotes,val,predictions,rows[end].start_ns))
+            fold[name]=result
+        folds.append(fold)
+    return folds
+
 def dynamic_features(current):
     # Cumulative counters are sampled before each packet; differences exclude
     # updates in the final packet and never use a future packet.
@@ -153,6 +190,7 @@ def main():
                     quotes_by_sequence[q[0]]=q
                 quotes=sorted(q for q in quotes_by_sequence.values() if 0<q[1]<q[2])
                 results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b,quotes=quotes)
+                results[key]["execution_target_forest"]=execution_forest_walk_forward(cost_base,cost_dynamic,b,quotes)
                 results[key]["quote_execution_scope"]="sparse trade-bearing prepacket quotes; packet delay not time; independent hypothetical signals, not portfolio PnL"
                 absorption=samples(items,size,"absorption",neutral_ticks=1)
                 results[key]["absorption_cost_walk_forward"]=walk_forward(cost_dynamic,absorption,b)
