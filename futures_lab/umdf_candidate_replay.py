@@ -11,6 +11,8 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
     Include every channel packet, even those without target updates.
     """
     liquidity=LiquidityMap(20)
+    prior_trades=[]
+    seen_liquidity_trades=set()
     previous=boundary
     previous_time=None
     ofi=[0]*5
@@ -51,12 +53,15 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                     metrics=None
                 if metrics is not None:
                     bids,asks=levels()
-                    liquidity.observe(sequence,bids,asks)
+                    liquidity.observe(sequence,bids,asks,prior_trades)
+                    prior_trades=[]
                     walls=liquidity.levels(100) if len(liquidity.history)==20 else []
                     wall_features=[]
+                    wall_executed=[]
                     for side in ('support','resistance'):
                         nearest=next((w for w in walls if w['side']==side),None)
                         wall_features.extend([nearest['quantity'],nearest['distance_ticks']] if nearest else [0,-1])
+                        wall_executed.append(nearest['executed_volume'] if nearest else 0)
                     for entry in trades:
                         if entry.get('MDUpdateAction')!=0 or not entry.get('TradeID'): continue
                         try:
@@ -64,7 +69,19 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                             qty=entry['MDEntrySize']
                             if type(qty) is not int or qty<=0: continue
                         except (ValueError,KeyError,TypeError): continue
-                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},liquidity_features=wall_features,prior_ofi=list(ofi),prior_ofi_counts=list(ofi_counts),quote_scope='previous_packet',aggressor_verified=False))
+                        pretrade.append(dict(trade_id=str(entry['TradeID']),price_ticks=price,quantity=qty,spread=metrics.spread_ticks,imbalance=float(metrics.imbalance),bid_quantity=metrics.bid_quantity,ask_quantity=metrics.ask_quantity,microprice_offset=float(metrics.microprice_ticks-price),bid_ticks=metrics.bid_ticks,ask_ticks=metrics.ask_ticks,inferred_side=('buy' if price==metrics.ask_ticks else 'sell' if price==metrics.bid_ticks else 'unknown'),prior_flow={side:dict(values) for side,values in flow.items()},liquidity_features=wall_features,liquidity_executed_volume=wall_executed,prior_ofi=list(ofi),prior_ofi_counts=list(ofi_counts),quote_scope='previous_packet',aggressor_verified=False))
+            # Only expose trades from completed packets to later observations.
+            for entry in trades:
+                if entry.get('MDUpdateAction')!=0 or not entry.get('TradeID'): continue
+                trade_id=str(entry['TradeID'])
+                if trade_id in seen_liquidity_trades: continue
+                try:
+                    p=price_ticks(entry['MDEntryPx'],tick)
+                    q=entry['MDEntrySize']
+                    if type(q) is not int or q<=0: continue
+                except (ValueError,KeyError,TypeError): continue
+                seen_liquidity_trades.add(trade_id)
+                prior_trades.append((p,q))
             if updates:
                 before=levels()
                 changes=book.apply(updates)['changes']
