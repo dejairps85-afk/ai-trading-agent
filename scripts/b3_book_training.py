@@ -62,7 +62,7 @@ def dynamic_features(current):
     total=sum(r["quantity"] for r in current)
     return (Fraction(buy-sell,total),Fraction(buy+sell,total),net("buy"),net("sell"))
 
-def samples(rows, size, augmented):
+def samples(rows, size, augmented, neutral_ticks=0):
     # Keep packets indivisible; one observation per packet.
     groups=defaultdict(list)
     for row in rows:
@@ -83,7 +83,7 @@ def samples(rows, size, augmented):
         if augmented=="hybrid": inputs=inputs[:2]+(mean("spread"),mean("imbalance"))+dynamic_features(current)
         if not all(math.isfinite(v) for v in inputs): raise ValueError("Nonfinite features")
         delta=future[-1]["price_ticks"]-p[-1]
-        out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,future_delta_ticks=delta,target=(delta>0)-(delta<0)))
+        out.append(SimpleNamespace(symbol=current[0]["symbol"],start_ns=a[0],end_ns=a[-1]+1,label_end_ns=b[-1]+1,inputs=inputs,future_delta_ticks=delta,target=(delta>neutral_ticks)-(delta< -neutral_ticks)))
     return out
 
 def main():
@@ -112,6 +112,10 @@ def main():
                 hybrid=samples(items,size,"hybrid")
                 results[key]["hybrid_flow"]=benchmark(hybrid[:a-1],hybrid[a:b-1])
                 results[key]["hybrid_walk_forward"]=walk_forward(base,hybrid,b)
+                # Fixed cost-aware target: moves <= one tick cannot cover assumed cost.
+                cost_base=samples(items,size,False,neutral_ticks=1)
+                cost_dynamic=samples(items,size,"dynamic",neutral_ticks=1)
+                results[key]["cost_target_walk_forward"]=walk_forward(cost_base,cost_dynamic,b)
     report=dict(results=results,experimental=True,training_approved=False,live_approved=False,final_test_used=False,wire_sequence_verified=False)
     output=json.dumps(report,default=float,indent=2)
     (root/"book-training.json").write_text(output)
