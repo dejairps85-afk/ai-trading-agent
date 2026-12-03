@@ -8,7 +8,7 @@ on:
       replay_run:
         description: Completed candidate replay run ID
         required: true
-        default: '46971343997'
+        default: '46992578864'
 permissions:
   contents: read
   actions: read
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.replay_run || '46971343997' }}
+          run-id: ${{ inputs.replay_run || '46992578864' }}
           name: b3-candidate-replay
           path: b3-data
       - run: PYTHONPATH=. python scripts/b3_book_training.py
