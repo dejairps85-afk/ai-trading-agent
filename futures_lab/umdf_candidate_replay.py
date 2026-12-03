@@ -9,6 +9,7 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
     Include every channel packet, even those without target updates.
     """
     previous=boundary
+    previous_time=None
     flow={side:dict(added=0,removed=0,increased=0,decreased=0,repriced_out=0,repriced_in=0) for side in ('buy','sell')}
     tick=Decimal("5" if symbol.startswith("WIN") else "0.5")
     for sequence,message in packets:
@@ -18,8 +19,12 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
             updates=[]
             trades=[]
             if message is not None:
-                if str(message.get("SendingTime"))[:8]!=expected_date:
-                    raise ValueError("Incremental date mismatch")
+                stamp=str(message.get("SendingTime"))
+                if len(stamp)!=17 or not stamp.isdigit() or stamp[:8]!=expected_date:
+                    raise ValueError("Incremental date or timestamp mismatch")
+                if previous_time is not None and stamp<previous_time:
+                    raise ValueError("Incremental timestamp regression")
+                previous_time=stamp
                 for entry in message.get("MDEntries",()):
                     if entry.get("SecurityID")!=sid: continue
                     kind=entry.get("MDEntryType")
@@ -27,6 +32,8 @@ def replay_book(book, sid, symbol, boundary, packets, expected_date):
                         updates.append(normalize_offer(entry,tick_size=tick,
                             side_codes={"0":"buy","1":"sell"},
                             action_codes={0:"add",1:"change",2:"delete"}))
+                    elif kind=="J":
+                        raise ValueError("Book clear requires explicit recovery semantics")
                     elif kind=="2":
                         trades.append(entry)
             pretrade=[]
