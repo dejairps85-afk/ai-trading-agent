@@ -1,8 +1,5 @@
 name: WIN V2 bounded replay retry
 on:
-  push:
-    branches: ['feature/win-wdo-trustworthy-ingestion']
-    paths: ['.github/workflows/b3-win-v2-bounded.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -121,7 +118,7 @@ jobs:
           path: frozen
       - uses: actions/download-artifact@v4
         with:
-          name: win-v2-larger-replay
+          name: win-v2-bounded-replay
           path: b3-data
       - name: Verify frozen model identity
         run: echo 'da07771a1a59a518d3d27ff69b9e1c91c15a1d9fcb0382e3705fe1c69bd647ae  frozen/win-v2-frozen.json' | sha256sum -c -
