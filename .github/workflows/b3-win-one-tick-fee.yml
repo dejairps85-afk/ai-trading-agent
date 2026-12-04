@@ -1,0 +1,55 @@
+name: WIN one tick fee research
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-one-tick-fee.yml','scripts/b3_win_one_tick_fee.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248031000'
+          name: win-entry-features
+          path: prior-report
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248727777'
+          name: win-event-exit-sweep
+          path: event
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248727777'
+          name: win-seconds-exit-sweep
+          path: seconds
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248727777'
+          name: win-capture-clock
+          path: clock
+      - name: Reconcile past results and refit cost-aware entry labels
+        run: PYTHONPATH=. python scripts/b3_win_one_tick_fee.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-one-tick-fee-report
+          path: win-one-tick-fee-report.json
+          if-no-files-found: error
