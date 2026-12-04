@@ -60,7 +60,31 @@ def windows(items):
         result.append(SimpleNamespace(**{**vars(s),"inputs":feature_vector([grouped[x] for x in ids])}))
     return result
 
+def check_fold(a,b):
+    # JSON object keys are strings, while Counter uses integer class labels.
+    for key in ("train","validation","inner_train","inner_validation"):
+        if a[key]!=b[key]: raise ValueError("Unmatched fold "+key)
+    def normalized(counts):
+        out={}
+        for label,n in counts.items():
+            if str(label) not in ("-1","0","1") or type(n) is not int or n<0:
+                raise ValueError("Invalid class histogram")
+            key=int(label)
+            if key in out: raise ValueError("Duplicate normalized class")
+            out[key]=n
+        return out
+    if normalized(a["train_classes"])!=normalized(b["train_classes"]):
+        raise ValueError("Unmatched fold train_classes")
+
 def self_test():
+    fold=dict(train=3,validation=2,inner_train=2,inner_validation=1,train_classes={-1:1,0:1,1:1})
+    check_fold(fold,json.loads(json.dumps(fold)))
+    try:
+        check_fold(fold,{**fold,"train_classes":{"-1":2,"0":0,"1":1}})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Different histogram accepted")
     keys=("added","increased","repriced_in","removed","decreased","repriced_out")
     def row(p,side):
         return dict(price_ticks=p,quantity=1,inferred_side=side,bid_quantity=10,ask_quantity=10,
@@ -96,8 +120,7 @@ def main():
     baseline=prior["results"]["fusion"]
     if len(folds)!=len(baseline): raise ValueError("Fold count mismatch")
     for a,b in zip(folds,baseline):
-        for key in ("train","validation","inner_train","inner_validation","train_classes"):
-            if a[key]!=b[key]: raise ValueError("Unmatched fold "+key)
+        check_fold(a,b)
     result=dict(source_run=47210881947,comparison_run=47245999751,
                 pretrade_rows=len(items),windows=len(features),cutoff_exclusive=prior["cutoff_exclusive"],
                 feature_names=["signed_trade_pressure","inferred_volume_coverage","packet_persistence",
