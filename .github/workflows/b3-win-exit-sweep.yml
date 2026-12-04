@@ -1,0 +1,114 @@
+name: WIN gain stop and timed exit sweep
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-exit-sweep.yml','scripts/b3_win_exit_sweep.py','scripts/b3_win_capture_clock.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  event_sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248031000'
+          name: win-entry-features
+          path: prior-report
+      - name: Test and compare event-count exits
+        run: PYTHONPATH=. python scripts/b3_win_exit_sweep.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-event-exit-sweep
+          path: win-exit-sweep.json
+          if-no-files-found: error
+  capture_clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 google-auth requests
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248031000'
+          name: win-entry-features
+          path: prior-report
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Join capture timestamps by exact source hash and sequence
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: PYTHONPATH=. python scripts/b3_win_capture_clock.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-capture-clock
+          path: win-capture-clock.json
+          if-no-files-found: error
+  seconds_sweep:
+    needs: capture_clock
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47248031000'
+          name: win-entry-features
+          path: prior-report
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-capture-clock
+          path: clock
+      - name: Compare seconds-based exits on capture clock
+        env:
+          USE_CAPTURE_CLOCK: '1'
+        run: PYTHONPATH=. python scripts/b3_win_exit_sweep.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-seconds-exit-sweep
+          path: win-exit-sweep.json
+          if-no-files-found: error
