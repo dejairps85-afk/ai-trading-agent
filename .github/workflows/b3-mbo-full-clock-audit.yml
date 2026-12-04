@@ -1,0 +1,35 @@
+name: MBO full capture clock audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/win-wdo-trustworthy-ingestion]
+    paths: ['.github/workflows/b3-mbo-full-clock-audit.yml']
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install google-auth requests
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - run: python scripts/b3_mbo_full_clock_audit.py
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mbo-full-clock-audit
+          path: mbo-clock-audit.json
+          if-no-files-found: error
