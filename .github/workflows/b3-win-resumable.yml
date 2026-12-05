@@ -1,0 +1,80 @@
+name: WIN resumable checkpoint replay
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-resumable.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+concurrency:
+  group: win-resumable-replay
+  cancel-in-progress: false
+jobs:
+  equivalence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: PYTHONPATH=. python -c "from scripts.b3_win_checkpoint_replay import self_test; self_test(); print('CHECKPOINT_EQUIVALENCE_OK')"
+  stage500:
+    needs: equivalence
+    uses: ./.github/workflows/b3-win-checkpoint-stage.yml
+    with:
+      previous: '0'
+      target: '500000'
+  stage1000:
+    needs: stage500
+    uses: ./.github/workflows/b3-win-checkpoint-stage.yml
+    with:
+      previous: '500000'
+      target: '1000000'
+  stage1500:
+    needs: stage1000
+    uses: ./.github/workflows/b3-win-checkpoint-stage.yml
+    with:
+      previous: '1000000'
+      target: '1500000'
+  stage2000:
+    needs: stage1500
+    uses: ./.github/workflows/b3-win-checkpoint-stage.yml
+    with:
+      previous: '1500000'
+      target: '2000000'
+  stage2250:
+    needs: stage2000
+    uses: ./.github/workflows/b3-win-checkpoint-stage.yml
+    with:
+      previous: '2000000'
+      target: '2250000'
+  transfer:
+    needs: stage2250
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47251058824'
+          name: win-v2-frozen
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-v2-bounded-replay
+          path: b3-data
+      - name: Verify frozen model identity
+        run: echo 'da07771a1a59a518d3d27ff69b9e1c91c15a1d9fcb0382e3705fe1c69bd647ae  frozen/win-v2-frozen.json' | sha256sum -c -
+      - run: PYTHONPATH=. python scripts/b3_win_extended_v2_transfer.py transfer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-v2-transfer
+          path: win-v2-transfer.json
+          if-no-files-found: error

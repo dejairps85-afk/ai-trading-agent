@@ -1,0 +1,70 @@
+name: B3 capture integrity audit
+on:
+  push:
+    branches: [feature/win-wdo-trustworthy-ingestion]
+    paths: ['.github/workflows/b3-capture-integrity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install google-auth requests
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Download and verify complete archive
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import os, json, hashlib, zipfile
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          s = AuthorizedSession(Credentials(token=os.environ['DRIVE_ACCESS_TOKEN']))
+          url = 'https://www.googleapis.com/drive/v3/files/1B5CQlnrKCdbkwDhMtzgo0NVCogXBnl3h'
+          r = s.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+          r.raise_for_status()
+          meta = r.json()
+          md5 = hashlib.md5()
+          sha = hashlib.sha256()
+          size = 0
+          with s.get(url, params={'alt':'media'}, stream=True, timeout=120) as r:
+              r.raise_for_status()
+              with open('capture.zip','wb') as f:
+                  for chunk in r.iter_content(1024*1024):
+                      f.write(chunk)
+                      size += len(chunk)
+                      md5.update(chunk)
+                      sha.update(chunk)
+          if size != int(meta['size']) or size != 1373333744:
+              raise ValueError('Size mismatch')
+          if md5.hexdigest() != meta['md5Checksum']:
+              raise ValueError('Drive checksum mismatch')
+          with zipfile.ZipFile('capture.zip') as z:
+              if not z.infolist():
+                  raise ValueError('Empty archive')
+              bad = z.testzip()
+              if bad is not None:
+                  raise ValueError('CRC failure: '+bad)
+              report = {'bytes':size,'sha256':sha.hexdigest(),'zip_crc_verified':True,'members':[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()], 'provenance_verified':False,'training_approved':False}
+          with open('integrity.json','w') as f:
+              json.dump(report,f,indent=2)
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-capture-integrity
+          path: integrity.json
+          if-no-files-found: error

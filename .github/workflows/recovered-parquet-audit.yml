@@ -1,0 +1,63 @@
+name: Recovered Parquet audit
+on:
+  push:
+    branches: [feature/win-wdo-trustworthy-ingestion]
+    paths: ['scripts/audit_existing_parquet.py', '.github/workflows/recovered-parquet-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyarrow==18.1.0 google-auth requests
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Retrieve and verify existing dataset
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import hashlib, os
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          session = AuthorizedSession(Credentials(token=os.environ['DRIVE_ACCESS_TOKEN']))
+          url = 'https://www.googleapis.com/drive/v3/files/1DsVL1SDIhg7eEJNir701cQK39PCYM_LN'
+          meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+          meta.raise_for_status()
+          expected = meta.json()
+          if int(expected['size']) != 71365570:
+              raise ValueError('Unexpected dataset size')
+          digest = hashlib.md5()
+          size = 0
+          with session.get(url, params={'alt':'media'}, stream=True, timeout=120) as response:
+              response.raise_for_status()
+              with open('dataset.parquet','wb') as out:
+                  for chunk in response.iter_content(1024*1024):
+                      size += len(chunk)
+                      if size > 71365570:
+                          raise ValueError('Dataset exceeds expected size')
+                      digest.update(chunk)
+                      out.write(chunk)
+          if size != 71365570 or digest.hexdigest() != expected['md5Checksum']:
+              raise ValueError('Drive integrity mismatch')
+          PY
+      - run: python scripts/audit_existing_parquet.py dataset.parquet --output audit.json
+      - run: cat audit.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parquet-audit
+          path: audit.json
+          retention-days: 14

@@ -1,0 +1,39 @@
+name: WDO and WIN pregão source audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-pregao-wdo-audit.yml','scripts/b3_pregao_wdo_audit.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install google-auth requests
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Inspect archive contents and separate daily data from tape
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: PYTHONPATH=. python scripts/b3_pregao_wdo_audit.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pregao-source-audit
+          path: |
+            pregao-audit.json
+            pregao-daily-records.json
+          if-no-files-found: error

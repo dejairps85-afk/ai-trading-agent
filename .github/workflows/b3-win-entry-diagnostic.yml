@@ -1,0 +1,39 @@
+name: WIN entry loss diagnostic
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-entry-diagnostic.yml', 'scripts/b3_win_entry_diagnostic.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test exact cost decomposition
+        run: PYTHONPATH=. python -c "from scripts.b3_win_entry_diagnostic import self_test; self_test()"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47245999751'
+          name: win-adaptive-exit-report
+          path: prior-report
+      - name: Diagnose previously evaluated entry signals
+        run: PYTHONPATH=. python scripts/b3_win_entry_diagnostic.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-entry-diagnostic
+          path: win-entry-diagnostic.json
+          if-no-files-found: error

@@ -1,0 +1,45 @@
+name: WIN replay quality audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-replay-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47016558306'
+          name: b3-candidate-replay
+          path: first
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47200363670'
+          name: win-replay-extension
+          path: extension
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: deep
+      - name: Verify audit with synthetic cases
+        run: PYTHONPATH=. python -c "from scripts.b3_win_replay_quality import self_test; self_test()"
+      - name: Audit causal flow and quote coverage
+        run: PYTHONPATH=. python scripts/b3_win_replay_quality.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-replay-quality
+          path: win-replay-quality.json
+          if-no-files-found: error
