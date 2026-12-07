@@ -1,23 +1,18 @@
-# AI Trading Agent — Celular (iPhone + Android)
+# AI Trading Agent | Laboratório de WIN e WDO
 
-Agente multi-IA de trading **pronto para o celular**.
+**Do negócio individual ao teste fora da amostra.** Este projeto pesquisa estratégias para os contratos futuros de mini-índice (WIN) e mini-dólar (WDO) da B3, com foco em leitura de fluxo, aprendizado de máquina e controle de risco.
 
-Duas formas de usar no celular:
+- **Leitura de fluxo:** análise de negócios tick a tick. O projeto diferencia agressão informada da inferida e só usa sinais do livro de ofertas quando a fonte fornece os dados necessários.
+- **Pesquisa e validação:** experimentos com Random Forest e avaliação em janelas sucessivas (*walk-forward*), mantendo treino e teste separados e considerando os custos da simulação.
+- **Ambiente de testes:** dados sintéticos ajudam a testar o motor e cenários de risco. A avaliação das estratégias exige pregões reais reservados para teste.
 
-1. **Telegram** (recomendado) → funciona perfeitamente no iPhone e Android  
-2. **Web mobile** → abre no Safari do iPhone / Chrome do Android
+**Somente pesquisa e simulação.** O projeto não envia ordens reais. Resultados simulados não demonstram rentabilidade em produção.
 
----
-
-## O que tem de novo
-
-- ✅ Comando `/close TICKER` e `/close all`
-- ✅ Suporte a **Mini Índice (WIN)** e **Mini Dólar (WDO)** da B3 (via proxies)
-- ✅ Ações brasileiras (`PETR4.SA`, `VALE3.SA`...)
-- ✅ Versão web mobile-friendly para iPhone
-- ✅ Paper trading completo
+O [código experimental de futuros](https://github.com/dejairps85-afk/ai-trading-agent/tree/feature/win-wdo-trustworthy-ingestion/futures_lab) fica em uma branch de desenvolvimento. O guia abaixo é da versão original para celular: ela usa proxies, não os contratos futuros negociados na B3.
 
 ---
+
+# Guia da versão legada: Telegram e web
 
 ## 1. Versão Telegram (melhor para iPhone e Android)
 
