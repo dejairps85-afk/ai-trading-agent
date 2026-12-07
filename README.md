@@ -1,3 +1,5 @@
+![QuantumFlow AI: WIN e WDO, pesquisa e simulação](assets/quantumflow-ai-cover.webp)
+
 # QuantumFlow AI | Laboratório de WIN e WDO
 
 **Do negócio individual ao teste fora da amostra.** Este projeto pesquisa estratégias para os contratos futuros de mini-índice (WIN) e mini-dólar (WDO) da B3, com foco em leitura de fluxo, aprendizado de máquina e controle de risco.
