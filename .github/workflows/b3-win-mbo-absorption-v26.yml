@@ -1,0 +1,55 @@
+name: WIN MBO absorption V26
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-mbo-absorption-v26.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47898698295'
+          name: win-mbo-3250-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47251058824'
+          name: win-v2-frozen
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47016558306'
+          name: b3-candidate-replay
+          path: first-replay
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47200363670'
+          name: win-replay-extension
+          path: reference-replay
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: deep-replay
+      - run: PYTHONPATH=. python scripts/b3_win_mbo_absorption_challenger.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-mbo-absorption-v26
+          path: |
+            win-mbo-challenger.json
+            win-mbo-challenger-report.json
+          if-no-files-found: error
