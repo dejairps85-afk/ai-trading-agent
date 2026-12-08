@@ -1,0 +1,105 @@
+name: WIN MBO checkpoint extension 5.75M
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-mbo-5750.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+concurrency:
+  group: win-resumable-replay
+  cancel-in-progress: false
+jobs:
+  extend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 google-auth requests
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Download private inputs
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SNAPSHOT_ID: '1rfet9rxF6PlWhWk6OBPf6GqSfUuI9xk3'
+          INCREMENTAL_ID: '1B5CQlnrKCdbkwDhMtzgo0NVCogXBnl3h'
+          CHECKPOINT_START: '5250000'
+          TEMPLATES_ID: '1zpJjddpBiNnBTIYz8bbwuLYqfT4_6mhW'
+        run: |
+          python - <<'PY'
+          import os, json, re, hashlib, zipfile
+          from pathlib import Path
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          credentials = Credentials(token=os.environ['DRIVE_ACCESS_TOKEN'])
+          session = AuthorizedSession(credentials)
+          root = Path('b3-data')
+          root.mkdir()
+          for key, name in [('SNAPSHOT_ID','snapshot.zip'),('INCREMENTAL_ID','incremental.zip'),('TEMPLATES_ID','templates.zip')]:
+              if key == 'SNAPSHOT_ID' and os.environ['CHECKPOINT_START'] != '0':
+                  continue
+              fid = os.environ[key]
+              if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
+                  raise ValueError('Invalid file ID')
+              url = 'https://www.googleapis.com/drive/v3/files/'+fid
+              meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+              meta.raise_for_status()
+              expected = meta.json()
+              digest = hashlib.md5()
+              sha = hashlib.sha256()
+              size = 0
+              with session.get(url,params={'alt':'media'},stream=True,timeout=120) as response:
+                  response.raise_for_status()
+                  with (root/name).open('wb') as out:
+                      for chunk in response.iter_content(1024*1024):
+                          out.write(chunk)
+                          digest.update(chunk)
+                          sha.update(chunk)
+                          size += len(chunk)
+              if size != int(expected['size']) or digest.hexdigest() != expected['md5Checksum']:
+                  raise ValueError('Drive integrity mismatch')
+              with zipfile.ZipFile(root/name) as z:
+                  if not z.infolist() or z.testzip() is not None:
+                      raise ValueError('ZIP integrity failure')
+                  report = {'bytes':size,'sha256':sha.hexdigest(),'zip_crc_verified':True,'members':[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()],'provenance_verified':False,'training_approved':False}
+              (root/(name+'.integrity.json')).write_text(json.dumps(report,indent=2))
+              print(json.dumps(report))
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48055399423'
+          name: win-checkpoint-5250000
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48055399423'
+          name: win-mbo-5250-replay
+          path: prior-replay
+      - run: PYTHONPATH=. python scripts/b3_win_resume_5750.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-checkpoint-5750000
+          path: checkpoint/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-mbo-5750-replay
+          path: |
+            b3-data/*.integrity.json
+            b3-data/candidate-replay.json
+            b3-data/pretrade-candidates.json
+          if-no-files-found: error
