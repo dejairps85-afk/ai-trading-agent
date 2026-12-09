@@ -1,0 +1,17 @@
+name: WIN V28 specialist unit checks
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-v28-unit.yml','scripts/b3_win_v28_*.py']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m scripts.b3_win_v28_regime
+      - run: python -m scripts.b3_win_v28_specialists
