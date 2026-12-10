@@ -23,12 +23,18 @@ class TradeResponseStudy:
         self.future=None
         self.results=[]
         self.empty=0
+        self.insufficient=0
+        self.obs_first_time=self.obs_last_time=None
+        self.future_first_time=self.future_last_time=None
         self.skipped=0
         self.finished=False
 
     def _close(self):
         if self.obs is None or self.future is None:
             self.empty+=1
+            return
+        if self.obs_first_time==self.obs_last_time or self.future_first_time==self.future_last_time:
+            self.insufficient+=1
             return
         first,last,buy,sell,unknown,max_qty,maximum,minimum=self.obs
         delta=buy-sell
@@ -57,15 +63,23 @@ class TradeResponseStudy:
                 self.skipped+=idx-self.index-1
             self.index=idx
             self.obs=self.future=None
+            self.obs_first_time=self.obs_last_time=None
+            self.future_first_time=self.future_last_time=None
         if phase<self.observation_us:
-            if self.obs is None:self.obs=[price_ticks,price_ticks,0,0,0,0,price_ticks,price_ticks]
+            if self.obs is None:
+                self.obs=[price_ticks,price_ticks,0,0,0,0,price_ticks,price_ticks]
+                self.obs_first_time=stamp
+            self.obs_last_time=stamp
             self.obs[1]=price_ticks
             self.obs[{"buy":2,"sell":3,"unknown":4}[side]]+=quantity
             self.obs[5]=max(self.obs[5],quantity)
             self.obs[6]=max(self.obs[6],price_ticks)
             self.obs[7]=min(self.obs[7],price_ticks)
         elif phase>=self.observation_us+self.latency_us:
-            if self.future is None:self.future=[price_ticks,price_ticks]
+            if self.future is None:
+                self.future=[price_ticks,price_ticks]
+                self.future_first_time=stamp
+            self.future_last_time=stamp
             self.future[1]=price_ticks
         self.previous=stamp
 
@@ -80,7 +94,7 @@ class TradeResponseStudy:
             n=len(rows)
             patterns.append(dict(pattern=pattern,flow=flow,n=n,counts={k:counts[k] for k in ("up","down","flat")},frequencies={k:counts[k]/n for k in ("up","down","flat")},small_sample=n<100))
         return dict(completed_windows=len(self.results),empty_or_incomplete_windows=self.empty,
-                    fully_empty_cycles=self.skipped,terminal_cycle_excluded=self.index is not None,
+                    insufficient_distinct_timestamps=self.insufficient,fully_empty_cycles=self.skipped,terminal_cycle_excluded=self.index is not None,
                     observation_ms=self.observation_us//1000,latency_ms=self.latency_us//1000,
                     horizon_ms=self.horizon_us//1000,flow_min=self.flow_min,patterns=patterns,
                     data_kind="trade_ticks",book_verified=False,executable_pnl=False,
