@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for i in $(seq 1 90); do
-            if gh api repos/dejairps85-afk/ai-trading-agent/actions/runs/48545207550/artifacts --jq '.artifacts[].name' | grep -Fx 'sbe-scalp-holdout-replay-${{ matrix.symbol }}'; then
+            if gh api repos/dejairps85-afk/ai-trading-agent/actions/runs/48546148663/artifacts --jq '.artifacts[].name' | grep -Fx 'sbe-scalp-holdout-replay-${{ matrix.symbol }}'; then
               exit 0
             fi
             sleep 10
@@ -36,7 +36,7 @@ jobs:
         with:
           name: sbe-scalp-holdout-replay-${{ matrix.symbol }}
           repository: dejairps85-afk/ai-trading-agent
-          run-id: 48545207550
+          run-id: 48546148663
           github-token: ${{ github.token }}
           path: replay
       - uses: actions/download-artifact@v4
@@ -212,7 +212,7 @@ jobs:
           from futures_lab.sbe_scalp_targets import evaluate
           symbol=os.environ['TARGET_SYMBOL']
           replay=json.loads(Path('replay/sbe-scalp-holdout-replay.json').read_text())
-          if replay.get('symbol')!=symbol or not replay.get('exact_pairs') or replay.get('exact_pairs')!=len(replay['pairs']) or replay.get('strict_later_interval') is not True or replay.get('same_capture_holdout') is not True or replay.get('index_reconciliation_required') is not True or replay.get('error'):
+          if replay.get('symbol')!=symbol or replay.get('exact_pairs')!=18 or replay.get('exact_pairs')!=len(replay['pairs']) or replay.get('strict_later_interval') is not True or replay.get('same_capture_holdout') is not True or replay.get('index_reconciliation_required') is not True or replay.get('error'):
               raise ValueError('Unreconciled source')
           rows=[json.loads(line) for line in Path('replay/sbe-scalp-holdout-features.jsonl').read_text().splitlines() if line.strip()]
           if len(rows)!=replay['feature_rows']:raise ValueError('Feature count mismatch')
@@ -280,7 +280,7 @@ jobs:
                   scenarios.append(dict(zip(keys,k),development_positive=k in candidates,development_net_brl=configs[k]['net_quote_brl'],**risk))
           selected=[s for s in scenarios if s['development_positive']]
           passed=[s for s in selected if s['completed'] and s['net_quote_brl']>0 and not s['censored']]
-          result=dict(symbol=symbol,source_run=48545207550,development_risk_run=48544832928,rows=len(rows),first_packet=start,last_packet=end,span_seconds=(max(stamps.values())-min(stamps.values()))/1e9,scenarios=len(scenarios),frozen_candidates=len(selected),positive_uncensored_candidates=len(passed),positive_uncensored_with_slippage=sum(s['slippage_ticks_per_side']==1 for s in passed),candidate_results=selected,results=scenarios,same_capture_holdout=True,independent_sessions_verified=False,training_approved=False,live_approved=False,executable_pnl=False)
+          result=dict(symbol=symbol,source_run=48546148663,development_risk_run=48544832928,rows=len(rows),first_packet=start,last_packet=end,span_seconds=(max(stamps.values())-min(stamps.values()))/1e9,scenarios=len(scenarios),frozen_candidates=len(selected),positive_uncensored_candidates=len(passed),positive_uncensored_with_slippage=sum(s['slippage_ticks_per_side']==1 for s in passed),candidate_results=selected,results=scenarios,same_capture_holdout=True,independent_sessions_verified=False,training_approved=False,live_approved=False,executable_pnl=False)
           Path('sbe-scalp-holdout-audit.json').write_text(json.dumps(result,indent=2))
           print('SBE_SCALP_HOLDOUT_AUDIT '+json.dumps({k:v for k,v in result.items() if k!='results'}),flush=True)
           PY
