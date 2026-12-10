@@ -14,18 +14,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install dpkt==1.9.8
+      - run: pip install dpkt==1.9.8 defusedxml==0.7.1
       - name: Inspect instrument definition stream and candidate symbols
         run: |
           python - <<'PY'
           import io, json, re, struct, zipfile, urllib.request
           import dpkt, hashlib, xml.etree.ElementTree as ET
+          from defusedxml import ElementTree as SafeET
+          from defusedxml.common import DefusedXmlException
           schema_urls = [
               'https://b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
               'https://www.b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
               'https://b3.com.br/data/files/B7/C3/EF/0D/9A2599100A29E189AC094EA8/b3-market-data-messages-2.2.0.xml',
           ]
           def tag(e): return e.tag.rsplit('}',1)[-1]
+          # Verify that the protected parser accepts a declaration and rejects entities.
+          assert tag(SafeET.fromstring(b'<!DOCTYPE messageSchema><messageSchema/>',forbid_dtd=False,forbid_entities=True,forbid_external=True))=='messageSchema'
+          try:
+              SafeET.fromstring(b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',forbid_dtd=False,forbid_entities=True,forbid_external=True)
+          except DefusedXmlException:
+              pass
+          else:
+              raise AssertionError('Unsafe XML entity accepted')
           root=None
           for schema_url in schema_urls:
               try:
@@ -33,14 +43,16 @@ jobs:
                   with urllib.request.urlopen(req,timeout=25) as response:
                       xml=response.read(1024*1024+1)
                       print('SBE_XML_RESPONSE '+json.dumps({'url':schema_url,'status':response.status,'content_type':response.headers.get('Content-Type'),'bytes':len(xml)}))
-                  if len(xml)>1024*1024 or re.search(rb'<!\s*(DOCTYPE|ENTITY)\b',xml,re.I):
-                      raise ValueError('Oversized or DTD-bearing response')
-                  candidate=ET.fromstring(xml)
+                  if len(xml)>1024*1024:
+                      raise ValueError('Oversized XML response')
+                  # Permit the DTD declaration, never entity definitions or external resolution.
+                  candidate=SafeET.fromstring(xml,forbid_dtd=False,forbid_entities=True,forbid_external=True)
+                  print('SBE_XML_IDENTITY '+json.dumps({'root':tag(candidate),'id':candidate.get('id'),'version':candidate.get('version'),'byteOrder':candidate.get('byteOrder'),'sha256':hashlib.sha256(xml).hexdigest()}))
                   if tag(candidate)!='messageSchema' or candidate.get('id')!='2' or candidate.get('version')!='17' or candidate.get('byteOrder','littleEndian')!='littleEndian':
                       raise ValueError('Not exact SBE schema 2 revision 17')
                   root=candidate
                   break
-              except (ValueError,ET.ParseError,OSError) as exc:
+              except (ValueError,ET.ParseError,OSError,DefusedXmlException) as exc:
                   print('SBE_XML_REJECTED '+json.dumps({'url':schema_url,'reason':str(exc)[:200]}))
           if root is None:
               raise SystemExit('No exact official XML available; catalog stays blocked')
@@ -80,6 +92,8 @@ jobs:
               return fields
           if int(root.get('id','-1'))!=2 or int(root.get('version','-1'))!=17 or root.get('byteOrder','littleEndian')!='littleEndian':
               raise ValueError('Official XML not an exact schema 2 revision 17 match')
+          message=next(e for e in root if tag(e)=='message' and e.get('id')=='12')
+          print('SBE_CATALOG_STRUCTURE '+json.dumps({'message':message.get('name'),'fields':[{'kind':tag(e),'name':e.get('name'),'type':e.get('type'),'offset':e.get('offset')} for e in message]}))
           fields=layout(12,17)
           symbol_field=fields['symbol']
           id_field=fields['securityid']
