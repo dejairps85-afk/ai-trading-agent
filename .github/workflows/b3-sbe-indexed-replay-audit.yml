@@ -1,0 +1,439 @@
+name: B3 Binary SBE indexed replay audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-indexed-replay-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [WINJ25, WINM25]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 defusedxml==0.7.1
+      - name: Verify incremental index and expand bounded WIN replay
+        env:
+          TARGET_SYMBOL: ${{ matrix.symbol }}
+        run: |
+          python -u - <<'PY'
+          import io, json, re, struct, zipfile, urllib.request, time
+          import dpkt, hashlib, xml.etree.ElementTree as ET
+          from futures_lab.sbe_fixed_events import decode_fixed_message, SCHEMA_SHA256, FIELDS
+          from futures_lab.sbe_normalize import normalize
+          from decimal import Decimal
+          from futures_lab.sbe_snapshot import header as decode_header, orders as decode_orders, SnapshotOrders
+          from defusedxml import ElementTree as SafeET
+          from defusedxml.common import DefusedXmlException
+          schema_urls = [
+              'https://b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://www.b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://b3.com.br/data/files/B7/C3/EF/0D/9A2599100A29E189AC094EA8/b3-market-data-messages-2.2.0.xml',
+          ]
+          def tag(e): return e.tag.rsplit('}',1)[-1]
+          # Verify that the protected parser accepts a declaration and rejects entities.
+          assert tag(SafeET.fromstring(b'<!DOCTYPE messageSchema><messageSchema/>',forbid_dtd=False,forbid_entities=True,forbid_external=True))=='messageSchema'
+          try:
+              SafeET.fromstring(b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',forbid_dtd=False,forbid_entities=True,forbid_external=True)
+          except DefusedXmlException:
+              pass
+          else:
+              raise AssertionError('Unsafe XML entity accepted')
+          root=None
+          for schema_url in schema_urls:
+              try:
+                  req=urllib.request.Request(schema_url,headers={'User-Agent':'Mozilla/5.0','Accept':'application/xml,text/xml,application/octet-stream;q=0.9','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=25) as response:
+                      xml=response.read(1024*1024+1)
+                      print('SBE_XML_RESPONSE '+json.dumps({'url':schema_url,'status':response.status,'content_type':response.headers.get('Content-Type'),'bytes':len(xml)}))
+                  if len(xml)>1024*1024:
+                      raise ValueError('Oversized XML response')
+                  # Permit the DTD declaration, never entity definitions or external resolution.
+                  candidate=SafeET.fromstring(xml,forbid_dtd=False,forbid_entities=True,forbid_external=True)
+                  print('SBE_XML_IDENTITY '+json.dumps({'root':tag(candidate),'id':candidate.get('id'),'version':candidate.get('version'),'byteOrder':candidate.get('byteOrder'),'sha256':hashlib.sha256(xml).hexdigest()}))
+                  if tag(candidate)!='messageSchema' or candidate.get('id')!='2' or candidate.get('version')!='17' or candidate.get('byteOrder','littleEndian')!='littleEndian':
+                      raise ValueError('Not exact SBE schema 2 revision 17')
+                  root=candidate
+                  break
+              except (ValueError,ET.ParseError,OSError,DefusedXmlException) as exc:
+                  print('SBE_XML_REJECTED '+json.dumps({'url':schema_url,'reason':str(exc)[:200]}))
+          if root is None:
+              raise SystemExit('No exact official XML available; catalog stays blocked')
+          types=next(e for e in root if tag(e)=='types')
+          by_name={e.attrib['name']:e for e in types if 'name' in e.attrib}
+          primitives={'char':1,'int8':1,'uint8':1,'int16':2,'uint16':2,'int32':4,'uint32':4,'int64':8,'uint64':8,'float':4,'double':8}
+          def size_of(name, stack=()):
+              if name in primitives: return primitives[name]
+              if name in stack: raise ValueError('Recursive type')
+              e=by_name[name]
+              return node_size(e,stack+(name,))
+          def node_size(e,stack):
+              if e.get('presence')=='constant': return 0
+              k=tag(e)
+              if k=='type': return size_of(e.get('primitiveType'),stack)*int(e.get('length','1'))
+              if k in ('enum','set'): return size_of(e.get('encodingType'),stack)
+              if k=='ref': return size_of(e.get('type'),stack)
+              if k=='composite':
+                  end=0
+                  for x in e:
+                      offset=int(x.get('offset',str(end)))
+                      end=max(end,offset+node_size(x,stack))
+                  return end
+              raise ValueError('Unsupported type '+k)
+          def layout(template_id, revision):
+              msg=next(e for e in root if tag(e)=='message' and e.get('id')==str(template_id))
+              fields={}
+              end=0
+              for e in msg:
+                  if tag(e)!='field': break
+                  if int(e.get('sinceVersion','0'))>revision: continue
+                  typ=e.get('type')
+                  n=0 if e.get('presence')=='constant' else size_of(typ)
+                  offset=int(e.get('offset',str(end)))
+                  fields[e.get('name').lower()]=(offset,n,typ)
+                  end=max(end,offset+n)
+              return fields
+          if int(root.get('id','-1'))!=2 or int(root.get('version','-1'))!=17 or root.get('byteOrder','littleEndian')!='littleEndian':
+              raise ValueError('Official XML not an exact schema 2 revision 17 match')
+          if hashlib.sha256(xml).hexdigest()!='b055b9a948756ab795f0f6f645a571094cacb85133e091e94440b812e17503c4':
+              raise ValueError('XML differs from verified catalog schema')
+          # Candidate IDs from catalog audit run 48444485990, channel 50 only.
+          catalog={100000194025:'WINJ25',100000202038:'WINQ25',100000211520:'WING26',100000220329:'WINQ26',200001274202:'WINM25',200001274203:'WINV25',200001287487:'WINZ25',200001407844:'WINJ26',200001478851:'WINM26',200001771168:'WINV26',200001771169:'WINZ26'}
+          definitions={}
+          layouts={}
+          for msg in root:
+              if tag(msg)!='message': continue
+              tid=int(msg.get('id'))
+              definitions[tid]=msg.get('name')
+              try:
+                  layouts[tid]=layout(tid,17)
+              except (ValueError,KeyError,TypeError) as exc:
+                  print('SBE_LAYOUT_UNSUPPORTED '+json.dumps({'template':tid,'reason':str(exc)}))
+          print('SBE_INCREMENTAL_LAYOUTS '+json.dumps({str(t):{'name':definitions[t],'fields':layouts.get(t,{})} for t in (50,51,53,55,56) if t in definitions}))
+          print('SBE_DATE_TYPE '+json.dumps(ET.tostring(by_name['LocalMktDate'],encoding='unicode')))
+          trade_layout=layouts[53]
+          stats_layout=layouts[56]
+          for fields in (trade_layout,stats_layout):
+              if fields['tradedate'][1]!=2 or fields['tradedate'][2]!='LocalMktDate':
+                  raise ValueError('Unexpected trade date type')
+          for type_name in ('MDUpdateAction','MDEntryType','AggressorSide','Price','PriceOptional','Quantity','QuantityOptional','OrderID'):
+              print('SBE_WIRE_TYPE '+json.dumps({'name':type_name,'xml':ET.tostring(by_name[type_name],encoding='unicode')}))
+          from collections import Counter
+          from datetime import datetime, date, timedelta
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          url = 'https://mktdatabinario.z15.web.core.windows.net/PCAPS/BinaryUMDF/SiteB3/MBO_DRV_SnapshotRecovery.zip'
+          budget = 160 * 1024 * 1024
+          class RemoteZip(io.RawIOBase):
+              def __init__(self):
+                  self.pos = self.total = 0
+                  self.requests = 0
+                  self.cache_start = -1
+                  self.cache = b''
+                  self.chunk_size = 1024*1024
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={'Range':'bytes=0-0', 'Accept-Encoding':'identity'}), timeout=30) as r:
+                      m = re.fullmatch(r'bytes 0-0/(\d+)', r.headers.get('Content-Range',''))
+                      if r.status != 206 or not m or len(r.read(2)) != 1:
+                          raise ValueError('Server does not support exact byte ranges')
+                      self.size = int(m.group(1))
+                      self.total = self.requests = 1
+              def readable(self): return True
+              def seekable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  if whence not in (0,1,2): raise ValueError('Invalid whence')
+                  pos = (0,self.pos,self.size)[whence] + offset
+                  if pos < 0: raise ValueError('Negative offset')
+                  self.pos = pos
+                  return pos
+              def read(self, n=-1):
+                  n = max(0, min(self.size-self.pos, n if n >= 0 else self.size))
+                  if not n: return b''
+                  parts=[]
+                  remaining=n
+                  while remaining:
+                      if not self.cache_start <= self.pos < self.cache_start+len(self.cache):
+                          start=(self.pos//self.chunk_size)*self.chunk_size
+                          count=min(self.chunk_size,self.size-start)
+                          if self.total+count>budget: raise ValueError('Range budget exceeded')
+                          end=start+count-1
+                          req=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+                          with urllib.request.urlopen(req,timeout=25) as response:
+                              if response.status!=206 or response.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':
+                                  raise ValueError('Unexpected range response')
+                              data=response.read(count+1)
+                          if len(data)!=count: raise ValueError('Incomplete range')
+                          self.total+=count
+                          self.requests+=1
+                          self.cache_start,self.cache=start,data
+                      offset=self.pos-self.cache_start
+                      take=min(remaining,len(self.cache)-offset)
+                      parts.append(self.cache[offset:offset+take])
+                      self.pos+=take
+                      remaining-=take
+                  return b''.join(parts)
+          from futures_lab.umdf_order_book import Order
+          from futures_lab.sbe_level_index import LevelIndex
+          from futures_lab.sbe_superdom_features import features, _levels
+          from futures_lab.umdf_ofi import ranked_ofi
+          import os
+          target_symbol=os.environ['TARGET_SYMBOL']
+          sid_target=next(sid for sid,symbol in catalog.items() if symbol==target_symbol)
+          anchors=()
+          selection_counts=Counter()
+          phase_values={e.text.strip():e.get('name') for e in by_name['SecurityTradingStatus'] if tag(e)=='validValue'}
+          print('SBE_STATUS_ENUM '+json.dumps(phase_values),flush=True)
+          version_target=10124
+          report={'mode':'PAPER_ONLY','training_approved':False,'live_approved':False,'exchange_session_verified':False,'book_continuity_verified':False,'snapshot_source_run':48457272581,'alignment_source_run':48457721419,'symbol':target_symbol,'security_id':sid_target,'schema_sha256':SCHEMA_SHA256,'anchors':anchors,'pairs':[]}
+          dimension=by_name['GroupSizeEncoding']
+          dim_fields={}
+          end=0
+          for field in dimension:
+              offset=int(field.get('offset',str(end)))
+              n=node_size(field,())
+              dim_fields[field.get('name').lower()]=(offset,n)
+              end=max(end,offset+n)
+          bo,bw=dim_fields['blocklength']
+          co,cw=dim_fields['numingroup']
+          group_args={'dimension_size':end,'block_offset':bo,'block_width':bw,'count_offset':co,'count_width':cw,'tick_size':Decimal('5'),'schema_sha256':SCHEMA_SHA256}
+          def frames(raw):
+              if len(raw)<28: raise ValueError('Short packet')
+              channel,reserved,version,seq,sending=struct.unpack_from('<BBHIQ',raw)
+              out=[]
+              pos=16
+              while pos<len(raw):
+                  if len(raw)-pos<12: raise ValueError('Short frame')
+                  size,encoding,block,tid,schema,revision=struct.unpack_from('<6H',raw,pos)
+                  if encoding!=0xeb50 or (schema,revision)!=(2,17) or size<12 or size>len(raw)-pos or block>size-12: raise ValueError('Invalid frame')
+                  out.append((tid,block,raw[pos:pos+size]))
+                  pos+=size
+              return channel,version,seq,out
+          def packets(z,limit):
+              members=[m for m in z.infolist() if m.filename.lower().endswith('.pcap')]
+              if len(members)!=1: raise ValueError('Expected one PCAP')
+              with z.open(members[0]) as f:
+                  reader=dpkt.pcap.Reader(f)
+                  if reader.datalink()!=1: raise ValueError('Unsupported link type')
+                  for index,(stamp,frame) in enumerate(reader):
+                      udp=getattr(dpkt.ethernet.Ethernet(frame).data,'data',None)
+                      if not isinstance(udp,dpkt.udp.UDP): raise ValueError('Not UDP')
+                      yield frames(bytes(udp.data))
+                      if index+1>=limit: break
+          snapshots={}
+          active=None
+          def finalize(current):
+              if current is None: return
+              orders=current.finish()
+              key=current.header.packet_sequence
+              try:
+                  levels=_levels(orders,5)
+                  if any(len(side)<5 for side in levels): raise ValueError('Insufficient depth')
+              except ValueError as exc:
+                  selection_counts[str(exc)]+=1
+                  return
+              selection_counts['eligible_snapshot']+=1
+              candidate=(current.header,{e.order_id:e for e in orders})
+              if key in snapshots and snapshots[key]!=candidate:
+                  raise ValueError('Conflicting snapshot for anchor')
+              snapshots[key]=candidate
+          try:
+              remote=RemoteZip()
+              with zipfile.ZipFile(remote) as z:
+                  for channel,version,seq,items in packets(z,500000):
+                      if channel!=50: raise ValueError('Unexpected recovery header first byte')
+                      for tid,block,message in items:
+                          body=message[12:]
+                          if tid in (1,30):
+                              finalize(active)
+                              active=None
+                              if tid==30:
+                                  h=decode_header(body)
+                                  if h.security_id==sid_target and 61537<h.packet_sequence<=450000 and h.sequence_version==version_target:
+                                      active=SnapshotOrders(h)
+                          elif tid==71 and active is not None:
+                              sid,entries=decode_orders(body,**group_args)
+                              active.append(sid,entries)
+                      if len(snapshots)>=10: break
+              report['snapshot_range_bytes']=remote.total
+              anchors=tuple(sorted(snapshots)[:10])
+              report['anchors']=anchors
+              report['selection_counts']=dict(selection_counts)
+              report['snapshots_found']=list(anchors)
+              if len(anchors)<2: raise ValueError('Insufficient later two-sided snapshots')
+              url=url.replace('MBO_DRV_SnapshotRecovery.zip','MBO_DRV_Incremental_FeedA.zip')
+              remote=RemoteZip()
+              by_seq={}
+              status_events=[]
+              with zipfile.ZipFile(remote) as z:
+                  for channel,version,seq,items in packets(z,500000):
+                      if channel==50 and version==version_target:
+                          for tid,block,msg in items:
+                              if tid==3 and block>=36 and int.from_bytes(msg[12:20],'little')==sid_target:
+                                  status_events.append({'packet':seq,'status_code':msg[22],'status_name':phase_values.get(str(msg[22]),'unknown')})
+                      if channel==50 and version==version_target and anchors[0]<seq<=anchors[-1]:
+                          if seq in by_seq: raise ValueError('Duplicate packet in replay interval')
+                          by_seq[seq]=items
+                      if channel==50 and version==version_target and seq>anchors[-1]: break
+              report['incremental_range_bytes']=remote.total
+              report['incremental_min_sequence']=min(by_seq,default=None)
+              report['incremental_max_sequence']=max(by_seq,default=None)
+              report['incremental_packets_collected']=len(by_seq)
+              if not by_seq or max(by_seq)<anchors[-1]: raise ValueError('Incremental sample ended before final anchor')
+              report['source_inventory_run']=48534735299
+              report['independent_validation']=False
+              report['security_status_events']=status_events
+              for start,finish in zip(anchors,anchors[1:]):
+                  h,initial=snapshots[start]
+                  expected_h,expected=snapshots[finish]
+                  state=initial.copy()
+                  index=LevelIndex(state.values())
+                  rpt=h.report_sequence
+                  errors=Counter()
+                  seen=Counter()
+                  examples=[]
+                  active_status=next((x['status_name'] for x in reversed(status_events) if x['packet']<=start),None)
+                  statuses=Counter()
+                  flow_summary=Counter()
+                  trade_volume=0
+                  packet_ofi=[0]*5
+                  packet_ofi_counts=[0]*5
+                  skipped_packet_boundaries=0
+                  packet_feature_rows=[]
+                  thresholds=(100,250,500,1000)
+                  lot_counts={str(t):Counter() for t in thresholds}
+                  def count_lot(kind,quantity):
+                      for t in thresholds:
+                          if quantity>=t: lot_counts[str(t)][kind]+=1
+                  previous_levels=None
+                  try: previous_levels=_levels(state.values(),5)
+                  except ValueError: pass
+                  for seq in range(start+1,finish+1):
+                      if seq not in by_seq:
+                          errors['missing_packet']+=1
+                          break
+                      for tid,block,message in by_seq[seq]:
+                          if tid in (1,11):
+                              errors['reset']+=1
+                              continue
+                          fields=layouts.get(tid,{})
+                          sf=fields.get('securityid')
+                          if not sf or sf[1]!=8 or sf[0]+8>block: continue
+                          sid=int.from_bytes(message[12+sf[0]:20+sf[0]],'little')
+                          if sid!=sid_target: continue
+                          seen[str(tid)]+=1
+                          rf=fields.get('rptseq')
+                          if rf and rf[1]==4 and rf[0]+4<=block:
+                              nr=int.from_bytes(message[12+rf[0]:16+rf[0]],'little')
+                              if nr:
+                                  if nr!=rpt+1: errors['rptseq_discontinuity']+=1
+                                  rpt=nr
+                          if tid==3 and block>=36:
+                              active_status=phase_values.get(str(message[22]),'unknown')
+                          if tid in (53,55):
+                              try:
+                                  flow=normalize(decode_fixed_message(message,schema_sha256=SCHEMA_SHA256),tick_size=Decimal('5'))
+                                  if active_status=='OPEN':
+                                      count_lot('aggressor_summary_'+str(flow['aggressor_side']) if tid==55 else 'trade_message',flow['quantity'])
+                                  if tid==55: flow_summary[str(flow['aggressor_side'])]+=flow['quantity']
+                                  else: trade_volume+=flow['quantity']
+                              except ValueError as exc: errors['flow:'+str(exc)]+=1
+                          if tid not in (50,51):
+                              continue
+                          try:
+                              event=normalize(decode_fixed_message(message,schema_sha256=SCHEMA_SHA256),tick_size=Decimal('5'))
+                              oid=event['order_id']
+                              previous=state.get(oid)
+                              action=event['action']
+                              if action=='add':
+                                  if previous is not None: raise ValueError('duplicate_add')
+                                  state[oid]=Order(oid,event['side'],event['ticks'],event['quantity'])
+                              elif action=='change':
+                                  if previous is None: raise ValueError('change_missing_order')
+                                  if previous.side!=event['side']: raise ValueError('change_side_mismatch')
+                                  if event.get('previous_quantity') is not None and previous.quantity!=event['previous_quantity']: raise ValueError('previous_quantity_mismatch')
+                                  state[oid]=Order(oid,event['side'],event['ticks'],event['quantity'])
+                              elif action=='delete':
+                                  if previous is None: raise ValueError('delete_missing_order')
+                                  if previous.side!=event['side']: raise ValueError('delete_side_mismatch')
+                                  del state[oid]
+                              index.replace(previous,state.get(oid))
+                              if active_status=='OPEN':
+                                  if action in ('add','change'):
+                                      count_lot('individual_'+action+'_'+event['side'],event['quantity'])
+                                  elif action=='delete':
+                                      count_lot('removed_order_'+previous.side,previous.quantity)
+                          except ValueError as exc:
+                              errors[str(exc)]+=1
+                              if len(examples)<3: examples.append({'packet':seq,'template':tid,'reason':str(exc)})
+                      statuses[str(active_status)]+=1
+                      try:
+                          current_levels=index.levels(5)
+                          if seq%1024==0 and current_levels!=_levels(state.values(),5):
+                              errors['index_top5_mismatch']+=1
+                      except ValueError:
+                          current_levels=None
+                      if previous_levels is None or current_levels is None:
+                          skipped_packet_boundaries+=1
+                      else:
+                          ofi=ranked_ofi(previous_levels,current_levels,5)
+                          for j,v in enumerate(ofi):
+                              if v is not None:
+                                  packet_ofi[j]+=v
+                                  packet_ofi_counts[j]+=1
+                          bids,asks=current_levels
+                          if len(bids)==5 and len(asks)==5:
+                              bv=sum(q for _,q in bids)
+                              av=sum(q for _,q in asks)
+                              if active_status=='OPEN':
+                                  count_lot('packet_with_large_bid_level',max(q for _,q in bids))
+                                  count_lot('packet_with_large_ask_level',max(q for _,q in asks))
+                              packet_feature_rows.append({'bid_levels_5':bids,'ask_levels_5':asks,'packet':seq,'bid_ticks':bids[0][0],'ask_ticks':asks[0][0],'bid_quantity_5':bv,'ask_quantity_5':av,'imbalance_numerator':bv-av,'imbalance_denominator':bv+av,'ofi_proxy':ofi,'security_status':active_status})
+                      previous_levels=current_levels
+                  missing=set(expected)-set(state)
+                  extra=set(state)-set(expected)
+                  differing={k for k in set(state)&set(expected) if state[k]!=expected[k]}
+                  if rpt!=expected_h.report_sequence: errors['final_rptseq_mismatch']+=1
+                  try: index.verify(expected.values())
+                  except ValueError as exc: errors[str(exc)]+=1
+                  exact=not errors and not missing and not extra and not differing
+                  endpoint_features=None
+                  feature_error=None
+                  if exact:
+                      try: endpoint_features=features(initial.values(),state.values(),endpoint_match=True,depth=5,large_level=100)
+                      except ValueError as exc: feature_error=str(exc)
+                  if exact:
+                      with Path('sbe-indexed-replay-features.jsonl').open('a') as output:
+                          for row in packet_feature_rows:
+                              output.write(json.dumps(dict(row,interval_start=start,interval_end=finish,mode='PAPER_ONLY',training_approved=False,event_level_ofi_verified=False,endpoint_reconciled=True))+chr(10))
+
+                  report['pairs'].append({'start':start,'end':finish,'initial_orders':len(initial),'expected_orders':len(expected),'replayed_orders':len(state),'missing_orders':len(missing),'extra_orders':len(extra),'different_orders':len(differing),'errors':dict(errors),'error_examples':examples,'target_templates':dict(seen),'expected_rptseq':expected_h.report_sequence,'final_rptseq':rpt,'exact_order_state_match':exact,'endpoint_features':endpoint_features,'endpoint_feature_error':feature_error,'packet_ofi_proxy_sum':packet_ofi if exact else None,'packet_ofi_valid_counts':packet_ofi_counts if exact else None,'skipped_packet_boundaries':skipped_packet_boundaries,'exploratory_feature_rows':len(packet_feature_rows) if exact else 0,'security_status_packet_counts':dict(statuses),'summary_quantity_by_side':dict(flow_summary),'trade_message_quantity':trade_volume,'volume_deduplicated':False,'large_lot_counts':{t:dict(v) for t,v in lot_counts.items()} if exact else {}})
+              report['exact_pairs']=sum(p['exact_order_state_match'] for p in report['pairs'])
+              report['feature_rows']=sum(p['exploratory_feature_rows'] for p in report['pairs'])
+              report['thresholds_mini_contracts']=[100,250,500,1000]
+              report['large_lot_counts']={str(t):dict(sum((Counter(p['large_lot_counts'].get(str(t),{})) for p in report['pairs']),Counter())) for t in (100,250,500,1000)}
+              report['large_level_counts_are_repeated_packet_observations']=True
+              report['removed_order_cause_verified']=False
+              report['index_reconciliation_required']=True
+              report['event_level_ofi_verified']=False
+              report['feature_export_training_approved']=False
+          except Exception as exc:
+              report['error']=type(exc).__name__+': '+str(exc)
+          Path('sbe-indexed-replay-audit.json').write_text(json.dumps(report,indent=2))
+          print('SBE_INDEXED_REPLAY_AUDIT '+json.dumps(report),flush=True)
+          if report.get('error') or not report.get('pairs') or report.get('exact_pairs')!=len(report['pairs']) or not report.get('feature_rows'): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-indexed-replay-audit-${{ matrix.symbol }}
+          path: |
+            sbe-indexed-replay-audit.json
+            sbe-indexed-replay-features.jsonl
