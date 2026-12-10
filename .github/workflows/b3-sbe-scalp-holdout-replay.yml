@@ -188,6 +188,7 @@ jobs:
           target_symbol=os.environ['TARGET_SYMBOL']
           sid_target=next(sid for sid,symbol in catalog.items() if symbol==target_symbol)
           anchors=()
+          planned_anchors=[397694,434646,472420,511969,554599,595221,636670,676605,718590,758786,799388,838907,885705,931636,983706,1028830,1075063,1125449,1174006]
           selection_counts=Counter()
           phase_values={e.text.strip():e.get('name') for e in by_name['SecurityTradingStatus'] if tag(e)=='validValue'}
           print('SBE_STATUS_ENUM '+json.dumps(phase_values),flush=True)
@@ -256,14 +257,15 @@ jobs:
                               active=None
                               if tid==30:
                                   h=decode_header(body)
-                                  if h.security_id==sid_target and 363669<h.packet_sequence<=1200000 and h.sequence_version==version_target:
+                                  if h.security_id==sid_target and h.packet_sequence in planned_anchors and h.sequence_version==version_target:
                                       active=SnapshotOrders(h)
                           elif tid==71 and active is not None:
                               sid,entries=decode_orders(body,**group_args)
                               active.append(sid,entries)
-                      if len(snapshots)>=20: break
+                      if len(snapshots)==len(planned_anchors): break
               report['snapshot_range_bytes']=remote.total
-              anchors=tuple(sorted(snapshots)[:20])
+              anchors=tuple(sorted(snapshots))
+              if anchors!=tuple(planned_anchors):raise ValueError('Planned inventory anchor mismatch')
               report['anchors']=anchors
               report['selection_counts']=dict(selection_counts)
               report['snapshots_found']=list(anchors)
