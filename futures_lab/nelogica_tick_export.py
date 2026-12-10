@@ -13,12 +13,14 @@ from .ingestion_rules import file_sha256
 
 def audit_export(path, *, columns, symbol, session_date, tick_size, side_map,
                  date_format, time_format, delimiter=";", decimal=",",
-                 encoding="utf-8-sig", timezone="America/Sao_Paulo"):
+                 encoding="utf-8-sig", timezone="America/Sao_Paulo", response_settings=None):
     required={"symbol","date","time","trade_id","price","quantity","aggressor"}
     if set(columns)!=required or len(set(columns.values()))!=len(required):
         raise ValueError("Explicit separate date/time mapping required")
     if len(delimiter)!=1 or len(decimal)!=1 or delimiter==decimal:
         raise ValueError("Invalid CSV settings")
+    from .trade_response_windows import TradeResponseStudy
+    study=TradeResponseStudy(**response_settings) if response_settings is not None else None
     canonical=("symbol","timestamp","trade_id","price","quantity","aggressor")
     path=Path(path)
     original_digest=file_sha256(path)
@@ -41,9 +43,11 @@ def audit_export(path, *, columns, symbol, session_date, tick_size, side_map,
         result=audit(target,columns={k:k for k in canonical},symbol=symbol,
                      session_date=session_date,tick_size=tick_size,side_map=side_map,
                      timestamp_format="%Y-%m-%dT%H:%M:%S.%f",delimiter=delimiter,
-                     decimal=decimal,encoding="utf-8",timezone=timezone)
+                     decimal=decimal,encoding="utf-8",timezone=timezone,on_trade=study.add if study else None)
     if file_sha256(path)!=original_digest:raise ValueError("Source changed during audit")
     result["normalized_sha256"]=result["sha256"]
     result["sha256"]=original_digest
     result["source_layout"]="nelogica_split_date_time_explicit_mapping"
+    if study is not None:
+        result["trade_response_study"]=study.finish() if result["structurally_valid"] else None
     return result
