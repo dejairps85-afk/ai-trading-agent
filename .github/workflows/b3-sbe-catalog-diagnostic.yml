@@ -1,0 +1,142 @@
+name: B3 Binary SBE catalog diagnostic
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-catalog-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8
+      - name: Inspect instrument definition stream and candidate symbols
+        run: |
+          python - <<'PY'
+          import io, json, re, struct, zipfile, urllib.request
+          import dpkt
+          from collections import Counter
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          url = 'https://mktdatabinario.z15.web.core.windows.net/PCAPS/BinaryUMDF/SiteB3/MBO_DRV_InstrumentDefinition.zip'
+          budget = 16 * 1024 * 1024
+          class RemoteZip(io.RawIOBase):
+              def __init__(self):
+                  self.pos = self.total = 0
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={'Range':'bytes=0-0', 'Accept-Encoding':'identity'}), timeout=30) as r:
+                      m = re.fullmatch(r'bytes 0-0/(\d+)', r.headers.get('Content-Range',''))
+                      if r.status != 206 or not m or len(r.read(2)) != 1:
+                          raise ValueError('Server does not support exact byte ranges')
+                      self.size = int(m.group(1))
+              def readable(self): return True
+              def seekable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  if whence not in (0,1,2): raise ValueError('Invalid whence')
+                  pos = (0,self.pos,self.size)[whence] + offset
+                  if pos < 0: raise ValueError('Negative offset')
+                  self.pos = pos
+                  return pos
+              def read(self, n=-1):
+                  n = max(0, min(self.size-self.pos, n if n >= 0 else self.size))
+                  if not n: return b''
+                  if self.total+n > budget: raise ValueError('Range budget exceeded')
+                  end = self.pos+n-1
+                  req = urllib.request.Request(url, headers={'Range':f'bytes={self.pos}-{end}','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      if r.status != 206 or r.headers.get('Content-Range') != f'bytes {self.pos}-{end}/{self.size}':
+                          raise ValueError('Unexpected range response')
+                      data = r.read(n+1)
+                  if len(data) != n: raise ValueError('Incomplete range')
+                  self.pos += n
+                  self.total += n
+                  return data
+          report = {'source':url,'format':'SBE','mode':'PAPER_ONLY','prior_capture_date':'2026-10-15','provenance_verified':False,'training_approved':False,'live_approved':False,'full_capture_audited':False}
+          try:
+              remote = RemoteZip()
+              report['archive_bytes'] = remote.size
+              with zipfile.ZipFile(remote) as z:
+                  members = z.infolist()
+                  report['members'] = [{'name':i.filename,'bytes':i.file_size} for i in members[:100]]
+                  report['member_count'] = len(members)
+                  candidates = [i for i in members if i.filename.lower().endswith('.pcap')][:4]
+                  report['prefix_samples'] = []
+                  def parse_packet(data):
+                      if len(data) < 28: raise ValueError('Short SBE packet')
+                      channel, reserved, version, sequence, sending = struct.unpack_from('<BBHIQ', data)
+                      pos = 16
+                      messages = []
+                      while pos < len(data):
+                          if len(data)-pos < 12: raise ValueError('Short message header')
+                          size, encoding, block, template, schema, revision = struct.unpack_from('<6H', data, pos)
+                          if encoding != 0xeb50 or size < 12 or size > len(data)-pos or block > size-12:
+                              raise ValueError('Invalid SBE framing')
+                          messages.append((template,schema,revision))
+                          pos += size
+                      if not messages: raise ValueError('Empty messages')
+                      return channel, version, sequence, sending, messages
+                  # Synthetic known header exercises exact offsets before reading external data.
+                  fixture = struct.pack('<BBHIQ6H',72,0,1,42,1744113600000000000,12,0xeb50,0,1,2,3)
+                  assert parse_packet(fixture) == (72,1,42,1744113600000000000,[(1,2,3)])
+                  try:
+                      parse_packet(fixture[:-1])
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError('Truncated frame accepted')
+                  zone = ZoneInfo('America/Sao_Paulo')
+                  def day(seconds):
+                      return datetime.fromtimestamp(int(seconds),zone).date().isoformat()
+                  for member in candidates:
+                      capture_days, sending_days, channels, templates, errors = (Counter() for _ in range(5))
+                      total = byte_count = valid = 0
+                      symbol_hits = Counter()
+                      first = last = None
+                      with z.open(member) as f:
+                          reader = dpkt.pcap.Reader(f)
+                          for stamp, frame in reader:
+                              total += 1
+                              byte_count += len(frame)
+                              capture_days[day(stamp)] += 1
+                              try:
+                                  if reader.datalink() != 1:
+                                      raise ValueError('Unsupported PCAP link type')
+                                  ip = dpkt.ethernet.Ethernet(frame).data
+                                  udp = getattr(ip,'data',None)
+                                  if not isinstance(udp,dpkt.udp.UDP):
+                                      raise ValueError('Not UDP')
+                                  channel, version, seq, sending, messages = parse_packet(bytes(udp.data))
+                                  sender_day = day(sending//1000000000)
+                                  sending_days[sender_day] += 1
+                                  channels[str(channel)] += 1
+                                  for template,schema,revision in messages:
+                                      templates[f'{template}:{schema}:{revision}'] += 1
+                                  # Only a preliminary byte-pattern search, not instrument mapping.
+                                  for match in re.finditer(rb'(?<![A-Z0-9])(?:WIN|WDO)[FGHJKMNQUVXZ][0-9]{2}(?![A-Z0-9])', bytes(udp.data)):
+                                      symbol_hits[match.group().decode('ascii')] += 1
+                                  valid += 1
+                                  if first is None: first = sending
+                                  last = sending
+                              except (ValueError,dpkt.UnpackError,OverflowError,OSError,struct.error) as exc:
+                                  errors[type(exc).__name__+': '+str(exc)[:100]] += 1
+                              if total >= 20000 or byte_count >= 8*1024*1024: break
+                      report['prefix_samples'].append({'member':member.filename,'packets_sampled':total,'valid_sbe_packets':valid,'capture_dates':dict(capture_days),'sending_dates':dict(sending_days),'channels':dict(channels),'template_schema_revision_counts':dict(templates),'errors':dict(errors),'first_sending_ns':first,'last_sending_ns':last,'exchange_session_verified':False,'candidate_symbol_byte_hits':dict(symbol_hits),'instrument_mapping_verified':False})
+              report['range_bytes'] = remote.total
+          except Exception as exc:
+              report['error'] = type(exc).__name__ + ': ' + str(exc)
+          print('SBE_CATALOG_DIAGNOSTIC '+json.dumps(report))
+          Path('sbe-catalog-diagnostic.json').write_text(json.dumps(report,indent=2))
+          if 'error' in report or not any(p.get('valid_sbe_packets',0)>0 for p in report.get('prefix_samples',[])):
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-catalog-diagnostic
+          path: sbe-catalog-diagnostic.json
