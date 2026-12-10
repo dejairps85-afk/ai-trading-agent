@@ -1,0 +1,25 @@
+{
+  "columns": {
+    "symbol": "Ativo",
+    "date": "Data",
+    "time": "Hora",
+    "trade_id": "NumeroNegocio",
+    "price": "Preco",
+    "quantity": "Quantidade",
+    "aggressor": "Agressor"
+  },
+  "symbol": "WINZ26",
+  "session_date": "2026-12-03",
+  "tick_size": "5",
+  "side_map": {
+    "C": "buy",
+    "V": "sell",
+    "N": "unknown"
+  },
+  "date_format": "%d/%m/%Y",
+  "time_format": "%H:%M:%S.%f",
+  "delimiter": ";",
+  "decimal": ",",
+  "encoding": "utf-8-sig",
+  "timezone": "America/Sao_Paulo"
+}
