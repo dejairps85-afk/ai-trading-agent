@@ -20,7 +20,7 @@ def main(argv=None):
             raise ValueError("Report cannot overwrite a source file")
         settings=json.loads(args.mapping.read_text(encoding="utf-8"))
         required={"columns","symbol","session_date","tick_size","side_map","date_format","time_format"}
-        optional={"delimiter","decimal","encoding","timezone"}
+        optional={"delimiter","decimal","encoding","timezone","response_settings"}
         if not isinstance(settings,dict) or not required<=set(settings) or set(settings)-required-optional:
             raise ValueError("Invalid mapping fields")
         if not isinstance(settings["tick_size"],str):raise ValueError("Tick size must be an exact decimal string")
