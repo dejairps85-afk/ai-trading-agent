@@ -1,0 +1,65 @@
+name: QuantumFlow Observer end-to-end
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths:
+      - '.github/workflows/quantumflow-observer-demo.yml'
+      - 'scripts/quantumflow_observer.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  observer-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Create explicitly synthetic trades
+        run: |
+          python - <<'PY'
+          from datetime import datetime,timedelta,timezone
+          from pathlib import Path
+          import json
+          t=datetime(2026,12,3,14,tzinfo=timezone.utc)
+          rows=[]
+          for cycle in range(12):
+              for offset,p,q,side in ((0,100,60,'buy'),(90,100,10,'buy'),(110,101,10,'sell'),(200,103 if cycle%3 else 99,10,'sell')):
+                  rows.append(dict(symbol='WINZ26',trade_id=str(len(rows)),timestamp=(t+timedelta(milliseconds=cycle*210+offset)).isoformat(),price_ticks=p,quantity=q,side=side))
+          rows.append(dict(symbol='WINZ26',trade_id=str(len(rows)),timestamp=(t+timedelta(milliseconds=12*210)).isoformat(),price_ticks=100,quantity=1,side='unknown'))
+          Path('synthetic-events.jsonl').write_text(''.join(json.dumps(r)+chr(10) for r in rows))
+          PY
+      - name: Replay and reopen memory
+        run: |
+          python -m scripts.quantumflow_observer replay synthetic-events.jsonl synthetic-memory.sqlite --symbol WINZ26 --session-date 2026-12-03 --observation-ms 100 --latency-ms 10 --horizon-ms 100 > synthetic-report.json
+          python -m scripts.quantumflow_observer replay synthetic-events.jsonl synthetic-memory.sqlite --symbol WINZ26 --session-date 2026-12-03 --observation-ms 100 --latency-ms 10 --horizon-ms 100 > synthetic-repeat.json
+          python -m scripts.quantumflow_observer inventory synthetic-memory.sqlite > synthetic-inventory.json
+          python -m scripts.quantumflow_observer reports synthetic-memory.sqlite > synthetic-readback.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          read=lambda n:json.loads(Path(n).read_text())
+          first=read('synthetic-report.json')
+          second=read('synthetic-repeat.json')
+          inventory=read('synthetic-inventory.json')
+          stored=read('synthetic-readback.json')
+          report=first['report']
+          assert first['saved']['inserted'] and not second['saved']['inserted']
+          assert stored['reports']==[report]
+          assert inventory['archived_reports']==1 and inventory['independent_sessions_confirmed']==0
+          assert report['processed_trades']==49 and report['study']['completed_windows']==12
+          assert report['study']['patterns'][0]['counts']==dict(up=8,down=4,flat=0)
+          assert not report['order_permission'] and not report['training_approved']
+          result=dict(synthetic_only=True,processed_trades=49,completed_windows=12,patterns=report['study']['patterns'],archive_reports=1,duplicate_prevented=True,readback_verified=True,real_market_data=False,training_approved=False,live_approved=False)
+          Path('synthetic-demonstration.json').write_text(json.dumps(result,indent=2))
+          print('OBSERVER_E2E '+json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-observer-demonstration
+          path: |
+            synthetic-demonstration.json
+            synthetic-inventory.json
+            synthetic-readback.json
