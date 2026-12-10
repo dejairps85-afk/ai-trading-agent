@@ -272,7 +272,7 @@ jobs:
               by_seq={}
               status_events=[]
               with zipfile.ZipFile(remote) as z:
-                  for channel,version,seq,items in packets(z,100000):
+                  for channel,version,seq,items in packets(z,250000):
                       if channel==50 and version==version_target:
                           for tid,block,msg in items:
                               if tid==3 and block>=36 and int.from_bytes(msg[12:20],'little')==sid_target:
@@ -282,6 +282,10 @@ jobs:
                           by_seq[seq]=items
                       if channel==50 and version==version_target and seq>anchors[-1]: break
               report['incremental_range_bytes']=remote.total
+              report['incremental_min_sequence']=min(by_seq,default=None)
+              report['incremental_max_sequence']=max(by_seq,default=None)
+              report['incremental_packets_collected']=len(by_seq)
+              if not by_seq or max(by_seq)<anchors[-1]: raise ValueError('Incremental sample ended before final anchor')
               report['source_inventory_run']=48534735299
               report['independent_validation']=False
               report['security_status_events']=status_events
