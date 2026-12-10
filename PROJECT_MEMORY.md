@@ -1,5 +1,5 @@
 # AI Trading Agent — memória persistente
-Atualizado: 2026-12-01. Leia este arquivo antes de qualquer intervenção. Atualize após cada avanço material; preserve histórico e diferencie evidência de relato.
+Atualizado: 2026-12-10. Checkpoint vigente: [pausa e retomada ProfitDLL](research/QUANTUMFLOW_PAUSE_CHECKPOINT_2026-12-10.md). Leia este checkpoint antes de retomar. Leia este arquivo antes de qualquer intervenção. Atualize após cada avanço material; preserve histórico e diferencie evidência de relato.
 
 ## Objetivo e regras
 Robô inteligente WIN/WDO, tape reading, ML supervisionado, ensemble, Q-learning e aprendizado adaptativo. Usuário autorizou evolução autônoma sem confirmações repetitivas. Não alterar main, não substituir modelos existentes automaticamente, não habilitar ordens reais, não treinar capturas não verificadas. Disponibilidade pública dos dados não substitui verificação técnica. Não publicar segredos.
@@ -335,3 +335,7 @@ Fit #15 run47023093804 job143969372776 success, artifact15679359721 SHA256 46b16
 
 
 2026-12-04 local 20:14: HEAD f305d6fa5ce2422ad6de77bba642d27714787682 checked. V3 run47415684573 all three jobs success; freeze145330652221 artifact15884730620 model SHA256 8fec9a56dc7002a80e616b93e8b4db62eeee53f526323b64c502d4c82025edfe, 2737 windows (buy940 neutral593 sell1204), calibration284 selected flat. Extend145331033542 restored 2.25M checkpoint and reached 2.75M, sequence2768851, 108160 new rows, checkpoint artifact15893103008 JSON SHA256 9b2183cfffe8802ae322e856fc78cce13da2bfa9691758acf8234486ccc85ea6; replay artifact15892902747. Transfer145383909244 artifact15893292778 ZIP SHA256 e8a7de0224561511b7e626b461d393dcd02aea6def5f7088e6d0e203fcef2e37, validation704 cutoff2651669 reserve12405 sequences. Fee1 delay1/5/20: expanded V2 80/40 -8/-7/-6, 100/75 and150/75 +32/+33/+33 (17 trades,11 positive, all timeout, DD17/17/16); fee2 +15/+16/+16 for latter arms. V3 80/40 -68/-68/-67;100/75 and150/75 -64/-64/-65; legacy -88/-89/-35 and -70/-70/-70 respectively. Always sell 100/75 +17/+17/+19 fee1; flat0. V3 filtered flat. Prior expanded V2 transfer negative, same capture and uncertain date, no independent validation, no promotion. Reuse latest checkpoint, no duplicate extraction or run #14. No new fitting in this review. Main and live unchanged.
+
+
+## 2026-12-10 — Pausa solicitada pelo usuário
+Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativos, módulos, custos, proteções e próximos passos registrados em `research/QUANTUMFLOW_PAUSE_CHECKPOINT_2026-12-10.md`. CI 48558199895: 791 aprovados, 1 ignorado; demo 48558427443 aprovada, sintética. 140/140 grupos bloqueados, nenhum pregão independente confirmado, nenhuma ordem real. Preservar main e não repetir pesquisa sobre a mesma captura como validação independente. Retomar pelo adaptador somente market data. Nenhum processo de mercado real em execução.
