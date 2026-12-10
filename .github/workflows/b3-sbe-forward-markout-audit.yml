@@ -16,6 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      # Source artifact 16360547785 confirmed available after initial race.
       - name: Download reconciled source artifact
         uses: actions/download-artifact@v4
         with:
