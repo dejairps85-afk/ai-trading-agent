@@ -15,6 +15,8 @@ class AbsorptionTimeTests(unittest.TestCase):
         self.assertEqual(self.run_case(rows),[])
     def test_level_break_invalidates_observation(self):
         rows=self.rows()
+        rows[1]['summary_sell']=50
+        rows[2]['summary_sell']=0
         for r in rows[2:]:r.update(bid_ticks=98,ask_ticks=99,bid_levels_5=[(98,300)],ask_levels_5=[(99,10)])
         self.assertEqual(self.run_case(rows),[])
     def test_unknown_volume_blocks(self):
