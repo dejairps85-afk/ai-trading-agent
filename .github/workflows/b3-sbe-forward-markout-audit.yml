@@ -1,0 +1,56 @@
+name: B3 Binary SBE forward markout audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-forward-markout-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download reconciled source artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sbe-absorption-window-audit
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48459365994
+          github-token: ${{ github.token }}
+          path: source-audit
+      - name: Evaluate exploratory markouts
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from futures_lab.sbe_forward_markouts import evaluate_markouts,summarize
+          base=Path('source-audit')
+          report=json.loads((base/'sbe-absorption-window-audit.json').read_text())
+          if report.get('error') or not report.get('pairs') or report.get('exact_pairs')!=len(report['pairs']) or not report.get('feature_rows'):
+              raise SystemExit('Source audit not fully reconciled')
+          def load(name):
+              return [json.loads(line) for line in (base/name).read_text().splitlines() if line.strip()]
+          signals=load('sbe-absorption-hypotheses.jsonl')
+          rows=load('sbe-absorption-window-features.jsonl')
+          from collections import Counter
+          if len(rows)!=report['feature_rows']:
+              raise SystemExit('Feature count mismatch')
+          results=evaluate_markouts(signals,rows)
+          output={'source_run':48459365994,'signal_counts':dict(Counter(x['hypothesis'] for x in signals)),'feature_rows':len(rows),'markout_count':len(results),'summary':summarize(results),'training_approved':False,'live_approved':False,'independent_validation':False,'executable_pnl':False}
+          Path('sbe-forward-markouts.json').write_text(json.dumps(output,indent=2))
+          Path('sbe-forward-markout-rows.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in results))
+          print('SBE_FORWARD_MARKOUT_AUDIT '+json.dumps(output))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-forward-markouts
+          path: |
+            sbe-forward-markouts.json
+            sbe-forward-markout-rows.jsonl
