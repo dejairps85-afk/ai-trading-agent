@@ -13,7 +13,7 @@ from .ingestion_rules import file_sha256
 
 def audit(path, *, columns, symbol, session_date, tick_size, side_map,
           timestamp_format, delimiter=";", decimal=",", encoding="utf-8-sig",
-          timezone="America/Sao_Paulo"):
+          timezone="America/Sao_Paulo", on_trade=None):
     if not re.fullmatch(r"(WIN|WDO|IND|DOL)[FGHJKMNQUVXZ][0-9]{2}",symbol):
         raise ValueError("Explicit contract required")
     day=date.fromisoformat(session_date)
@@ -72,6 +72,7 @@ def audit(path, *, columns, symbol, session_date, tick_size, side_map,
                 quantities[side]+=qty
                 for threshold in (50,100,250,500,1000):
                     if qty>=threshold:large[str(threshold)+":"+side]+=1
+                if on_trade is not None:on_trade(stamp,(pn*td)//(pd*tn),qty,side)
                 if first is None:first=stamp
                 previous=stamp
             except (ValueError,InvalidOperation,OverflowError) as exc:
