@@ -27,3 +27,11 @@ class TradeResponseStudyTests(unittest.TestCase):
     def test_unfinished_cycle_never_used(self):
         r=self.run_case([(0,100,50,"buy"),(110,100,1,"sell"),(200,103,1,"buy")])
         self.assertEqual(r["completed_windows"],0)
+    def test_single_future_trade_not_flat(self):
+        r=self.run_case([(0,100,50,"buy"),(90,100,1,"buy"),(110,101,1,"sell"),(210,104,1,"buy")])
+        self.assertEqual(r["completed_windows"],0)
+        self.assertEqual(r["insufficient_distinct_timestamps"],1)
+    def test_same_timestamp_trades_not_two_price_observations(self):
+        r=self.run_case([(0,100,50,"buy"),(90,100,1,"buy"),(110,101,1,"sell"),(110,102,1,"buy"),(210,104,1,"buy")])
+        self.assertEqual(r["completed_windows"],0)
+        self.assertEqual(r["insufficient_distinct_timestamps"],1)
