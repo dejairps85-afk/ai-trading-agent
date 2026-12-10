@@ -20,13 +20,30 @@ jobs:
           python - <<'PY'
           import io, json, re, struct, zipfile, urllib.request
           import dpkt, hashlib, xml.etree.ElementTree as ET
-          schema_url = 'https://www.b3.com.br/data/files/B7/C3/EF/0D/9A2599100A29E189AC094EA8/b3-market-data-messages-2.2.0.xml'
-          with urllib.request.urlopen(urllib.request.Request(schema_url,headers={'User-Agent':'Mozilla/5.0'}),timeout=30) as response:
-              xml = response.read(1024*1024+1)
-          if len(xml)>1024*1024 or b'<!DOCTYPE' in xml.upper():
-              raise ValueError('Unexpected schema size or doctype')
-          root=ET.fromstring(xml)
+          schema_urls = [
+              'https://b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://www.b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://b3.com.br/data/files/B7/C3/EF/0D/9A2599100A29E189AC094EA8/b3-market-data-messages-2.2.0.xml',
+          ]
           def tag(e): return e.tag.rsplit('}',1)[-1]
+          root=None
+          for schema_url in schema_urls:
+              try:
+                  req=urllib.request.Request(schema_url,headers={'User-Agent':'Mozilla/5.0','Accept':'application/xml,text/xml,application/octet-stream;q=0.9','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=25) as response:
+                      xml=response.read(1024*1024+1)
+                      print('SBE_XML_RESPONSE '+json.dumps({'url':schema_url,'status':response.status,'content_type':response.headers.get('Content-Type'),'bytes':len(xml)}))
+                  if len(xml)>1024*1024 or re.search(rb'<!\s*(DOCTYPE|ENTITY)\b',xml,re.I):
+                      raise ValueError('Oversized or DTD-bearing response')
+                  candidate=ET.fromstring(xml)
+                  if tag(candidate)!='messageSchema' or candidate.get('id')!='2' or candidate.get('version')!='17' or candidate.get('byteOrder','littleEndian')!='littleEndian':
+                      raise ValueError('Not exact SBE schema 2 revision 17')
+                  root=candidate
+                  break
+              except (ValueError,ET.ParseError,OSError) as exc:
+                  print('SBE_XML_REJECTED '+json.dumps({'url':schema_url,'reason':str(exc)[:200]}))
+          if root is None:
+              raise SystemExit('No exact official XML available; catalog stays blocked')
           types=next(e for e in root if tag(e)=='types')
           by_name={e.attrib['name']:e for e in types if 'name' in e.attrib}
           primitives={'char':1,'int8':1,'uint8':1,'int16':2,'uint16':2,'int32':4,'uint32':4,'int64':8,'uint64':8,'float':4,'double':8}
