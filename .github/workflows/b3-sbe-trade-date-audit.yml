@@ -17,8 +17,8 @@ jobs:
       - run: pip install dpkt==1.9.8 defusedxml==0.7.1
       - name: Audit trade dates and candidate IDs across expanded prefix
         run: |
-          python - <<'PY'
-          import io, json, re, struct, zipfile, urllib.request
+          python -u - <<'PY'
+          import io, json, re, struct, zipfile, urllib.request, time
           import dpkt, hashlib, xml.etree.ElementTree as ET
           from defusedxml import ElementTree as SafeET
           from defusedxml.common import DefusedXmlException
@@ -122,11 +122,16 @@ jobs:
           class RemoteZip(io.RawIOBase):
               def __init__(self):
                   self.pos = self.total = 0
+                  self.requests = 0
+                  self.cache_start = -1
+                  self.cache = b''
+                  self.chunk_size = 1024*1024
                   with urllib.request.urlopen(urllib.request.Request(url, headers={'Range':'bytes=0-0', 'Accept-Encoding':'identity'}), timeout=30) as r:
                       m = re.fullmatch(r'bytes 0-0/(\d+)', r.headers.get('Content-Range',''))
                       if r.status != 206 or not m or len(r.read(2)) != 1:
                           raise ValueError('Server does not support exact byte ranges')
                       self.size = int(m.group(1))
+                      self.total = self.requests = 1
               def readable(self): return True
               def seekable(self): return True
               def tell(self): return self.pos
@@ -139,18 +144,31 @@ jobs:
               def read(self, n=-1):
                   n = max(0, min(self.size-self.pos, n if n >= 0 else self.size))
                   if not n: return b''
-                  if self.total+n > budget: raise ValueError('Range budget exceeded')
-                  end = self.pos+n-1
-                  req = urllib.request.Request(url, headers={'Range':f'bytes={self.pos}-{end}','Accept-Encoding':'identity'})
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      if r.status != 206 or r.headers.get('Content-Range') != f'bytes {self.pos}-{end}/{self.size}':
-                          raise ValueError('Unexpected range response')
-                      data = r.read(n+1)
-                  if len(data) != n: raise ValueError('Incomplete range')
-                  self.pos += n
-                  self.total += n
-                  return data
+                  parts=[]
+                  remaining=n
+                  while remaining:
+                      if not self.cache_start <= self.pos < self.cache_start+len(self.cache):
+                          start=(self.pos//self.chunk_size)*self.chunk_size
+                          count=min(self.chunk_size,self.size-start)
+                          if self.total+count>budget: raise ValueError('Range budget exceeded')
+                          end=start+count-1
+                          req=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+                          with urllib.request.urlopen(req,timeout=25) as response:
+                              if response.status!=206 or response.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':
+                                  raise ValueError('Unexpected range response')
+                              data=response.read(count+1)
+                          if len(data)!=count: raise ValueError('Incomplete range')
+                          self.total+=count
+                          self.requests+=1
+                          self.cache_start,self.cache=start,data
+                      offset=self.pos-self.cache_start
+                      take=min(remaining,len(self.cache)-offset)
+                      parts.append(self.cache[offset:offset+take])
+                      self.pos+=take
+                      remaining-=take
+                  return b''.join(parts)
           report = {'source':url,'format':'SBE','mode':'PAPER_ONLY','prior_capture_date':'2026-10-15','provenance_verified':False,'training_approved':False,'live_approved':False,'full_capture_audited':False}
+          started=time.monotonic()
           try:
               remote = RemoteZip()
               report['archive_bytes'] = remote.size
@@ -261,9 +279,16 @@ jobs:
                                   last = sending
                               except (ValueError,dpkt.UnpackError,OverflowError,OSError,struct.error) as exc:
                                   errors[type(exc).__name__+': '+str(exc)[:100]] += 1
-                              if total >= 500000 or byte_count >= 128*1024*1024: break
+                              if total % 20000 == 0:
+                                  checkpoint={'packets_sampled':total,'valid_packets':valid,'range_bytes':remote.total,'http_requests':remote.requests,'raw_trade_dates':dict(raw_trade_dates),'transaction_dates':dict(transaction_dates),'candidate_trade_dates':dict(candidate_trade_dates),'matched_candidate_messages':dict(matches),'partial':True,'training_approved':False,'live_approved':False}
+                                  print('SBE_PROGRESS '+json.dumps(checkpoint),flush=True)
+                                  tmp=Path('sbe-trade-date-progress.tmp')
+                                  tmp.write_text(json.dumps(checkpoint,indent=2))
+                                  tmp.replace('sbe-trade-date-progress.json')
+                              if total >= 500000 or byte_count >= 128*1024*1024 or time.monotonic()-started>=12*60: break
                       report['prefix_samples'].append({'member':member.filename,'packets_sampled':total,'valid_sbe_packets':valid,'capture_dates':dict(capture_days),'sending_dates':dict(sending_days),'channels':dict(channels),'template_schema_revision_counts':dict(templates),'errors':dict(errors),'first_sending_ns':first,'last_sending_ns':last,'exchange_session_verified':False,'matched_candidate_messages':dict(matches),'unmapped_top_level_ids_by_template':dict(unmapped),'messages_without_supported_top_level_id':dict(no_top_id),'field_errors':dict(field_errors),'packet_sequence_delta_categories':dict(sequence_changes),'instrument_mapping_verified':False,'raw_trade_date_counts':dict(raw_trade_dates),'transaction_date_counts':dict(transaction_dates),'candidate_trade_date_counts':dict(candidate_trade_dates),'top_trading_security_ids':trading_ids.most_common(30),'distinct_trading_security_ids':len(trading_ids),'catalog_run':48444485990,'schema_sha256':hashlib.sha256(xml).hexdigest()})
               report['range_bytes'] = remote.total
+              report['http_requests'] = remote.requests
               report['trade_date_encoding_verified']=False
               report['candidate_trade_dates_are_raw_values']=True
           except Exception as exc:
@@ -277,4 +302,6 @@ jobs:
         if: always()
         with:
           name: sbe-trade-date-audit
-          path: sbe-trade-date-audit.json
+          path: |
+            sbe-trade-date-audit.json
+            sbe-trade-date-progress.json
