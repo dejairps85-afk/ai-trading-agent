@@ -36,9 +36,28 @@ jobs:
           if report.get('error') or not report.get('pairs') or report.get('exact_pairs')!=len(report['pairs']) or not report.get('feature_rows'):
               raise SystemExit('Source audit not fully reconciled')
           def load(name):
-              return [json.loads(line) for line in (base/name).read_text().splitlines() if line.strip()]
+              raw=(base/name).read_text()
+              decoder=json.JSONDecoder()
+              pos=0
+              records=[]
+              while pos<len(raw):
+                  if raw[pos].isspace():
+                      pos+=1
+                      continue
+                  if raw.startswith(chr(92)+'n',pos):
+                      pos+=2
+                      continue
+                  obj,end=decoder.raw_decode(raw,pos)
+                  if not isinstance(obj,dict): raise ValueError('Expected JSON object')
+                  records.append(obj)
+                  pos=end
+                  if pos<len(raw) and not raw[pos].isspace() and not raw.startswith(chr(92)+'n',pos):
+                      raise ValueError('Unexpected record separator')
+              return records
           signals=load('sbe-absorption-hypotheses.jsonl')
           rows=load('sbe-absorption-window-features.jsonl')
+          if len(signals)!=sum(p['completed_absorption_windows'] for p in report['pairs']):
+              raise SystemExit('Hypothesis count mismatch')
           from collections import Counter
           if len(rows)!=report['feature_rows']:
               raise SystemExit('Feature count mismatch')
