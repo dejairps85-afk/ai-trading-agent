@@ -88,6 +88,30 @@ class ProfitFlowBridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _decision_rows(pair,latency_seconds=1,mini_threshold=Decimal(".2"))
 
+    def test_csv_parquet_pair_end_to_end(self):
+        import tempfile
+        from pathlib import Path
+        from futures_lab.profit_trade_parquet import convert, sha256
+        try:
+            import pyarrow
+        except ImportError:
+            self.skipTest("pyarrow not installed")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            for symbol, qty, price in (("DOLF27",100,"5400"),("WDOF27",250,"5400")):
+                src = root / (symbol+".csv")
+                src.write_text(f"{symbol};12/10/2026;09:00:02;A;{price};{qty};B;Buyer\n",
+                               encoding="cp1252")
+                convert(src,root/"out",symbol=symbol,session_date="2026-12-10",
+                        expected_sha256=sha256(src),synthetic=True)
+            r = build_synthetic_profit_flow(root/"out/DOLF27_2026-12-10",
+                                            root/"out/WDOF27_2026-12-10")
+            self.assertEqual(r["full_symbol"],"DOLF27")
+            self.assertEqual(r["full_confirmed_bins"],1)
+            self.assertEqual(r["rows"][0]["decision_not_before_local"],
+                             self.start+timedelta(seconds=11))
+            self.assertFalse(r["training_approved"])
+
 
 if __name__=="__main__":
     unittest.main()
