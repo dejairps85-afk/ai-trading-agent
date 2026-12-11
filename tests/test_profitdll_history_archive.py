@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3,tempfile,unittest
 from pathlib import Path
 from futures_lab.profitdll_history_archive import save_request,study_archives,read_into
@@ -34,11 +35,11 @@ class HistoryArchiveTests(unittest.TestCase):
         self.assertEqual(self.full.read_bytes(),before)
     def test_corruption(self):
         self.save()
-        with sqlite3.connect(self.mini) as db:db.execute("UPDATE events SET payload=replace(payload, '250', '251') WHERE seq=0")
+        with closing(sqlite3.connect(self.mini)) as db, db:db.execute("UPDATE events SET payload=replace(payload, '250', '251') WHERE seq=0")
         with self.assertRaisesRegex(ValueError,"digest"):self.study()
     def test_missing_row(self):
         self.save()
-        with sqlite3.connect(self.mini) as db:db.execute("DELETE FROM events WHERE seq=3")
+        with closing(sqlite3.connect(self.mini)) as db, db:db.execute("DELETE FROM events WHERE seq=3")
         with self.assertRaisesRegex(ValueError,"digest"):self.study()
     def test_holdout(self):
         with self.assertRaisesRegex(ValueError,"Frozen holdout"):read_into(self.full,symbol="INDZ26",session_date="2026-12-04",consumer=lambda e:None)

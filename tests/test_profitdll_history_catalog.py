@@ -1,3 +1,4 @@
+from contextlib import closing
 import tempfile,unittest,sqlite3
 from pathlib import Path
 from futures_lab.profitdll_history_catalog import catalog
@@ -31,7 +32,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(r["unpaired"]),2)
     def test_corruption(self):
         a=self.entry("INDZ26")
-        with sqlite3.connect(a["path"]) as db:db.execute("DELETE FROM events")
+        with closing(sqlite3.connect(a["path"])) as db, db:db.execute("DELETE FROM events")
         r=catalog([a])
         self.assertEqual(r["archive_count"],0)
         self.assertEqual(len(r["rejected"]),1)
