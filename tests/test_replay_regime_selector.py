@@ -61,6 +61,11 @@ class ReplayRegimeSelectorTests(unittest.TestCase):
             with self.subTest(synthetic=synthetic), self.assertRaises(ValueError):
                 select_synthetic_by_regime("WINZ26",[d],{"a":{d:()}},{},synthetic=synthetic)
 
+    def test_unknown_regime_always_abstains(self):
+        r = self.run_case([50]*6,[25]*6,["unknown"]*6)
+        self.assertEqual(r["flat_selections"],6)
+        self.assertTrue(all(d["reason"] == "unknown_regime" for d in r["decisions"]))
+
 
 if __name__ == "__main__":
     unittest.main()
