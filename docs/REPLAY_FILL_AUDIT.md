@@ -22,3 +22,7 @@ Teste: `python -m unittest discover -s tests -p test_replay_fill_audit.py -v`.
 Sete casos cobrem contabilidade, venda, custos, empate, dados inválidos,
 duplicidade, sequência, posição aberta e bloqueio do modo real.
 Nenhum fit, mudança em modelos ou ordem. Branch principal preservada.
+
+## Sensibilidade a custos de execução
+
+`futures_lab.replay_fill_stress.stress_synthetic_fills` compara cenários hipotéticos de 0, 1, 2 e 3 ticks adversos **por perna** (entrada e saída), sobre um diário sintético fechado. Não altera os registros originais. Preserva taxas fixas do auditor, quantidade e relógio; não estima probabilidade de execução, impacto, atraso, spread observado nem slippage real. A grade deve ser crescente, inteira e iniciar em zero. Relata custos incrementais, resultado líquido, drawdown realizado e contagens de ganho/perda/empate. WIN: R$2 de custo incremental por contrato e tick por perna; WDO: R$10. Esses números são consequências aritméticas das especificações, não resultados de mercado. Testes: `python -m unittest discover -s tests -p test_replay_fill_stress.py -v`.
