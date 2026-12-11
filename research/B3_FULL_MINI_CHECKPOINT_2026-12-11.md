@@ -16,3 +16,8 @@
 
 ## Decisão
 Não confundir Brier melhor com vantagem direcional. Próximo diagnóstico deve separar habilidade de prever evento economicamente relevante (classe +/-1 vs classe 0) da habilidade de prever seu lado condicional, sem calibrar/selecionar thresholds no teste interno. Se não houver evidência robusta, interromper retuning nesses dias, coletar novos pregões independentes e preparar feed real de agressão/book, sempre somente simulação.
+
+## Conclusão da ablação ampliada e decomposição direcional
+- Run 48787613907: WIN 2148 treino,1216 teste; WDO1225 treino,374 teste observados. Brier WIN .61425458 mini/.61522341 cheio; WDO .42304091 mini/.42178473 cheio. Zero entradas em quatro modelos.
+- Run 48788179391: event Brier WIN .24532747 mini/.24587954 cheio vs prior .25150129; side Brier .24882877/.24878560 vs .25043669. WDO event .19359574/.19277553 vs .19487540; side .25012898/.25214244 vs .24454737. WDO pior que prior para direção nos dois dias; WIN ganho pequeno. Cinco testes aprovados. Não há aprovação operacional. Não continuar otimização nesses mesmos 14 dias.
+- Novo motor offline `futures_lab/paired_aggression_study.py` (f0808e9132782ebee1e52a96055c47c1ed4826f1), testes `tests/test_paired_aggression_study.py` (c7bb2aff4aa163301af4d85e28fea1be2d12c7c9): fluxo assinado fornecido pela fonte, unknown conservador, janela de 5s e reação de 5s com 1s latência, pares explícitos de mesma maturidade, rejeita duplicata, regressão, data divergente, exclui janela terminal, sem ordens. Testes pendentes de confirmação. Sem feed real de agressão nem book disponível nesta etapa; validade estrutural não comprova fonte ou completude. Próxima etapa: validar entrada de dados real em sessões independentes, sem abrir holdout ou retunar RF.
