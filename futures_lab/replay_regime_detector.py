@@ -79,7 +79,7 @@ def detect_synthetic_regimes(symbol, sessions, observations, *, synthetic,
                "relative_range": None, "relative_volume": None, "flow": "unknown"}
         if prior is not None and len(history) == baseline_days and all(h is not None for h in history):
             span = median(h["span_ticks"] for h in history)
-            volume = median(h["volume"] for h in history)
+            volume = median(Decimal(h["volume"]) for h in history)
             row["relative_volume"] = Decimal(prior["volume"])/volume if volume else None
             imbalance = prior["imbalance"]
             if imbalance is not None:
