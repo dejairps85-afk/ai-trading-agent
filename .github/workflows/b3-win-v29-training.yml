@@ -1,0 +1,41 @@
+name: WIN V29 specialist training
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-v29-training.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48096235619'
+          name: win-mbo-temporal-6250-replay
+          path: first
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48324711661'
+          name: win-mbo-temporal-6750-replay
+          path: second
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48376172520'
+          name: win-mbo-temporal-7250-replay
+          path: third
+      - run: python -m scripts.b3_win_v29_training
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-v29-experimental
+          path: v29-*.json
+          if-no-files-found: error

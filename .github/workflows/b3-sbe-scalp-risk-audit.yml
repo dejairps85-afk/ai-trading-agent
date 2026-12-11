@@ -1,0 +1,89 @@
+name: B3 SBE scalp risk audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-scalp-risk-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  risk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [WINJ25, WINM25]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify completed source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 60); do
+            state=$(gh api repos/dejairps85-afk/ai-trading-agent/actions/runs/48544448542 --jq '.status')
+            if [ "$state" = completed ]; then
+              test "$(gh api repos/dejairps85-afk/ai-trading-agent/actions/runs/48544448542 --jq '.conclusion')" = success
+              exit $?
+            fi
+            sleep 10
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbe-scalp-target-audit-${{ matrix.symbol }}
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48544448542
+          github-token: ${{ github.token }}
+          path: source
+      - name: Compute risk statistics by configuration
+        env:
+          TARGET_SYMBOL: ${{ matrix.symbol }}
+        run: |
+          python - <<'PY'
+          import os,json
+          from pathlib import Path
+          from collections import defaultdict
+          from fractions import Fraction
+          from futures_lab.sbe_scalp_risk import summarize
+          symbol=os.environ['TARGET_SYMBOL']
+          base=Path('source')
+          report=json.loads((base/'sbe-scalp-target-audit.json').read_text())
+          if report.get('symbol')!=symbol or report.get('source_run')!=48543028178 or report.get('scenarios')!=96 or report.get('training_approved') is not False:
+              raise ValueError('Unexpected source')
+          keys=('threshold','flow_min','target_brl','stop_brl','target_basis','slippage_ticks_per_side')
+          def identity(row):return tuple(row[k] for k in keys)
+          by_config=defaultdict(list)
+          for line in (base/'sbe-scalp-target-episodes.jsonl').read_text().splitlines():
+              if line.strip():
+                  row=json.loads(line)
+                  by_config[identity(row)].append(row)
+          configurations=[]
+          expected=set()
+          for scenario in report['results']:
+              key=identity(scenario)
+              if key in expected:raise ValueError('Duplicate scenario')
+              expected.add(key)
+              risk=summarize(by_config.get(key,[]))
+              if risk['completed']!=scenario['completed'] or risk['net_quote_brl']!=scenario['net_quote_total_brl'] or risk['censored']!=scenario['censored']:
+                  raise ValueError('Source result mismatch')
+              configurations.append(dict(zip(keys,key),**risk))
+          if set(by_config)-expected:raise ValueError('Unexpected episodes')
+          groups=[]
+          for basis in ('gross','net'):
+              for target in (4,5,10):
+                  rs=[r for r in configurations if r['target_basis']==basis and r['target_brl']==target]
+                  groups.append(dict(basis=basis,target=target,scenarios=len(rs),positive_with_completed=sum(r['completed']>0 and r['net_quote_brl']>0 for r in rs),positive_without_censoring=sum(r['completed']>0 and r['net_quote_brl']>0 and not r['censored'] for r in rs),positive_with_slippage=sum(r['completed']>0 and r['net_quote_brl']>0 and r['slippage_ticks_per_side']==1 for r in rs),max_completed=max(r['completed'] for r in rs)))
+          result=dict(symbol=symbol,source_run=48544448542,groups=groups,configurations=configurations,independent_sessions_verified=False,training_approved=False,live_approved=False,executable_pnl=False)
+          Path('scalp-risk-audit.json').write_text(json.dumps(result,indent=2))
+          print('SBE_SCALP_RISK_GROUPS '+json.dumps(dict(symbol=symbol,groups=groups)),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scalp-risk-audit-${{ matrix.symbol }}
+          path: scalp-risk-audit.json

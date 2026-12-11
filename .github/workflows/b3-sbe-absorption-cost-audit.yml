@@ -1,0 +1,78 @@
+name: B3 Binary SBE absorption cost audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-absorption-cost-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        window: [64, 128, 256, 512]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbe-absorption-grid-audit-${{ matrix.window }}
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48460304826
+          github-token: ${{ github.token }}
+          path: source-audit
+      - name: Compare quote-crossing outcomes under fixed latency and cost scenarios
+        env:
+          WINDOW_PACKETS: ${{ matrix.window }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from decimal import Decimal
+          from collections import Counter
+          from itertools import product
+          from futures_lab.sbe_absorption_windows import assess_window
+          from futures_lab.sbe_quote_benchmark import quote_benchmark
+          base=Path('source-audit')
+          window=int(os.environ['WINDOW_PACKETS'])
+          report=json.loads((base/'sbe-absorption-grid-audit.json').read_text())
+          if report.get('error') or report.get('exact_pairs')!=1 or report.get('window_packets')!=window or report.get('grid_configurations')!=27:
+              raise SystemExit('Unexpected source audit')
+          def load(name):
+              return [json.loads(line) for line in (base/name).read_text().splitlines() if line.strip()]
+          hypotheses=load('sbe-absorption-hypotheses.jsonl')
+          rows=load('sbe-absorption-window-features.jsonl')
+          if len(rows)!=report['feature_rows'] or len(hypotheses)!=report['pairs'][0]['completed_absorption_windows']:
+              raise SystemExit('Source record count mismatch')
+          grid=report['grid_results']
+          if len(grid)!=27: raise SystemExit('Invalid grid count')
+          results=[]
+          for cfg in grid:
+              signals=[dict(assess_window(**w['measurements'],min_delta=cfg['min_delta'],min_replenishment=cfg['min_replenishment'],max_move_ticks=cfg['max_adverse_ticks']),end_packet=w['end_packet']) for w in hypotheses]
+              if dict(Counter(s['hypothesis'] for s in signals))!=cfg['hypothesis_counts']:
+                  raise SystemExit('Hypothesis count drift')
+              for latency,slip in product((1,8),(0,1)):
+                  records=quote_benchmark(signals,rows,latency_packets=latency,slippage_ticks_per_side=slip)
+                  groups={}
+                  for r in records:
+                      groups.setdefault((r['hypothesis'],r['side'],r['horizon_packets']),[]).append(r)
+                  for (label,side,h),rs in sorted(groups.items()):
+                      net=[Decimal(r['net_quote_brl']) for r in rs]
+                      gross=[r['gross_quote_ticks'] for r in rs]
+                      results.append(dict(window_packets=window,min_delta=cfg['min_delta'],min_replenishment=cfg['min_replenishment'],max_adverse_ticks=cfg['max_adverse_ticks'],latency_packets=latency,slippage_ticks_per_side=slip,hypothesis=label,side=side,horizon_packets=h,observations=len(rs),net_total_brl=str(sum(net)),net_mean_brl=str(sum(net)/len(net)),gross_mean_ticks=str(Decimal(sum(gross))/len(gross)),positive=sum(x>0 for x in net),zero=sum(x==0 for x in net),negative=sum(x<0 for x in net),target_50_points_count=sum(x>=10 for x in gross),independent_validation=False,fills_verified=False,training_approved=False,live_approved=False))
+          signal_groups=[r for r in results if r['hypothesis'].startswith('possible_')]
+          output=dict(source_run=48460304826,window_packets=window,configurations=27,scenarios_per_configuration=4,source_rows=len(rows),signal_groups=len(signal_groups),positive_mean_groups=sum(Decimal(r['net_mean_brl'])>0 for r in signal_groups),max_observations=max((r['observations'] for r in signal_groups),default=0),target_50_points_total=sum(r['target_50_points_count'] for r in signal_groups),results=results,independent_validation=False,training_approved=False,live_approved=False,executable_pnl=False)
+          Path('sbe-absorption-cost-audit.json').write_text(json.dumps(output,indent=2))
+          print('SBE_ABSORPTION_COST_AUDIT '+json.dumps({k:v for k,v in output.items() if k!='results'}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-absorption-cost-audit-${{ matrix.window }}
+          path: sbe-absorption-cost-audit.json

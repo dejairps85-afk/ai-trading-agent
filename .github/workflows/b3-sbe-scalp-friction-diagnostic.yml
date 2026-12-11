@@ -1,0 +1,79 @@
+name: B3 SBE scalp friction diagnostic
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-scalp-friction-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      matrix:
+        include:
+          - sample: development
+            run: 48544448542
+            artifact: sbe-scalp-target-audit-WINJ25
+            prefix: sbe-scalp-target
+          - sample: holdout
+            run: 48546183275
+            artifact: sbe-scalp-holdout-audit-WINJ25
+            prefix: sbe-scalp-holdout
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          path: source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Diagnose observed immediate stops and delayed quote outcomes without retuning
+        env:
+          PREFIX: ${{ matrix.prefix }}
+          SAMPLE: ${{ matrix.sample }}
+        run: |
+          python - <<'PY'
+          import os,json
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          from statistics import median
+          p=os.environ['PREFIX']
+          report=json.loads(Path('source',p+'-audit.json').read_text())
+          assert report['symbol']=='WINJ25' and report['training_approved'] is False
+          keys=('threshold','flow_min','target_brl','stop_brl','target_basis','slippage_ticks_per_side')
+          grouped=defaultdict(list)
+          for line in Path('source',p+'-episodes.jsonl').read_text().splitlines():
+              r=json.loads(line)
+              assert r['training_approved'] is False and r['live_approved'] is False
+              grouped[tuple(r[k] for k in keys)].append(r)
+          rows=[]
+          for s in report['results']:
+              key=tuple(s[k] for k in keys)
+              all_rows=grouped.pop(key,[])
+              done=[r for r in all_rows if r['status']=='completed']
+              net=sum(r['net_quote_brl'] for r in done)
+              assert net==s.get('net_quote_total_brl',s.get('net_quote_brl')) and len(done)==s['completed']
+              immediate=[r for r in done if r['trigger_packet']==r['entry_packet'] and r['exit_reason']=='stop']
+              triggered=[r for r in done if r['exit_reason']=='target']
+              drifts=[r['net_quote_brl']-r['trigger_net_brl'] for r in done]
+              rows.append(dict(zip(keys,key),completed=len(done),censored=sum(r['status'].startswith('censored') for r in all_rows),net_brl=net,immediate_stops=len(immediate),immediate_stop_net_brl=sum(r['net_quote_brl'] for r in immediate),target_triggers=len(triggered),target_realized=sum(r['target_realized'] for r in triggered),adverse_exit_drift=sum(v<0 for v in drifts),favorable_exit_drift=sum(v>0 for v in drifts),exit_drift_net_brl=sum(drifts),holding_ms_median=median(r['actual_holding_ns'] for r in done)/1e6 if done else None))
+          assert not grouped and len(rows)==96
+          groups=[]
+          for slip in (0,1):
+              for stop in (3,5):
+                  rs=[r for r in rows if r['stop_brl']==stop and r['slippage_ticks_per_side']==slip]
+                  groups.append(dict(stop_brl=stop,slippage_ticks_per_side=slip,scenarios=len(rs),scenarios_with_immediate_stops=sum(r['immediate_stops']>0 for r in rs),max_immediate_stop_fraction=max((r['immediate_stops']/r['completed'] for r in rs if r['completed']),default=None),scenarios_with_target_miss=sum(r['target_realized']<r['target_triggers'] for r in rs)))
+          result=dict(sample=os.environ['SAMPLE'],groups=groups,configurations=rows,descriptive_only=True,training_approved=False,live_approved=False)
+          Path('scalp-friction-diagnostic.json').write_text(json.dumps(result,indent=2))
+          print('SBE_SCALP_FRICTION '+json.dumps(dict(sample=result['sample'],groups=groups)),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scalp-friction-${{ matrix.sample }}
+          path: scalp-friction-diagnostic.json

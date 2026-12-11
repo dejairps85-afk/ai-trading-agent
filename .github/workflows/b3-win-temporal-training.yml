@@ -1,0 +1,29 @@
+name: WIN temporal V27 training
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-temporal-training.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48096235619'
+          name: win-mbo-temporal-6250-replay
+          path: b3-data
+      - run: PYTHONPATH=. python scripts/b3_win_mbo_temporal_training.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-temporal-v27
+          path: win-temporal-*.json
+          if-no-files-found: error

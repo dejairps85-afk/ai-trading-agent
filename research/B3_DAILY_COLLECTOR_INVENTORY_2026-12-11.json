@@ -1,0 +1,171 @@
+{
+  "source_repository": "dejairps85-afk/coletor-b3-win-wdo",
+  "source_release": "dados",
+  "source_run": 48720160086,
+  "source_private": true,
+  "source_endpoint": "https://drp.b3.com.br/rapinegocios/tickercsv/{date}?type=1",
+  "status": "inventory_only_not_audited",
+  "reported_rows": 136780549,
+  "development_reported_rows": 103577464,
+  "final_holdout_reported_rows": 33203085,
+  "final_holdout_locked": true,
+  "files": [
+    {
+      "date": "2026-11-13",
+      "asset": "win_wdo_2026-11-13.csv.gz",
+      "compressed_bytes": 38142478,
+      "collector_reported_rows": 5611900,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-16",
+      "asset": "win_wdo_2026-11-16.csv.gz",
+      "compressed_bytes": 43862785,
+      "collector_reported_rows": 6474786,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-17",
+      "asset": "win_wdo_2026-11-17.csv.gz",
+      "compressed_bytes": 45385640,
+      "collector_reported_rows": 6714072,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-18",
+      "asset": "win_wdo_2026-11-18.csv.gz",
+      "compressed_bytes": 48581904,
+      "collector_reported_rows": 7184766,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-19",
+      "asset": "win_wdo_2026-11-19.csv.gz",
+      "compressed_bytes": 53176855,
+      "collector_reported_rows": 7933988,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-23",
+      "asset": "win_wdo_2026-11-23.csv.gz",
+      "compressed_bytes": 53053793,
+      "collector_reported_rows": 7919602,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-24",
+      "asset": "win_wdo_2026-11-24.csv.gz",
+      "compressed_bytes": 50699841,
+      "collector_reported_rows": 7595131,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-25",
+      "asset": "win_wdo_2026-11-25.csv.gz",
+      "compressed_bytes": 53695906,
+      "collector_reported_rows": 8001521,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-26",
+      "asset": "win_wdo_2026-11-26.csv.gz",
+      "compressed_bytes": 52685063,
+      "collector_reported_rows": 7877072,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-27",
+      "asset": "win_wdo_2026-11-27.csv.gz",
+      "compressed_bytes": 60870562,
+      "collector_reported_rows": 9035336,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-11-30",
+      "asset": "win_wdo_2026-11-30.csv.gz",
+      "compressed_bytes": 52494239,
+      "collector_reported_rows": 7827031,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-01",
+      "asset": "win_wdo_2026-12-01.csv.gz",
+      "compressed_bytes": 50546219,
+      "collector_reported_rows": 7558891,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-02",
+      "asset": "win_wdo_2026-12-02.csv.gz",
+      "compressed_bytes": 43961353,
+      "collector_reported_rows": 6563534,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-03",
+      "asset": "win_wdo_2026-12-03.csv.gz",
+      "compressed_bytes": 48904996,
+      "collector_reported_rows": 7279834,
+      "role": "development",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-04",
+      "asset": "win_wdo_2026-12-04.csv.gz",
+      "compressed_bytes": 41918442,
+      "collector_reported_rows": 6234426,
+      "role": "final_holdout",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-07",
+      "asset": "win_wdo_2026-12-07.csv.gz",
+      "compressed_bytes": 50289158,
+      "collector_reported_rows": 7503413,
+      "role": "final_holdout",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-08",
+      "asset": "win_wdo_2026-12-08.csv.gz",
+      "compressed_bytes": 38428699,
+      "collector_reported_rows": 5745618,
+      "role": "final_holdout",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-09",
+      "asset": "win_wdo_2026-12-09.csv.gz",
+      "compressed_bytes": 45983349,
+      "collector_reported_rows": 6911422,
+      "role": "final_holdout",
+      "sha256": null
+    },
+    {
+      "date": "2026-12-10",
+      "asset": "win_wdo_2026-12-10.csv.gz",
+      "compressed_bytes": 45688870,
+      "collector_reported_rows": 6808206,
+      "role": "final_holdout",
+      "sha256": null
+    }
+  ],
+  "aggressor_verified": false,
+  "book_verified": false,
+  "independent_sessions_verified": false,
+  "training_approved": false,
+  "live_approved": false
+}

@@ -1,0 +1,89 @@
+name: B3 Binary SBE candidate preflight
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-candidate-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inspect official archive with bounded range reads
+        run: |
+          python - <<'PY'
+          import io, json, re, struct, zipfile, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          url = 'https://mktdatabinario.z15.web.core.windows.net/PCAPS/BinaryUMDF/SiteB3/MBO_DRV_Incremental_FeedA.zip'
+          budget = 16 * 1024 * 1024
+          class RemoteZip(io.RawIOBase):
+              def __init__(self):
+                  self.pos = self.total = 0
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={'Range':'bytes=0-0', 'Accept-Encoding':'identity'}), timeout=30) as r:
+                      m = re.fullmatch(r'bytes 0-0/(\d+)', r.headers.get('Content-Range',''))
+                      if r.status != 206 or not m or len(r.read(2)) != 1:
+                          raise ValueError('Server does not support exact byte ranges')
+                      self.size = int(m.group(1))
+              def readable(self): return True
+              def seekable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  if whence not in (0,1,2): raise ValueError('Invalid whence')
+                  pos = (0,self.pos,self.size)[whence] + offset
+                  if pos < 0: raise ValueError('Negative offset')
+                  self.pos = pos
+                  return pos
+              def read(self, n=-1):
+                  n = max(0, min(self.size-self.pos, n if n >= 0 else self.size))
+                  if not n: return b''
+                  if self.total+n > budget: raise ValueError('Range budget exceeded')
+                  end = self.pos+n-1
+                  req = urllib.request.Request(url, headers={'Range':f'bytes={self.pos}-{end}','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      if r.status != 206 or r.headers.get('Content-Range') != f'bytes {self.pos}-{end}/{self.size}':
+                          raise ValueError('Unexpected range response')
+                      data = r.read(n+1)
+                  if len(data) != n: raise ValueError('Incomplete range')
+                  self.pos += n
+                  self.total += n
+                  return data
+          report = {'source':url,'format':'SBE','mode':'PAPER_ONLY','prior_capture_date':'2026-10-15','provenance_verified':False,'training_approved':False,'live_approved':False,'full_capture_audited':False}
+          try:
+              remote = RemoteZip()
+              report['archive_bytes'] = remote.size
+              with zipfile.ZipFile(remote) as z:
+                  members = z.infolist()
+                  report['members'] = [{'name':i.filename,'bytes':i.file_size} for i in members[:100]]
+                  report['member_count'] = len(members)
+                  candidates = [i for i in members if i.filename.lower().endswith('.pcap')][:4]
+                  report['prefix_samples'] = []
+                  for member in candidates:
+                      with z.open(member) as f:
+                          header = f.read(40)
+                      endian = {b'\xd4\xc3\xb2\xa1':'<',b'\x4d\x3c\xb2\xa1':'<',b'\xa1\xb2\xc3\xd4':'>',b'\xa1\xb2\x3c\x4d':'>'}.get(header[:4])
+                      if not endian or len(header)!=40:
+                          report['prefix_samples'].append({'member':member.filename,'error':'Unsupported or incomplete classic PCAP header'})
+                          continue
+                      seconds, fraction, captured, original = struct.unpack(endian+'IIII', header[24:40])
+                      day = datetime.fromtimestamp(seconds, ZoneInfo('America/Sao_Paulo')).date().isoformat()
+                      report['prefix_samples'].append({'member':member.filename,'first_packet_date':day,'different_from_prior_capture':day!='2026-10-15'})
+              report['range_bytes'] = remote.total
+          except Exception as exc:
+              report['error'] = type(exc).__name__ + ': ' + str(exc)
+          print('SBE_CANDIDATE_PREFLIGHT '+json.dumps(report))
+          Path('sbe-candidate-preflight.json').write_text(json.dumps(report,indent=2))
+          if 'error' in report or not any('first_packet_date' in p for p in report.get('prefix_samples',[])):
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-candidate-preflight
+          path: sbe-candidate-preflight.json

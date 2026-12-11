@@ -1,0 +1,33 @@
+name: WIN adaptive exit research
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-adaptive-exit.yml', 'scripts/b3_win_adaptive_exit.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify causal exits and protective stops
+        run: PYTHONPATH=. python -c "from scripts.b3_win_adaptive_exit import self_test; self_test()"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47210881947'
+          name: win-deep-replay
+          path: b3-data
+      - name: Compare fixed and adaptive exits on shared entry forecasts
+        run: PYTHONPATH=. python scripts/b3_win_adaptive_exit.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-adaptive-exit-report
+          path: b3-data/win-adaptive-exit-report.json
+          if-no-files-found: error

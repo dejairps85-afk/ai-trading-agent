@@ -1,0 +1,36 @@
+name: WIN V27 frozen temporal transfer 6.75M
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-temporal-transfer-6750.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48114554065'
+          name: win-temporal-v27
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48324711661'
+          name: win-mbo-temporal-6750-replay
+          path: b3-data
+      - run: PYTHONPATH=. python scripts/b3_win_temporal_transfer_6750.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-temporal-transfer-6750
+          path: win-temporal-transfer.json
+          if-no-files-found: error

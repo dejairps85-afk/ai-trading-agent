@@ -1,0 +1,63 @@
+name: B3 Binary SBE expanded OFI comparison
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-expanded-ofi-comparison.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [WINJ25, WINM25]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbe-expanded-replay-audit-${{ matrix.symbol }}
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48537234860
+          github-token: ${{ github.token }}
+          path: source-audit
+      - name: Compare fixed models on disjoint episodes
+        env:
+          TARGET_SYMBOL: ${{ matrix.symbol }}
+        run: |
+          python - <<'PY'
+          import os,json
+          from pathlib import Path
+          from futures_lab.sbe_ofi_comparison import compare
+          base=Path('source-audit')
+          report=json.loads((base/'sbe-expanded-replay-audit.json').read_text())
+          symbol=os.environ['TARGET_SYMBOL']
+          if report.get('symbol')!=symbol or report.get('exact_pairs')!=4 or report.get('error'):
+              raise SystemExit('Unreconciled source')
+          rows=[json.loads(line) for line in (base/'sbe-expanded-replay-features.jsonl').read_text().splitlines() if line.strip()]
+          if len(rows)!=report['feature_rows']:raise SystemExit('Feature count mismatch')
+          results=compare(rows)
+          summary={}
+          for model in ('imbalance','ranked_ofi_proxy','agreement','flat'):
+              rs=[r for r in results if r['model']==model]
+              trades=[r for r in rs if r['side']]
+              summary[model]=dict(episodes=len(rs),signals=len(trades),positive=sum(r['net_quote_brl']>0 for r in trades),zero=sum(r['net_quote_brl']==0 for r in trades),negative=sum(r['net_quote_brl']<0 for r in trades),net_quote_total_brl=sum(r['net_quote_brl'] for r in trades),target_50_points=sum(r['target_50_points'] for r in trades))
+          output=dict(symbol=symbol,source_run=48537234860,source_rows=len(rows),window=128,horizon=256,summary=summary,independent_sessions_verified=False,training_approved=False,live_approved=False,executable_pnl=False)
+          Path('expanded-ofi-summary.json').write_text(json.dumps(output,indent=2))
+          Path('expanded-ofi-episodes.jsonl').write_text(''.join(json.dumps(r)+chr(10) for r in results))
+          print('SBE_EXPANDED_OFI_COMPARISON '+json.dumps(output))
+          if not results:raise SystemExit('No eligible episodes')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expanded-ofi-comparison-${{ matrix.symbol }}
+          path: |
+            expanded-ofi-summary.json
+            expanded-ofi-episodes.jsonl

@@ -1,0 +1,52 @@
+name: B3 selective pattern audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-selective-pattern-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  selective:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbe-market-response-audit-WINJ25
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48550618378
+          github-token: ${{ github.token }}
+          path: source
+      - name: Audit pattern eligibility without issuing orders
+        run: |
+          python - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+          from futures_lab.selective_pattern_gate import review
+          source=json.loads(Path('source/sbe-market-response-audit.json').read_text())
+          assert source['rows']==776312 and source['training_approved'] is False
+          assert source['independent_sessions_verified'] is False
+          records=[]
+          reasons=Counter()
+          for setting in source['results']:
+              for p in setting['patterns']:
+                  r=review(p,independent_sessions=0,independent_validation=False)
+                  records.append(dict(observation_ms=setting['observation_ms'],horizon_ms=setting['horizon_ms'],**r))
+                  for outcome in r['sides'].values():
+                      reasons.update(outcome['reasons'])
+          assert records and all(r['observe_only'] and not r['order_permission'] for r in records)
+          result=dict(source_run=48550618378,pattern_groups=len(records),eligible_groups=sum(not r['observe_only'] for r in records),observe_only_groups=sum(r['observe_only'] for r in records),blocked_reasons=dict(reasons),records=records,training_approved=False,live_approved=False)
+          Path('selective-pattern-audit.json').write_text(json.dumps(result,indent=2))
+          print('SBE_SELECTIVE_GATE '+json.dumps({k:v for k,v in result.items() if k!='records'}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selective-pattern-audit
+          path: selective-pattern-audit.json

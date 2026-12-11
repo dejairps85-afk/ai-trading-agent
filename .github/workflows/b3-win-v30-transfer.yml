@@ -1,0 +1,35 @@
+name: WIN V30 frozen specialist transfer
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-v30-transfer.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48402921615'
+          name: win-v29-experimental
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48403738722'
+          name: win-mbo-temporal-7750-replay
+          path: b3-data
+      - run: python -m scripts.b3_win_v30_transfer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-v30-transfer
+          path: v30-report.json
+          if-no-files-found: error

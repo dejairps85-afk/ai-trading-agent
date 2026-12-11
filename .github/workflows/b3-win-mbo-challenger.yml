@@ -1,0 +1,37 @@
+name: WIN MBO challenger training
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-mbo-challenger.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47898698295'
+          name: win-mbo-3250-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47251058824'
+          name: win-v2-frozen
+          path: frozen
+      - run: PYTHONPATH=. python scripts/b3_win_mbo_challenger.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-mbo-challenger
+          path: |
+            win-mbo-challenger.json
+            win-mbo-challenger-report.json
+          if-no-files-found: error

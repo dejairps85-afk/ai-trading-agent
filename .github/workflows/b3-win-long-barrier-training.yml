@@ -1,0 +1,57 @@
+name: WIN long barrier training
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-long-barrier-training.yml', 'scripts/b3_win_long_barrier_training.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify barrier and exit sequence scenarios
+        run: PYTHONPATH=. python -c "from scripts.b3_win_long_barrier_training import self_test; self_test()"
+      - name: Await existing replay extension artifact without new extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import os, json, time, urllib.request
+          base = "https://api.github.com/repos/"+os.environ["GH_REPO"]+"/actions/runs/47200363670"
+          def get(url):
+              req=urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              with urllib.request.urlopen(req,timeout=30) as response:
+                  return json.load(response)
+          for attempt in range(100):
+              artifacts=get(base+"/artifacts")["artifacts"]
+              if any(a["name"]=="win-replay-extension" and not a["expired"] for a in artifacts):
+                  print("Extension artifact available")
+                  break
+              state=get(base)
+              if state["status"]=="completed":
+                  raise RuntimeError("Replay completed without extension artifact: "+str(state["conclusion"]))
+              print("Replay extension pending",attempt+1,flush=True)
+              time.sleep(60)
+          else:
+              raise RuntimeError("Extension artifact not available within polling limit")
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47200363670'
+          name: win-replay-extension
+          path: b3-data
+      - name: Train 30 WIN long horizon configurations
+        run: PYTHONPATH=. python scripts/b3_win_long_barrier_training.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-long-barrier-report
+          path: b3-data/win-long-barrier-report.json

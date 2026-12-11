@@ -1,0 +1,101 @@
+name: B3 MBP prefix audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-mbp-prefix-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Inspect bounded MBP capture prefix
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import io, os, json, zipfile, struct, datetime
+          import requests
+          from pathlib import Path
+          session = requests.Session()
+          session.headers['Authorization'] = 'Bearer ' + os.environ['DRIVE_ACCESS_TOKEN']
+          class RemoteZip(io.RawIOBase):
+              def __init__(self, url, size):
+                  self.url, self.size, self.pos, self.total = url, size, 0, 0
+              def seekable(self): return True
+              def readable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  self.pos = (0 if whence==0 else self.pos if whence==1 else self.size) + offset
+                  if self.pos < 0: raise ValueError('negative seek')
+                  return self.pos
+              def read(self, n=-1):
+                  n = min(self.size-self.pos, n if n>=0 else self.size)
+                  if n<=0: return b''
+                  if self.total+n>32*1024*1024: raise ValueError('range budget exceeded')
+                  end=self.pos+n-1
+                  with session.get(self.url,params={'alt':'media'},headers={'Range':f'bytes={self.pos}-{end}'},stream=True,timeout=60) as response:
+                      if response.status_code!=206: raise ValueError(f'Range request HTTP {response.status_code}')
+                      if response.headers.get('Content-Range')!=f'bytes {self.pos}-{end}/{self.size}': raise ValueError('Unexpected range')
+                      data=response.raw.read(n+1)
+                  if len(data)!=n: raise ValueError('Incomplete range')
+                  self.pos+=n
+                  self.total+=n
+                  return data
+          fid='1KR4tFAg8YVrLLqhcILzo1kXpbal8u-li'
+          url='https://www.googleapis.com/drive/v3/files/'+fid
+          meta=session.get(url,params={'fields':'name,size,md5Checksum'},timeout=60)
+          meta.raise_for_status()
+          metadata=meta.json()
+          if metadata['md5Checksum']!='b9feea528152cc41eb924abb59627d83':
+              raise ValueError('Source metadata changed')
+          remote=RemoteZip(url,int(metadata['size']))
+          report={'metadata':metadata,'training_approved':False,'wdo_confirmed':False,'full_crc_verified':False}
+          with zipfile.ZipFile(remote) as z:
+              member=z.getinfo('20250408_MBP_110_Incremental_FeedA.pcap')
+              with z.open(member) as f:
+                  header=f.read(24)
+                  formats={bytes.fromhex('d4c3b2a1'):('<',1000000),bytes.fromhex('a1b2c3d4'):('>',1000000),bytes.fromhex('4d3cb2a1'):('<',1000000000),bytes.fromhex('a1b23c4d'):('>',1000000000)}
+                  endian,scale=formats[header[:4]]
+                  major,minor,_,_,snaplen,linktype=struct.unpack(endian+'HHIIII',header[4:])
+                  if (major,minor)!=(2,4) or not 0<snaplen<=1048576:
+                      raise ValueError('Unsupported PCAP header')
+                  first=last=None
+                  regressions=truncated=0
+                  count=0
+                  for _ in range(10000):
+                      h=f.read(16)
+                      if not h: break
+                      sec,frac,cap,orig=struct.unpack(endian+'IIII',h)
+                      if frac>=scale or cap>snaplen or cap>orig: raise ValueError('Invalid record')
+                      if len(f.read(cap))!=cap: raise ValueError('Short packet')
+                      stamp=sec*scale+frac
+                      if first is None: first=stamp
+                      if last is not None and stamp<last: regressions+=1
+                      last=stamp
+                      truncated+=int(cap<orig)
+                      count+=1
+                  if not count: raise ValueError('Empty capture')
+                  report.update(packet_count=count,linktype=linktype,snaplen=snaplen,timestamp_scale=scale,first_capture_utc=datetime.datetime.fromtimestamp(first/scale,datetime.timezone.utc).isoformat(),last_capture_utc=datetime.datetime.fromtimestamp(last/scale,datetime.timezone.utc).isoformat(),timestamp_regressions=regressions,truncated_packets=truncated,range_bytes=remote.total)
+          print(json.dumps(report))
+          Path('mbp-prefix-audit.json').write_text(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mbp-prefix-audit
+          path: mbp-prefix-audit.json

@@ -1,0 +1,16 @@
+name: WIN deterministic benchmark unit tests
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-deterministic-unit.yml','scripts/b3_win_deterministic_baseline.py']
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m scripts.b3_win_deterministic_baseline

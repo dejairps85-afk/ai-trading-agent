@@ -1,0 +1,252 @@
+name: B3 Binary SBE large level time audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-sbe-large-level-time-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [WINJ25, WINM25]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 defusedxml==0.7.1
+      - name: Verify source audit artifacts are available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 24); do
+            if gh api repos/dejairps85-afk/ai-trading-agent/actions/runs/48542301726/artifacts --jq '.artifacts[].name' | grep -Fx 'sbe-large-lot-audit-${{ matrix.symbol }}'; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbe-large-lot-audit-${{ matrix.symbol }}
+          repository: dejairps85-afk/ai-trading-agent
+          run-id: 48542301726
+          github-token: ${{ github.token }}
+          path: replay
+      - name: Compare persistent large levels in clock-time horizons
+        env:
+          TARGET_SYMBOL: ${{ matrix.symbol }}
+        run: |
+          python -u - <<'PY'
+          import io, json, re, struct, zipfile, urllib.request, time
+          import dpkt, hashlib, xml.etree.ElementTree as ET
+          from futures_lab.sbe_fixed_events import decode_fixed_message, SCHEMA_SHA256, FIELDS
+          from futures_lab.sbe_normalize import normalize
+          from decimal import Decimal
+          from futures_lab.sbe_snapshot import header as decode_header, orders as decode_orders, SnapshotOrders
+          from defusedxml import ElementTree as SafeET
+          from defusedxml.common import DefusedXmlException
+          schema_urls = [
+              'https://b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://www.b3.com.br/data/files/D9/B7/3B/07/C706F910CEC024F9AC094EA8/b3-market-data-messages-2.3.1.xml',
+              'https://b3.com.br/data/files/B7/C3/EF/0D/9A2599100A29E189AC094EA8/b3-market-data-messages-2.2.0.xml',
+          ]
+          def tag(e): return e.tag.rsplit('}',1)[-1]
+          # Verify that the protected parser accepts a declaration and rejects entities.
+          assert tag(SafeET.fromstring(b'<!DOCTYPE messageSchema><messageSchema/>',forbid_dtd=False,forbid_entities=True,forbid_external=True))=='messageSchema'
+          try:
+              SafeET.fromstring(b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',forbid_dtd=False,forbid_entities=True,forbid_external=True)
+          except DefusedXmlException:
+              pass
+          else:
+              raise AssertionError('Unsafe XML entity accepted')
+          root=None
+          for schema_url in schema_urls:
+              try:
+                  req=urllib.request.Request(schema_url,headers={'User-Agent':'Mozilla/5.0','Accept':'application/xml,text/xml,application/octet-stream;q=0.9','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=25) as response:
+                      xml=response.read(1024*1024+1)
+                      print('SBE_XML_RESPONSE '+json.dumps({'url':schema_url,'status':response.status,'content_type':response.headers.get('Content-Type'),'bytes':len(xml)}))
+                  if len(xml)>1024*1024:
+                      raise ValueError('Oversized XML response')
+                  # Permit the DTD declaration, never entity definitions or external resolution.
+                  candidate=SafeET.fromstring(xml,forbid_dtd=False,forbid_entities=True,forbid_external=True)
+                  print('SBE_XML_IDENTITY '+json.dumps({'root':tag(candidate),'id':candidate.get('id'),'version':candidate.get('version'),'byteOrder':candidate.get('byteOrder'),'sha256':hashlib.sha256(xml).hexdigest()}))
+                  if tag(candidate)!='messageSchema' or candidate.get('id')!='2' or candidate.get('version')!='17' or candidate.get('byteOrder','littleEndian')!='littleEndian':
+                      raise ValueError('Not exact SBE schema 2 revision 17')
+                  root=candidate
+                  break
+              except (ValueError,ET.ParseError,OSError,DefusedXmlException) as exc:
+                  print('SBE_XML_REJECTED '+json.dumps({'url':schema_url,'reason':str(exc)[:200]}))
+          if root is None:
+              raise SystemExit('No exact official XML available; catalog stays blocked')
+          types=next(e for e in root if tag(e)=='types')
+          by_name={e.attrib['name']:e for e in types if 'name' in e.attrib}
+          primitives={'char':1,'int8':1,'uint8':1,'int16':2,'uint16':2,'int32':4,'uint32':4,'int64':8,'uint64':8,'float':4,'double':8}
+          def size_of(name, stack=()):
+              if name in primitives: return primitives[name]
+              if name in stack: raise ValueError('Recursive type')
+              e=by_name[name]
+              return node_size(e,stack+(name,))
+          def node_size(e,stack):
+              if e.get('presence')=='constant': return 0
+              k=tag(e)
+              if k=='type': return size_of(e.get('primitiveType'),stack)*int(e.get('length','1'))
+              if k in ('enum','set'): return size_of(e.get('encodingType'),stack)
+              if k=='ref': return size_of(e.get('type'),stack)
+              if k=='composite':
+                  end=0
+                  for x in e:
+                      offset=int(x.get('offset',str(end)))
+                      end=max(end,offset+node_size(x,stack))
+                  return end
+              raise ValueError('Unsupported type '+k)
+          def layout(template_id, revision):
+              msg=next(e for e in root if tag(e)=='message' and e.get('id')==str(template_id))
+              fields={}
+              end=0
+              for e in msg:
+                  if tag(e)!='field': break
+                  if int(e.get('sinceVersion','0'))>revision: continue
+                  typ=e.get('type')
+                  n=0 if e.get('presence')=='constant' else size_of(typ)
+                  offset=int(e.get('offset',str(end)))
+                  fields[e.get('name').lower()]=(offset,n,typ)
+                  end=max(end,offset+n)
+              return fields
+          if int(root.get('id','-1'))!=2 or int(root.get('version','-1'))!=17 or root.get('byteOrder','littleEndian')!='littleEndian':
+              raise ValueError('Official XML not an exact schema 2 revision 17 match')
+          if hashlib.sha256(xml).hexdigest()!='b055b9a948756ab795f0f6f645a571094cacb85133e091e94440b812e17503c4':
+              raise ValueError('XML differs from verified catalog schema')
+          # Candidate IDs from catalog audit run 48444485990, channel 50 only.
+          catalog={100000194025:'WINJ25',100000202038:'WINQ25',100000211520:'WING26',100000220329:'WINQ26',200001274202:'WINM25',200001274203:'WINV25',200001287487:'WINZ25',200001407844:'WINJ26',200001478851:'WINM26',200001771168:'WINV26',200001771169:'WINZ26'}
+          definitions={}
+          layouts={}
+          for msg in root:
+              if tag(msg)!='message': continue
+              tid=int(msg.get('id'))
+              definitions[tid]=msg.get('name')
+              try:
+                  layouts[tid]=layout(tid,17)
+              except (ValueError,KeyError,TypeError) as exc:
+                  print('SBE_LAYOUT_UNSUPPORTED '+json.dumps({'template':tid,'reason':str(exc)}))
+          print('SBE_INCREMENTAL_LAYOUTS '+json.dumps({str(t):{'name':definitions[t],'fields':layouts.get(t,{})} for t in (50,51,53,55,56) if t in definitions}))
+          print('SBE_DATE_TYPE '+json.dumps(ET.tostring(by_name['LocalMktDate'],encoding='unicode')))
+          trade_layout=layouts[53]
+          stats_layout=layouts[56]
+          for fields in (trade_layout,stats_layout):
+              if fields['tradedate'][1]!=2 or fields['tradedate'][2]!='LocalMktDate':
+                  raise ValueError('Unexpected trade date type')
+          for type_name in ('MDUpdateAction','MDEntryType','AggressorSide','Price','PriceOptional','Quantity','QuantityOptional','OrderID'):
+              print('SBE_WIRE_TYPE '+json.dumps({'name':type_name,'xml':ET.tostring(by_name[type_name],encoding='unicode')}))
+          from collections import Counter
+          from datetime import datetime, date, timedelta
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          url = 'https://mktdatabinario.z15.web.core.windows.net/PCAPS/BinaryUMDF/SiteB3/MBO_DRV_SnapshotRecovery.zip'
+          budget = 96 * 1024 * 1024
+          class RemoteZip(io.RawIOBase):
+              def __init__(self):
+                  self.pos = self.total = 0
+                  self.requests = 0
+                  self.cache_start = -1
+                  self.cache = b''
+                  self.chunk_size = 1024*1024
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={'Range':'bytes=0-0', 'Accept-Encoding':'identity'}), timeout=30) as r:
+                      m = re.fullmatch(r'bytes 0-0/(\d+)', r.headers.get('Content-Range',''))
+                      if r.status != 206 or not m or len(r.read(2)) != 1:
+                          raise ValueError('Server does not support exact byte ranges')
+                      self.size = int(m.group(1))
+                      self.total = self.requests = 1
+              def readable(self): return True
+              def seekable(self): return True
+              def tell(self): return self.pos
+              def seek(self, offset, whence=0):
+                  if whence not in (0,1,2): raise ValueError('Invalid whence')
+                  pos = (0,self.pos,self.size)[whence] + offset
+                  if pos < 0: raise ValueError('Negative offset')
+                  self.pos = pos
+                  return pos
+              def read(self, n=-1):
+                  n = max(0, min(self.size-self.pos, n if n >= 0 else self.size))
+                  if not n: return b''
+                  parts=[]
+                  remaining=n
+                  while remaining:
+                      if not self.cache_start <= self.pos < self.cache_start+len(self.cache):
+                          start=(self.pos//self.chunk_size)*self.chunk_size
+                          count=min(self.chunk_size,self.size-start)
+                          if self.total+count>budget: raise ValueError('Range budget exceeded')
+                          end=start+count-1
+                          req=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+                          with urllib.request.urlopen(req,timeout=25) as response:
+                              if response.status!=206 or response.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':
+                                  raise ValueError('Unexpected range response')
+                              data=response.read(count+1)
+                          if len(data)!=count: raise ValueError('Incomplete range')
+                          self.total+=count
+                          self.requests+=1
+                          self.cache_start,self.cache=start,data
+                      offset=self.pos-self.cache_start
+                      take=min(remaining,len(self.cache)-offset)
+                      parts.append(self.cache[offset:offset+take])
+                      self.pos+=take
+                      remaining-=take
+                  return b''.join(parts)
+          import os
+          from pathlib import Path
+          from itertools import product
+          from futures_lab.sbe_large_level_time import evaluate
+          symbol=os.environ['TARGET_SYMBOL']
+          replay=json.loads(Path('replay/sbe-large-lot-audit.json').read_text())
+          if replay.get('symbol')!=symbol or replay.get('exact_pairs')!=4 or replay.get('error'):
+              raise ValueError('Unreconciled source')
+          rows=[json.loads(line) for line in Path('replay/sbe-large-lot-features.jsonl').read_text().splitlines() if line.strip()]
+          if len(rows)!=replay['feature_rows']:raise ValueError('Feature count mismatch')
+          by_seq={r['packet']:r for r in rows}
+          if len(by_seq)!=len(rows):raise ValueError('Duplicate feature packet')
+          start,end=min(by_seq),max(by_seq)
+          url=url.replace('MBO_DRV_SnapshotRecovery.zip','MBO_DRV_Incremental_FeedA.zip')
+          remote=RemoteZip()
+          stamps={}
+          with zipfile.ZipFile(remote) as z:
+              members=[m for m in z.infolist() if m.filename.lower().endswith('.pcap')]
+              if len(members)!=1:raise ValueError('Expected one PCAP')
+              with z.open(members[0]) as f:
+                  reader=dpkt.pcap.Reader(f)
+                  if reader.datalink()!=1:raise ValueError('Unsupported PCAP link type')
+                  for i,(stamp,frame) in enumerate(reader):
+                      udp=getattr(dpkt.ethernet.Ethernet(frame).data,'data',None)
+                      if not isinstance(udp,dpkt.udp.UDP):raise ValueError('Not UDP')
+                      raw=bytes(udp.data)
+                      if len(raw)<28:raise ValueError('Short packet')
+                      ch,res,v,seq,sending=struct.unpack_from('<BBHIQ',raw)
+                      if (ch,v)==(50,10124) and start<=seq<=end:
+                          if seq in stamps:raise ValueError('Duplicate timestamp sequence')
+                          stamps[seq]=sending
+                      if i+1>=250000:break
+          if set(by_seq)-set(stamps):raise ValueError('Missing timestamps')
+          for r in rows:r['sending_ns']=stamps[r['packet']]
+          scenarios=[]
+          with Path('sbe-large-level-time-episodes.jsonl').open('w') as output:
+              for threshold,persistence,horizon in product((100,250,500,1000),(50,100),(100,500,1000,2000)):
+                  rs=evaluate(rows,threshold=threshold,persistence_ms=persistence,horizon_ms=horizon,latency_ms=10,max_distance_ticks=5,max_spread_ticks=2)
+                  for r in rs:output.write(json.dumps(r)+chr(10))
+                  scenarios.append(dict(threshold=threshold,persistence_ms=persistence,horizon_ms=horizon,signals=len(rs),positive=sum(r['net_quote_brl']>0 for r in rs),net_quote_total_brl=sum(r['net_quote_brl'] for r in rs),net_with_slippage_brl=sum(r['net_quote_brl_one_tick_slippage'] for r in rs),target_50_points=sum(r['target_50_points'] for r in rs)))
+          result=dict(symbol=symbol,source_run=48542301726,rows=len(rows),sending_time_span_ms=(max(stamps.values())-min(stamps.values()))/1000000,scenarios=len(scenarios),with_signals=sum(s['signals']>0 for s in scenarios),results=scenarios,independent_validation=False,training_approved=False,live_approved=False,executable_pnl=False)
+          Path('sbe-large-level-time-audit.json').write_text(json.dumps(result,indent=2))
+          print('SBE_LARGE_LEVEL_TIME_AUDIT '+json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbe-large-level-time-audit-${{ matrix.symbol }}
+          path: |
+            sbe-large-level-time-audit.json
+            sbe-large-level-time-episodes.jsonl

@@ -1,0 +1,222 @@
+name: B3 experimental training
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-experimental-training.yml']
+  workflow_dispatch:
+    inputs:
+      parquet_only:
+        description: Audit existing Parquet instead of capture ZIP
+        type: boolean
+        default: true
+      audit_only:
+        description: Verify archive without training
+        type: boolean
+        default: true
+      max_frames:
+        description: Maximum capture frames to audit
+        type: choice
+        options: ['2000000', '5000000', '10000000', '20000000']
+        default: '5000000'
+      max_trades:
+        description: Maximum selected trades per contract
+        type: choice
+        options: ['100000', '250000', '500000', '1000000']
+        default: '250000'
+      capture_id:
+        description: Google Drive file ID of original MBO ZIP
+        required: false
+        type: string
+      templates_id:
+        description: Google Drive file ID of templates.zip
+        required: false
+        type: string
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: b3-experimental-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.parquet_only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 google-auth requests
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Download private inputs
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CAPTURE_ID: ${{ inputs.capture_id || '1B5CQlnrKCdbkwDhMtzgo0NVCogXBnl3h' }}
+          AUDIT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_only }}
+          TEMPLATES_ID: ${{ inputs.templates_id || '1zpJjddpBiNnBTIYz8bbwuLYqfT4_6mhW' }}
+        run: |
+          python - <<'PY'
+          import os, json, re, hashlib, zipfile
+          from pathlib import Path
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          credentials = Credentials(token=os.environ['DRIVE_ACCESS_TOKEN'])
+          session = AuthorizedSession(credentials)
+          root = Path('b3-data')
+          root.mkdir()
+          for key, name in [('CAPTURE_ID','capture.zip'),('TEMPLATES_ID','templates.zip')]:
+              if key == 'TEMPLATES_ID' and os.environ['AUDIT_ONLY'] == 'true':
+                  continue
+              fid = os.environ[key]
+              if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
+                  raise ValueError('Invalid file ID')
+              url = 'https://www.googleapis.com/drive/v3/files/'+fid
+              meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+              meta.raise_for_status()
+              expected = meta.json()
+              digest = hashlib.md5()
+              sha = hashlib.sha256()
+              size = 0
+              with session.get(url,params={'alt':'media'},stream=True,timeout=120) as response:
+                  response.raise_for_status()
+                  with (root/name).open('wb') as out:
+                      for chunk in response.iter_content(1024*1024):
+                          out.write(chunk)
+                          digest.update(chunk)
+                          sha.update(chunk)
+                          size += len(chunk)
+              if size != int(expected['size']) or digest.hexdigest() != expected['md5Checksum']:
+                  raise ValueError('Drive integrity mismatch')
+              with zipfile.ZipFile(root/name) as z:
+                  if not z.infolist() or z.testzip() is not None:
+                      raise ValueError('ZIP integrity failure')
+                  report = {'bytes':size,'sha256':sha.hexdigest(),'zip_crc_verified':True,'members':[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()],'provenance_verified':False,'training_approved':False}
+              (root/(name+'.integrity.json')).write_text(json.dumps(report,indent=2))
+              print(json.dumps(report))
+          PY
+      - name: Extract verified capture
+        if: github.event_name == 'push' || !inputs.audit_only
+        run: |
+          python - <<'PY'
+          import zipfile, shutil, hashlib, json
+          from pathlib import Path
+          root = Path('b3-data')
+          with zipfile.ZipFile(root/'capture.zip') as z:
+              members = [i for i in z.infolist() if not i.is_dir() and i.filename.lower().endswith('.pcap')]
+              if len(members) != 1 or members[0].file_size > 16*1024**3:
+                  raise ValueError('Unexpected PCAP members or size')
+              with z.open(members[0]) as src, (root/'capture.pcap').open('xb') as dst:
+                  shutil.copyfileobj(src,dst,1024*1024)
+              if (root/'capture.pcap').stat().st_size != members[0].file_size:
+                  raise ValueError('PCAP size mismatch')
+          PY
+      - name: Run exploratory benchmark
+        if: github.event_name == 'push' || !inputs.audit_only
+        env:
+          PYTHONPATH: .
+          B3_MAX_FRAMES: ${{ inputs.max_frames || '5000000' }}
+          B3_MAX_TRADES: ${{ inputs.max_trades || '100000' }}
+          B3_VALIDATION_ONLY: 'false'
+        run: python scripts/b3_actions_experiment.py
+      - name: Summarize experimental results
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path('b3-data/B3_experimental_training_report.json')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('## B3 exploratory research\n\n')
+              out.write('Production and live trading approval: **false**\n\n')
+              if not p.exists():
+                  out.write('No completed training report. Inspect progress and job logs.\n')
+              else:
+                  report = json.loads(p.read_text())
+                  out.write(f"Frames processed: {report.get('frames_processed', 'unknown')}\n\n")
+                  out.write('| Contract | Selected trades | Evaluated windows |\n|---|---:|---|\n')
+                  for symbol, count in sorted(report['trade_counts'].items()):
+                      windows = report.get('models', {}).get(symbol, {})
+                      out.write(f"| {symbol} | {count} | {', '.join(w for w in windows if w.isdigit()) or 'none'} |\n")
+                  out.write('\nResults remain exploratory; capture provenance is not verified.\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b3-experimental-report
+          path: |
+            b3-data/*.integrity.json
+            b3-data/B3_experimental_training_report.json
+            b3-data/capture.pcap.recovery.json
+            b3-data/B3_extraction_progress.json
+            b3-data/B3_candidate_counts.json.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  parquet_audit:
+    if: github.event_name == 'workflow_dispatch' && inputs.parquet_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyarrow==18.1.0 google-auth requests pandas==2.2.3 numpy==1.26.4
+      - uses: google-github-actions/auth@v2
+        id: auth
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Retrieve and verify existing dataset
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import hashlib, os
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          session = AuthorizedSession(Credentials(token=os.environ['DRIVE_ACCESS_TOKEN']))
+          url = 'https://www.googleapis.com/drive/v3/files/1DsVL1SDIhg7eEJNir701cQK39PCYM_LN'
+          meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+          meta.raise_for_status()
+          expected = meta.json()
+          if int(expected['size']) != 71365570:
+              raise ValueError('Unexpected dataset size')
+          digest = hashlib.md5()
+          size = 0
+          with session.get(url, params={'alt':'media'}, stream=True, timeout=120) as response:
+              response.raise_for_status()
+              with open('dataset.parquet','wb') as out:
+                  for chunk in response.iter_content(1024*1024):
+                      size += len(chunk)
+                      if size > 71365570:
+                          raise ValueError('Dataset exceeds expected size')
+                      digest.update(chunk)
+                      out.write(chunk)
+          if size != 71365570 or digest.hexdigest() != expected['md5Checksum']:
+              raise ValueError('Drive integrity mismatch')
+          PY
+      - run: python scripts/audit_existing_parquet.py dataset.parquet --output audit.json
+      - run: cat audit.json
+      - run: python scripts/prepare_trade_flow_windows.py dataset.parquet
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parquet-audit
+          path: |
+            audit.json
+            flow-window-audit.json
+          retention-days: 14
+
+# Explicit offline training request: 2026-12-02; expanded model capacity.

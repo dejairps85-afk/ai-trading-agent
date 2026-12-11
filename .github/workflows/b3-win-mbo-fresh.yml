@@ -1,0 +1,53 @@
+name: WIN MBO fresh frozen comparison
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-win-mbo-fresh.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47913475985'
+          name: win-mbo-3750-replay
+          path: b3-data
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47251058824'
+          name: win-v2-frozen
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47910980754'
+          name: win-mbo-challenger
+          path: small
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47911774671'
+          name: win-mbo-expanded-challenger
+          path: expanded
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47912789333'
+          name: win-mbo-flow-challenger
+          path: flow
+      - run: PYTHONPATH=. python scripts/b3_win_mbo_fresh_transfer.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-fresh-transfer
+          path: win-fresh-transfer.json
+          if-no-files-found: error

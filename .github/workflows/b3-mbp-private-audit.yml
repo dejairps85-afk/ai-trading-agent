@@ -1,0 +1,101 @@
+name: MBP private archive audit
+on:
+  push:
+    branches: ['feature/win-wdo-trustworthy-ingestion']
+    paths: ['.github/workflows/b3-mbp-private-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+concurrency:
+  group: mbp-private-audit
+  cancel-in-progress: false
+jobs:
+  extend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install dpkt==1.9.8 google-auth requests
+      - name: Authenticate Google Drive using OIDC
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/359696744389/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: ai-trading-agent@ai-trading-agent-516402.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Download private inputs
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SNAPSHOT_ID: '1rfet9rxF6PlWhWk6OBPf6GqSfUuI9xk3'
+          INCREMENTAL_ID: '1KR4tFAg8YVrLLqhcILzo1kXpbal8u-li'
+          CHECKPOINT_START: '7250000'
+          TEMPLATES_ID: '1zpJjddpBiNnBTIYz8bbwuLYqfT4_6mhW'
+        run: |
+          python - <<'PY'
+          import os, json, re, hashlib, zipfile
+          from pathlib import Path
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          credentials = Credentials(token=os.environ['DRIVE_ACCESS_TOKEN'])
+          session = AuthorizedSession(credentials)
+          root = Path('b3-data')
+          root.mkdir()
+          for key, name in [('INCREMENTAL_ID','incremental.zip')]:
+              if key == 'SNAPSHOT_ID' and os.environ['CHECKPOINT_START'] != '0':
+                  continue
+              fid = os.environ[key]
+              if not re.fullmatch(r'[A-Za-z0-9_-]+',fid):
+                  raise ValueError('Invalid file ID')
+              url = 'https://www.googleapis.com/drive/v3/files/'+fid
+              meta = session.get(url, params={'fields':'size,md5Checksum'}, timeout=60)
+              meta.raise_for_status()
+              expected = meta.json()
+              digest = hashlib.md5()
+              sha = hashlib.sha256()
+              size = 0
+              with session.get(url,params={'alt':'media'},stream=True,timeout=120) as response:
+                  response.raise_for_status()
+                  with (root/name).open('wb') as out:
+                      for chunk in response.iter_content(1024*1024):
+                          out.write(chunk)
+                          digest.update(chunk)
+                          sha.update(chunk)
+                          size += len(chunk)
+              if size != int(expected['size']) or digest.hexdigest() != expected['md5Checksum']:
+                  raise ValueError('Drive integrity mismatch')
+              with zipfile.ZipFile(root/name) as z:
+                  if not z.infolist() or z.testzip() is not None:
+                      raise ValueError('ZIP integrity failure')
+                  report = {'bytes':size,'sha256':sha.hexdigest(),'zip_crc_verified':True,'members':[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()],'provenance_verified':False,'training_approved':False}
+              (root/(name+'.integrity.json')).write_text(json.dumps(report,indent=2))
+              print(json.dumps({'bytes':size,'zip_crc_verified':True,'member_count':len(report['members'])}))
+          PY
+      - name: Audit capture timestamps
+        run: |
+          python - <<'PY'
+          import zipfile, dpkt, json, datetime
+          from zoneinfo import ZoneInfo
+          with zipfile.ZipFile('b3-data/incremental.zip') as z:
+              for i in z.infolist():
+                  if not i.filename.lower().endswith('.pcap'):
+                      continue
+                  count=0
+                  regressions=0
+                  first=last=None
+                  dates=set()
+                  with z.open(i) as f:
+                      for ts, packet in dpkt.pcap.Reader(f):
+                          if first is None: first=ts
+                          if last is not None and ts<last: regressions+=1
+                          last=ts
+                          count+=1
+                          dates.add(datetime.datetime.fromtimestamp(float(ts),ZoneInfo('America/Sao_Paulo')).date().isoformat())
+                  print('MBP_CAPTURE_AUDIT '+json.dumps(dict(records=count,regressions=regressions,capture_dates=sorted(dates),exchange_session_verified=False)))
+          PY
