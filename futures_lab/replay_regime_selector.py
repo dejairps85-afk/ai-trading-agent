@@ -63,7 +63,7 @@ def select_synthetic_by_regime(symbol, sessions, strategies, regimes, *,
         history = [j for j in range(max(0, i-lookback), i) if labels[j] == labels[i]]
         scores = {}
         for name, values in pnl.items():
-            if name == FLAT or len(history) < min_matches:
+            if name == FLAT or labels[i] == "unknown" or len(history) < min_matches:
                 continue
             past = [values[j] for j in history]
             center = median(past)
@@ -73,7 +73,8 @@ def select_synthetic_by_regime(symbol, sessions, strategies, regimes, *,
         best = max(scores.values(), default=None)
         winners = [name for name, score in scores.items() if score == best]
         selected = winners[0] if len(winners) == 1 else FLAT
-        reason = ("unique_qualifying_median" if len(winners) == 1 else
+        reason = ("unknown_regime" if labels[i] == "unknown" else
+                  "unique_qualifying_median" if len(winners) == 1 else
                   "tie" if winners else "insufficient_history" if len(history) < min_matches
                   else "no_qualifying_candidate")
         realized = pnl[selected][i]
