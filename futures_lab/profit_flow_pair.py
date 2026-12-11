@@ -83,7 +83,7 @@ def _manifest(root):
     return record
 
 
-def _trades(root, record):
+def _trades(root, record, *, include_price=False):
     import pyarrow.parquet as pq
 
     source = root / "trades.parquet"
@@ -91,6 +91,8 @@ def _trades(root, record):
     if source.is_symlink() or sha256(source) != expected:
         raise ValueError("trade Parquet hash mismatch")
     names = ["symbol", "session_date", "timestamp_local", "quantity", "label"]
+    if include_price:
+        names.append("price")
     pf = pq.ParquetFile(source)
     if not pf.metadata.num_rows or pf.metadata.num_rows != record["rows"]:
         raise ValueError("trade Parquet row count mismatch")
