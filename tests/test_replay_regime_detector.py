@@ -61,6 +61,14 @@ class ReplayRegimeDetectorTests(unittest.TestCase):
             detect_synthetic_regimes("WINZ26",self.days,{},synthetic=False)
         self.assertFalse(self.detect(self.obs((0,20)))["promotion_approved"])
 
+    def test_odd_integer_median_volume_is_exact_decimal(self):
+        a = self.obs((0,20,0),70,30,10)
+        b = self.obs((0,20,0),71,30,10)
+        p = self.obs((0,20),100,100,21)
+        row = self.detect(p,extra={self.days[0]:a,self.days[1]:b})["rows"][3]
+        self.assertEqual(row["relative_volume"],Decimal(2))
+        self.assertIsInstance(row["relative_volume"],Decimal)
+
 
 if __name__ == "__main__":
     unittest.main()
