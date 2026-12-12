@@ -1,0 +1,97 @@
+// QF-011: diagnostic of simulated order timing, NOT a trading strategy.
+// Exclusively Profit Strategy Editor backtest OHLC, M1, quantity/max 1.
+// Never attach to Automation or a real account. No account detection.
+// Entry times are artificial diagnostic stimuli, NOT QF-010 signals.
+input
+  HabilitarSonda(False);
+  TestarOCO(False);
+  GainPts(100.0);
+  StopPts(50.0);
+  FolgaPts(10.0);
+  BarrasPosicao(3);
+
+var
+  diaSonda, ultimaOrdem, entradaObservada, ladoTeste : Integer;
+  tinhaPosicao, novaPosicao, encerrouPosicao, parametrosOK : Boolean;
+
+begin
+  novaPosicao := False;
+  encerrouPosicao := False;
+  ladoTeste := 0;
+  parametrosOK := (GainPts > 0) and (StopPts > 0) and
+    (FolgaPts >= 0) and (BarrasPosicao >= 1);
+
+  if Date <> diaSonda then
+  begin
+    diaSonda := Date;
+    ultimaOrdem := -1;
+    entradaObservada := -1;
+  end;
+
+  if HasPosition and (not tinhaPosicao) then
+  begin
+    entradaObservada := CurrentBar;
+    novaPosicao := True;
+  end;
+  if (not HasPosition) and tinhaPosicao then
+  begin
+    ultimaOrdem := CurrentBar;
+    entradaObservada := -1;
+    encerrouPosicao := True;
+  end;
+  tinhaPosicao := HasPosition;
+
+  if Time = 930 then ladoTeste := 1;
+  if Time = 1030 then ladoTeste := -1;
+
+  Plot(ladoTeste);
+  if IsBought then Plot2(1)
+  else if IsSold then Plot2(-1)
+  else Plot2(0);
+  if novaPosicao then Plot3(1)
+  else if encerrouPosicao then Plot3(-1)
+  else Plot3(0);
+  if HasPosition and (entradaObservada >= 0) then
+    Plot4(CurrentBar - entradaObservada)
+  else Plot4(-1);
+
+  if HabilitarSonda and parametrosOK then
+  begin
+    if (Time >= 1100) or (Time < 915) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaOrdem := CurrentBar;
+    end
+    else if HasPosition then
+    begin
+      if (entradaObservada < 0) or
+         (CurrentBar - entradaObservada >= BarrasPosicao) then
+      begin
+        if HasPendingOrders then CancelPendingOrders;
+        ClosePosition;
+        ultimaOrdem := CurrentBar;
+      end
+      else if TestarOCO then
+      begin
+        if IsBought then
+        begin
+          SellToCoverLimit(BuyPrice + GainPts, 1);
+          SellToCoverStop(BuyPrice - StopPts, BuyPrice - StopPts - FolgaPts, 1);
+        end
+        else if IsSold then
+        begin
+          BuyToCoverLimit(SellPrice - GainPts, 1);
+          BuyToCoverStop(SellPrice + StopPts, SellPrice + StopPts + FolgaPts, 1);
+        end;
+      end;
+    end
+    else if (ladoTeste <> 0) and (CurrentBar <> ultimaOrdem) and
+            (not HasPendingOrders) then
+    begin
+      ultimaOrdem := CurrentBar;
+      if ladoTeste = 1 then BuyAtMarket(1)
+      else SellShortAtMarket(1);
+    end;
+  end;
+end;
