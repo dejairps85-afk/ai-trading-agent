@@ -1,0 +1,162 @@
+// QF-012 - experimental paired flow, deterministic, no trained RF.
+// Editor OHLC backtest ONLY; primary chart WDOF27; secondary DOLF27.
+// Matching timestamp check is necessary but not proof of aligned fresh data.
+// Compile and validate secondary series independently before accepting it.
+const
+  Cheio = Asset("DOLF27", feedBMF);
+input
+  AceitarPareamento(False);
+  FiltroCheio(1);
+  ImbalanceCheioMin(0.20);
+  HabilitarBacktest(False);
+  AceitarAgressaoNativa(False);
+  Modo(1);
+  ImbalanceMin(0.20);
+  GanhoPontos(10.0);
+  StopPontos(5.0);
+  FolgaStop(1.0);
+  MaxBarrasPosicao(3);
+  Inicio(915);
+  FimEntradas(1355);
+  Zerar(1400);
+
+var
+  cheioC, cheioV, cheioTotal, cheioImb : Float;
+  cheioDia, cheioHora, dia1, dia2, hora2 : Integer;
+  c1, c2, v1, v2, t1, t2, d1, d2 : Float;
+  cheioOK, concorda : Boolean;
+  agC, agV, total, delta, desequilibrio : Float;
+  sinal, lado, ultimaBarraOrdem, barraEntrada : Integer;
+  diaControle : Integer;
+  haviaPosicao, dadosOK, persistente, deslocamento, parametrosOK : Boolean;
+
+begin
+  cheioC := Cheio.AgressionVolBuy;
+  cheioV := Cheio.AgressionVolSell;
+  cheioDia := Cheio.Date;
+  cheioHora := Cheio.Time;
+  cheioTotal := cheioC + cheioV;
+  cheioImb := 0;
+  if cheioTotal > 0 then cheioImb := (cheioC - cheioV) / cheioTotal;
+  cheioOK := (cheioDia = Date) and (cheioHora = Time) and
+    (cheioC >= 0) and (cheioV >= 0) and (cheioTotal > 0);
+  agC := AgressionVolBuy;
+  agV := AgressionVolSell;
+  total := agC + agV;
+  delta := agC - agV;
+  desequilibrio := 0;
+  if total > 0 then
+    desequilibrio := delta / total;
+
+  // Historical accesses evaluated outside conditionals.
+  dia1 := Date[1]; dia2 := Date[2]; hora2 := Time[2];
+  c1 := agC[1]; c2 := agC[2]; v1 := agV[1]; v2 := agV[2];
+  t1 := total[1]; t2 := total[2]; d1 := delta[1]; d2 := delta[2];
+  sinal := 0;
+  concorda := False;
+  lado := 0;
+  persistente := False;
+  deslocamento := False;
+  dadosOK := False;
+  parametrosOK := (Modo >= 0) and (Modo <= 2) and
+    (FiltroCheio >= 0) and (FiltroCheio <= 2) and
+    (ImbalanceCheioMin > 0) and (ImbalanceCheioMin <= 1) and
+    (ImbalanceMin > 0) and (ImbalanceMin <= 1) and
+    (GanhoPontos > 0) and (StopPontos > 0) and
+    (FolgaStop >= 0) and (MaxBarrasPosicao >= 1) and
+    (Inicio < FimEntradas) and (FimEntradas < Zerar);
+
+  if (CurrentBar > 2) then
+  begin
+    dadosOK := (agC >= 0) and (agV >= 0) and (total > 0) and
+      (Date = dia1) and (Date = dia2) and (hora2 >= Inicio);
+    if dadosOK and parametrosOK then
+    begin
+      if desequilibrio >= ImbalanceMin then lado := 1
+      else if desequilibrio <= -ImbalanceMin then lado := -1;
+
+      if lado <> 0 then
+      begin
+        persistente := (t1 > 0) and (t2 > 0) and
+          (c1 >= 0) and (v1 >= 0) and
+          (c2 >= 0) and (v2 >= 0) and
+          (lado * d1 > 0) and (lado * d2 > 0);
+        deslocamento := (lado * (Close - Open) > 0);
+        if (Modo = 0) or ((Modo = 1) and persistente) or
+          ((Modo = 2) and persistente and deslocamento) then sinal := lado;
+      end;
+    end;
+  end;
+
+  // 0 = mini reference; 1 = same-side full; 2 = full threshold.
+  if FiltroCheio = 0 then concorda := True
+  else if cheioOK and (sinal <> 0) then
+  begin
+    if FiltroCheio = 1 then concorda := (sinal * cheioImb > 0)
+    else concorda := (sinal * cheioImb >= ImbalanceCheioMin);
+  end;
+  if not concorda then sinal := 0;
+  Plot(desequilibrio);
+  Plot2(cheioImb);
+  Plot3(sinal);
+  if cheioOK then Plot4(1) else Plot4(0);
+
+  if diaControle <> Date then
+  begin
+    diaControle := Date;
+    ultimaBarraOrdem := -1;
+    barraEntrada := -1;
+  end;
+
+  // Record observed position, not signal time. Do not re-enter in exit bar.
+  if HasPosition and (not haviaPosicao) then barraEntrada := CurrentBar;
+  if (not HasPosition) and haviaPosicao then
+  begin
+    ultimaBarraOrdem := CurrentBar;
+    barraEntrada := -1;
+  end;
+  haviaPosicao := HasPosition;
+
+  if HabilitarBacktest and AceitarAgressaoNativa and AceitarPareamento and parametrosOK then
+  begin
+    if (Time >= Zerar) or (Time < Inicio) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaBarraOrdem := CurrentBar;
+    end
+    else if HasPosition then
+    begin
+      if (barraEntrada < 0) or (CurrentBar - barraEntrada >= MaxBarrasPosicao) then
+      begin
+        CancelPendingOrders;
+        ClosePosition;
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if IsBought then
+      begin
+        SellToCoverLimit(BuyPrice + GanhoPontos, 1);
+        SellToCoverStop(BuyPrice - StopPontos, BuyPrice - StopPontos - FolgaStop, 1);
+      end
+      else if IsSold then
+      begin
+        BuyToCoverLimit(SellPrice - GanhoPontos, 1);
+        BuyToCoverStop(SellPrice + StopPontos, SellPrice + StopPontos + FolgaStop, 1);
+      end;
+    end
+    else if (Time >= Inicio) and (Time < FimEntradas) and
+       dadosOK and (CurrentBar <> ultimaBarraOrdem) and (not HasPendingOrders) then
+    begin
+      if sinal = 1 then
+      begin
+        BuyAtMarket(1);
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if sinal = -1 then
+      begin
+        SellShortAtMarket(1);
+        ultimaBarraOrdem := CurrentBar;
+      end;
+    end;
+  end;
+end;
