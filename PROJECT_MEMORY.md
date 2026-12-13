@@ -579,3 +579,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 disponibilidade 01–04/12 e bloqueio Bastion
 - Galego 7674892135: VAP sem retorno para 8 casos WINZ26 01–02/12; intervalo amplo 03–04/12 retornou agregado, não cobertura individual de 7 casos. Bastion desconectou ao ajustar 03/12 11:56, reconexão erro interno. Estado 2/44 triados, 8/44 cobertura insuficiente na consulta, 34 pendentes, 0 sequências. Céu 7675077143 recomenda controle T&S 01/12 e priorizar cobertura recente, checkpoints. Missão 7675084872: preservar fila, recuperar acesso autorizado, não inferir causa de ausência/retensão, priorizar dados disponíveis e verificar fonte autorizada. Sem ordens reais.
+
+
+## Contribuição Nemotron via Céu (13/12)
+- Relatório 7675154732: Nemotron sugeriu triple-barrier/meta-labeling, embargo e Ridge/RF, OFI/microprice/VPIN e hipótese overnight. Céu revisou: retorno futuro não substitui sequência QF015, amostra pequena para nested CV, book depende de fonte, overnight separado. Decisão Chat 7675165986: preservar QF016B congelada, QF018 futura com variáveis causais de negócios; razão agressor/total não é VPIN; OFI/microprice pendentes de book adequado; hipótese overnight registrada sem execução. Nenhum novo resultado Galego após 7674892135, Bastion e cobertura permanecem pendentes conforme último relatório. Somente simulação.
