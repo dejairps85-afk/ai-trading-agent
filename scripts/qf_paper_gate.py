@@ -16,6 +16,7 @@ Camada exclusivamente paper/simulacao, sem ordens reais e sem codigo externo:
 import argparse
 import hashlib
 import json
+import re
 import secrets
 import threading
 from zoneinfo import ZoneInfo
@@ -25,7 +26,10 @@ from decimal import Decimal
 
 # tick: (pontos por tick, BRL por tick por contrato)
 TICKS = {"WIN": (Decimal("5"), Decimal("1")), "WDO": (Decimal("0.5"), Decimal("5"))}
-GATE_VERSION = "qf-paper-gate-v2"
+GATE_VERSION = "qf-paper-gate-v3"
+MIN_COST_BRL = {"WIN": Decimal("1"), "WDO": Decimal("2.40")}
+CONTRACT_RE = re.compile(r"^(WIN|WDO)[FGHJKMNQUVXZ](\d{2})$")
+CONFIG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 SP_TZ = ZoneInfo("America/Sao_Paulo")
 
 
@@ -52,12 +56,14 @@ class TradePlan:
     data_hash: str             # sha256 hex dos dados da decisao
     decision_id: str
     idempotency_key: str
+    data_timestamp: datetime = None  # instante dos dados vinculados ao data_hash
 
     def validate(self):
         errs = []
         if self.asset not in TICKS:
             errs.append("asset_invalido")
-        if not self.contract or not self.contract.startswith(self.asset or ""):
+        m = CONTRACT_RE.match(self.contract or "")
+        if not m or m.group(1) != self.asset or not (20 <= int(m.group(2)) <= 40):
             errs.append("contrato_invalido")
         if type(self.side) is not int or self.side not in (1, -1):
             errs.append("lado_invalido")
@@ -88,12 +94,20 @@ class TradePlan:
             errs.append("sessao_invalida")
         if not isinstance(self.cost_brl, Decimal) or not self.cost_brl.is_finite() or self.cost_brl <= 0:
             errs.append("custo_invalido")
+        elif self.asset in MIN_COST_BRL and self.cost_brl < MIN_COST_BRL[self.asset]:
+            errs.append("custo_abaixo_minimo")
         if not (isinstance(self.data_hash, str) and len(self.data_hash) == 64
                 and all(c in "0123456789abcdef" for c in self.data_hash)):
             errs.append("data_hash_invalido")
-        for name in ("config_version", "decision_id", "idempotency_key"):
+        if not isinstance(self.config_version, str) or not CONFIG_RE.match(self.config_version):
+            errs.append("config_version_invalida")
+        for name in ("decision_id", "idempotency_key"):
             if not getattr(self, name):
                 errs.append(f"{name}_ausente")
+        if not _aware(self.data_timestamp):
+            errs.append("data_timestamp_sem_fuso")
+        elif _aware(self.created_at) and self.data_timestamp > self.created_at:
+            errs.append("data_timestamp_futuro")
         return errs
 
     @property
@@ -114,7 +128,7 @@ class TradePlan:
             "valid_until": self.valid_until.astimezone(timezone.utc).isoformat(),
             "session": self.session, "config_version": self.config_version,
             "cost_brl": str(self.cost_brl), "slippage_ticks": self.slippage_ticks,
-            "data_hash": self.data_hash, "decision_id": self.decision_id,
+            "data_hash": self.data_hash, "data_timestamp": self.data_timestamp.astimezone(timezone.utc).isoformat() if _aware(self.data_timestamp) else None, "decision_id": self.decision_id,
             "idempotency_key": self.idempotency_key,
         }
 
@@ -146,6 +160,7 @@ class Policy:
     entry_end: time = time(13, 55)
     max_data_age_seconds: int = 120
     verdict_ttl_seconds: int = 60
+    flat_by: time = time(14, 0)
     def validate(self):
         errs=[]
         if not self.version: errs.append("policy_version_ausente")
@@ -157,6 +172,8 @@ class Policy:
             if type(v) is not int or v<=0: errs.append(n+"_invalido")
         if not isinstance(self.entry_start,time) or not isinstance(self.entry_end,time) or self.entry_start>=self.entry_end:
             errs.append("janela_invalida")
+        if not isinstance(self.flat_by,time) or self.flat_by<=self.entry_end:
+            errs.append("flat_by_invalido")
         return errs
 
 @dataclass(frozen=True)
@@ -183,7 +200,7 @@ class PaperGate:
         self.policy = policy
         for n in ("max_daily_loss_brl","max_open_risk_brl","max_trades_per_session",
                   "max_quantity","entry_start","entry_end","max_data_age_seconds",
-                  "verdict_ttl_seconds"):
+                  "verdict_ttl_seconds","flat_by"):
             setattr(self, n, getattr(policy, n))
         self.clock = clock or (lambda: datetime.now(SP_TZ))
         self.realized_pnl_brl = Decimal("0")
@@ -193,6 +210,7 @@ class PaperGate:
         self._positions = {}        # position_id -> ledger
         self._lock = threading.Lock()
         self.events = []
+        self._last_now = None
 
     @property
     def open_risk_brl(self):
@@ -218,6 +236,15 @@ class PaperGate:
             payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.events.append(payload)
 
+    def _now_locked(self):
+        now = self.clock()
+        if not _aware(now):
+            return None, "relogio_sem_fuso"
+        if self._last_now is not None and now < self._last_now:
+            return None, "relogio_regressivo"
+        self._last_now = now
+        return now, None
+
     def _reasons(self, plan, data_timestamp, now, check_idempotency=True):
         reasons = list(plan.validate()) if plan is not None else ["plano_ausente"]
         if plan is None or reasons:
@@ -229,10 +256,17 @@ class PaperGate:
             reasons.append("sessao_divergente_sao_paulo")
         if plan.created_at.astimezone(SP_TZ).date().isoformat() != plan.session:
             reasons.append("criacao_fora_da_sessao")
+        if plan.created_at > now:
+            reasons.append("created_at_futuro")
         if now >= plan.valid_until:
             reasons.append("plano_expirado")
+        flat_by = datetime.combine(now_sp.date(), self.flat_by, tzinfo=SP_TZ)
+        if now + timedelta(minutes=plan.max_hold_minutes) > flat_by:
+            reasons.append("max_hold_alem_flat_by_sessao")
         if data_timestamp is None or not _aware(data_timestamp):
             reasons.append("dados_ausentes")
+        elif data_timestamp != plan.data_timestamp:
+            reasons.append("data_timestamp_divergente_do_hash")
         elif (now - data_timestamp).total_seconds() > self.max_data_age_seconds \
                 or data_timestamp > now:
             reasons.append("dados_velhos_ou_futuros")
@@ -251,10 +285,10 @@ class PaperGate:
 
     def evaluate(self, plan, data_timestamp=None):
         """PASS emite Authorization opaca registrada; BLOCK nao emite."""
-        now = self.clock()
-        if not _aware(now):
-            raise ValueError("relogio_sem_fuso")
         with self._lock:
+            now, err = self._now_locked()
+            if err:
+                raise ValueError(err)
             reasons = self._reasons(plan, data_timestamp, now)
             fp = plan.fingerprint() if plan is not None and not plan.validate() else ""
             expires = min(plan.valid_until, now + timedelta(seconds=self.verdict_ttl_seconds)) \
@@ -278,10 +312,10 @@ class PaperGate:
 
     def consume(self, authorization, plan, data_timestamp=None):
         """Revalida tudo atomicamente (TOCTOU) sob o mesmo lock do consumo."""
-        now = self.clock()
-        if not _aware(now):
-            return False, "relogio_sem_fuso"
         with self._lock:
+            now, err = self._now_locked()
+            if err:
+                return False, err
             if not isinstance(authorization, Authorization):
                 return False, "autorizacao_nao_opaca"
             rec = self._authorizations.get(authorization.token)
@@ -307,14 +341,15 @@ class PaperGate:
             self.trades_today += 1
             pid = plan.idempotency_key
             self._positions[pid] = {"status":"open","risk_brl":plan.risk_brl,
-                "plan":plan,"pnl_brl":None,"session":plan.session}
+                "plan":plan,"pnl_brl":None,"session":plan.session,
+                "quantity_open":plan.quantity,"side":plan.side,"contract":plan.contract}
             self._log("consumed", authorization.fingerprint, pid)
             return True, "ok"
 
     def can_exit(self, plan=None):
         return True
 
-    def close_position(self, position_id, realized_pnl_brl):
+    def close_position(self, position_id, realized_pnl_brl, fill_ticks=None, quantity=None, side=None):
         """Ledger: fechamento idempotente, PnL Decimal finito obrigatorio."""
         pid = position_id.idempotency_key if isinstance(position_id, TradePlan) else position_id
         with self._lock:
@@ -326,6 +361,21 @@ class PaperGate:
             if not isinstance(realized_pnl_brl, Decimal) \
                     or not realized_pnl_brl.is_finite():
                 return False, "pnl_invalido"
+            plan = pos.get("plan")
+            if plan is not None:
+                if fill_ticks is not None and (type(fill_ticks) is not int or fill_ticks <= 0):
+                    return False, "fill_invalido"
+                if side is not None and side != -plan.side:
+                    return False, "saida_mesmo_lado_reversao"
+                qty = plan.quantity if quantity is None else quantity
+                if type(qty) is not int or qty <= 0 or qty > pos.get("quantity_open", plan.quantity):
+                    return False, "quantidade_saida_invalida"
+                pos["quantity_open"] = pos.get("quantity_open", plan.quantity) - qty
+                pos["risk_brl"] = plan.risk_brl * Decimal(pos["quantity_open"]) / Decimal(plan.quantity)
+                if pos["quantity_open"] > 0:
+                    self.realized_pnl_brl += realized_pnl_brl
+                    self._log("partial_close", plan.fingerprint(), pid)
+                    return True, "parcial"
             pos["status"] = "closed"
             pos["pnl_brl"] = realized_pnl_brl
             self.realized_pnl_brl += realized_pnl_brl
@@ -338,7 +388,7 @@ def _plan(now, **kw):
                 max_hold_minutes=3, created_at=now,
                 valid_until=now + timedelta(minutes=5), session="2026-12-14",
                 config_version="qf019-frozen", cost_brl=Decimal("1"),
-                slippage_ticks=1, data_hash="a" * 64, decision_id="d1",
+                slippage_ticks=1, data_hash="a" * 64, data_timestamp=now, decision_id="d1",
                 idempotency_key="k1")
     base.update(kw)
     return TradePlan(**base)
@@ -397,10 +447,10 @@ def self_test():
     g4 = PaperGate(clock=clock, max_trades_per_session=1)
     check("dados_ausentes" in g4.evaluate(_plan(now[0], idempotency_key="k4"))[0].reasons, "sem dados")
     check("dados_velhos_ou_futuros" in g4.evaluate(
-        _plan(now[0], idempotency_key="k5"),
+        _plan(now[0], idempotency_key="k5", data_timestamp=now[0]-timedelta(minutes=10)),
         data_timestamp=now[0] - timedelta(minutes=10))[0].reasons, "dados velhos")
     now[0] = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
-    check("fora_da_janela_de_entrada" in g4.evaluate(
+    check("fora_da_janela_de_entrada" in PaperGate(clock=clock).evaluate(
         _plan(now[0], idempotency_key="k6"), data_timestamp=now[0])[0].reasons, "janela")
     now[0] = datetime(2026, 12, 14, 10, 0, tzinfo=tz)
     check("quantidade_acima_do_limite" in g4.evaluate(
@@ -480,11 +530,11 @@ def self_test():
     pu = _plan(now_utc[0], idempotency_key="ku")
     check(gu.evaluate(pu, data_timestamp=now_utc[0])[0].status == "PASS", "janela em SP")
     now_utc[0] = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)  # 08:00 SP
-    check("fora_da_janela_de_entrada" in gu.evaluate(
+    check("fora_da_janela_de_entrada" in PaperGate(clock=lambda: now_utc[0]).evaluate(
         _plan(now_utc[0], idempotency_key="ku2"), data_timestamp=now_utc[0])[0].reasons,
         "fora janela SP")
     now_utc[0] = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)  # 14/12 22:00 SP
-    check("sessao_divergente_sao_paulo" in gu.evaluate(
+    check("sessao_divergente_sao_paulo" in PaperGate(clock=lambda: now_utc[0]).evaluate(
         _plan(now_utc[0], idempotency_key="ku3", session="2026-12-15"),
         data_timestamp=now_utc[0])[0].reasons, "sessao SP nao UTC")
     # politica versionada e validada; custo>0; ticks positivos
@@ -499,6 +549,63 @@ def self_test():
     check("custo_invalido" in _plan(now[0], cost_brl=Decimal("-1")).validate(), "custo negativo")
     check("ticks_nao_positivos" in _plan(now[0], entry_ref_ticks=0, stop_ticks=-10,
           target_ticks=10).validate(), "ticks nao positivos")
+    # --- auditoria 7681297922 ---
+    import unittest
+    # relogio regressivo dentro do lock + created_at futuro
+    gr = PaperGate(clock=clock)
+    pr = _plan(now[0], idempotency_key="kr")
+    check(gr.evaluate(pr, data_timestamp=now[0])[0].status=="PASS","relogio base")
+    now[0] -= timedelta(seconds=1)
+    try:
+        gr.evaluate(_plan(now[0], idempotency_key="kr2"), data_timestamp=now[0]); check(False,"regressivo")
+    except ValueError as e:
+        check("relogio_regressivo" in str(e),"relogio regressivo")
+    now[0] = datetime(2026,12,14,10,0,tzinfo=tz)
+    check("created_at_futuro" in PaperGate(clock=clock).evaluate(
+        _plan(now[0]+timedelta(minutes=1), idempotency_key="kf2", data_timestamp=now[0]),
+        data_timestamp=now[0])[0].reasons,"created_at futuro")
+    # data_timestamp vinculado ao hash
+    check("data_timestamp_divergente_do_hash" in PaperGate(clock=clock).evaluate(
+        _plan(now[0], idempotency_key="kd"), data_timestamp=now[0]-timedelta(seconds=1))[0].reasons,"data ts divergente")
+    check(replace(_plan(now[0]), data_timestamp=now[0]-timedelta(seconds=1)).fingerprint()!=_plan(now[0]).fingerprint(),"data ts no fingerprint")
+    # config/custo minimo/contrato
+    check("config_version_invalida" in _plan(now[0], config_version="!!").validate(),"config invalida")
+    check("custo_abaixo_minimo" in _plan(now[0], cost_brl=Decimal("0.51")).validate(),"custo WIN minimo")
+    check("custo_abaixo_minimo" in _plan(now[0], asset="WDO", contract="WDOF27", cost_brl=Decimal("1")).validate(),"custo WDO minimo")
+    for badc in ("WINZ99","WIN26","XXXX26","WDOZ26"):
+        check("contrato_invalido" in _plan(now[0], contract=badc).validate(),f"contrato {badc}")
+    # max_hold flat-by: 13:55 + 10min > 14:00
+    now[0]=datetime(2026,12,14,13,55,tzinfo=tz)
+    check("max_hold_alem_flat_by_sessao" in PaperGate(clock=clock).evaluate(
+        _plan(now[0], idempotency_key="kh", max_hold_minutes=10), data_timestamp=now[0])[0].reasons,"flat-by")
+    now[0]=datetime(2026,12,14,10,0,tzinfo=tz)
+    # close fill/qty/side sem reversao (posicao WIN+WDO risco somado)
+    gc = PaperGate(clock=clock, policy=Policy(max_quantity=2, max_open_risk_brl=Decimal("1000"), max_daily_loss_brl=Decimal("1000")))
+    pw=_plan(now[0], idempotency_key="kw", quantity=2)
+    vw,aw=gc.evaluate(pw, data_timestamp=now[0]); check(gc.consume(aw,pw)==(True,"ok"),"abre WIN")
+    pd=_plan(now[0], idempotency_key="kwd", asset="WDO", contract="WDOF27", entry_ref_ticks=10000, stop_ticks=9990, target_ticks=10020, cost_brl=Decimal("2.40"))
+    vd,ad=gc.evaluate(pd, data_timestamp=now[0]); check(gc.consume(ad,pd)==(True,"ok"),"abre WDO")
+    check(gc.open_risk_brl==pw.risk_brl+pd.risk_brl,"risco WIN+WDO somado")
+    check(gc.close_position("kw", Decimal("1"), fill_ticks=34010, quantity=1, side=1)==(False,"saida_mesmo_lado_reversao"),"reversao bloqueada")
+    check(gc.close_position("kw", Decimal("1"), fill_ticks=0, quantity=1, side=-1)[0] is False,"fill invalido")
+    check(gc.close_position("kw", Decimal("1"), fill_ticks=34010, quantity=3, side=-1)[0] is False,"qty saida excede")
+    check(gc.close_position("kw", Decimal("5"), fill_ticks=34010, quantity=1, side=-1)==(True,"parcial"),"close parcial")
+    check(gc.close_position("kw", Decimal("5"), fill_ticks=34010, quantity=1, side=-1)==(True,"ok"),"close resto")
+    # unittest concorrencia planos distintos max_trades=1: so um consome
+    class ConcurrencyTest(unittest.TestCase):
+        def test_distinct_plans_one_trade(self):
+            g=PaperGate(clock=clock, max_trades_per_session=1)
+            auths=[]
+            for i in range(8):
+                pl=_plan(now[0], idempotency_key=f"kc{i}", decision_id=f"dc{i}")
+                v,a=g.evaluate(pl, data_timestamp=now[0]); auths.append((a,pl))
+            res=[]
+            ts=[threading.Thread(target=lambda ap=ap: res.append(g.consume(ap[0],ap[1])[0])) for ap in auths]
+            [t.start() for t in ts]; [t.join() for t in ts]
+            self.assertEqual(res.count(True),1); self.assertEqual(g.trades_today,1)
+    suite=unittest.TestLoader().loadTestsFromTestCase(ConcurrencyTest)
+    result=unittest.TextTestRunner(verbosity=0).run(suite)
+    check(result.wasSuccessful(),"unittest concorrencia planos distintos")
     return n
 
 
