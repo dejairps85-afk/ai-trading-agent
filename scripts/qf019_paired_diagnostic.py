@@ -28,17 +28,18 @@ def _summarize(rows):
             "selective_edge":(ma-mr) if acc and rej else None}
 
 def paired(opportunities, stress_ticks=1):
-    if stress_ticks < 0: raise ValueError("stress não negativo")
+    if stress_ticks not in (0,1,2) or isinstance(stress_ticks,bool): raise ValueError("stress 0/1/2")
     rows=[]; insufficient=[]; seen=set()
     for o in opportunities:
         asset=o.get("asset")
         if asset not in SPEC: raise ValueError(f"ativo explícito WIN/WDO obrigatório: {asset!r}")
-        if o.get("side") not in (-1,1): raise ValueError("side ±1")
+        if o.get("side") not in (-1,1) or isinstance(o.get("side"),bool): raise ValueError("side inteiro ±1")
+        if o.get("horizon") not in (1,3,5): raise ValueError("horizon 1/3/5 obrigatório")
         if not isinstance(o.get("accepted"), bool): raise ValueError("accepted booleano")
         oid=o.get("id")
-        if oid is not None:
-            if oid in seen: raise ValueError("id duplicado")
-            seen.add(oid)
+        if oid in (None,""): raise ValueError("id obrigatório")
+        if oid in seen: raise ValueError("id duplicado")
+        seen.add(oid)
         if o.get("coverage_ok") is not True or o.get("entry") in (None,"") or o.get("exit") in (None,""):
             insufficient.append(o); continue
         spec=SPEC[asset]
@@ -50,7 +51,18 @@ def paired(opportunities, stress_ticks=1):
         cost=spec["fee"]+stress_ticks*spec["tick_value"]
         rows.append({**o,"net_base":gross_brl-cost,
                      "net_filtered":(gross_brl-cost) if o["accepted"] else D(0)})
-    by_asset={a:_summarize([r for r in rows if r["asset"]==a]) for a in sorted({r["asset"] for r in rows})}
+    by_asset={}
+    for a in sorted({r["asset"] for r in rows}|{o["asset"] for o in insufficient}):
+        d=_summarize([r for r in rows if r["asset"]==a])
+        d["insufficient_coverage"]=sum(1 for o in insufficient if o["asset"]==a)
+        d["total"]=d["opportunities"]+d["insufficient_coverage"]
+        by_asset[a]=d
+    by_group={}
+    for key in sorted({(r["asset"],r["horizon"],r["session"]) for r in rows}|{(o["asset"],o["horizon"],o["session"]) for o in insufficient}):
+        d=_summarize([r for r in rows if (r["asset"],r["horizon"],r["session"])==key])
+        d["insufficient_coverage"]=sum(1 for o in insufficient if (o["asset"],o["horizon"],o["session"])==key)
+        d["total"]=d["opportunities"]+d["insufficient_coverage"]
+        by_group[f"{key[0]}|{key[1]}m|{key[2]}"]=d
     by_session={}
     for s in sorted({r["session"] for r in rows}|{o["session"] for o in insufficient}):
         d=_summarize([r for r in rows if r["session"]==s])
@@ -58,19 +70,19 @@ def paired(opportunities, stress_ticks=1):
         by_session[s]=d
     out=_summarize(rows)
     out.update({"insufficient_coverage":len(insufficient),"by_asset":by_asset,
-                "by_session":by_session,"descriptive_only":True})
+                "by_session":by_session,"by_asset_horizon_session":by_group,"total":len(rows)+len(insufficient),"descriptive_only":True})
     return out
 
 class Tests(unittest.TestCase):
     def win(self,**kw):
         base={"id":"a","asset":"WIN","session":"2026-12-01","side":1,
-              "entry":"100000","exit":"100010","accepted":True,"coverage_ok":True}
+              "entry":"100000","exit":"100010","accepted":True,"coverage_ok":True,"horizon":1}
         base.update(kw); return base
     def test_win_example_zero(self):  # +10 pontos = R$2; custo 1+1=2
         self.assertEqual(paired([self.win()])["mean_net_accepted"], D("0.00"))
     def test_wdo_example(self):  # +1 ponto = R$10; custo 2.40+5=7.40
         r=paired([{"id":"w","asset":"WDO","session":"2026-12-01","side":1,
-                   "entry":"5000","exit":"5001","accepted":True,"coverage_ok":True}])
+                   "entry":"5000","exit":"5001","accepted":True,"coverage_ok":True,"horizon":1}])
         self.assertEqual(r["mean_net_accepted"], D("2.60"))
     def test_unknown_asset_rejected(self):
         with self.assertRaises(ValueError): paired([self.win(asset="XXX")])
@@ -86,6 +98,11 @@ class Tests(unittest.TestCase):
         rows=[self.win(id="a",exit="100015"), self.win(id="b",exit="99990",accepted=False)]
         r=paired(rows)  # aceita 3-2=1; rejeitada -2-2=-4
         self.assertEqual(r["selective_edge"], D("5.00"))
+    def test_guards(self):
+        with self.assertRaises(ValueError): paired([self.win(id=None)])
+        with self.assertRaises(ValueError): paired([self.win(horizon=2)])
+        with self.assertRaises(ValueError): paired([self.win()],stress_ticks=3)
+        with self.assertRaises(ValueError): paired([self.win(side=True)])
     def test_by_asset_session(self):
         r=paired([self.win(), self.win(id="b",session="2026-12-02",coverage_ok=False)])
         self.assertIn("WIN",r["by_asset"]); self.assertEqual(r["by_session"]["2026-12-02"]["insufficient_coverage"],1)
