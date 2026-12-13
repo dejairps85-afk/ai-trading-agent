@@ -35,12 +35,14 @@ def examples(full, mini, prices, asset, tick):
         if b is None or b[0]+b[1] <= 0:
             coverage["missing_full"] += 1
             continue
-        if entry not in prices or exit_ not in prices:
-            coverage["missing_endpoint"] += 1
-            continue
-        # Fixed selection before learning; do not share even an endpoint second.
+        # Reserve the window using only the signal, even if later prices are absent.
+        # Never use future endpoint availability to choose the next candidate.
         if entry <= last_exit:
             coverage["overlap"] += 1
+            continue
+        last_exit = exit_
+        if entry not in prices or exit_ not in prices:
+            coverage["missing_endpoint"] += 1
             continue
         side = 1 if d > 0 else -1
         p,q = prices[entry]
@@ -51,7 +53,6 @@ def examples(full, mini, prices, asset, tick):
         x = base(a,side)+[side]+history(mini,k,side)
         y = x+base(b,side)+history(full,k,side)
         rows.append((x,y,float(gross-cost)))
-        last_exit = exit_
     coverage["eligible"] = len(rows)
     return rows,coverage
 
