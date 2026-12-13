@@ -8,6 +8,7 @@ def parse_panel(text, expected_cols):
     if not lines: raise ValueError("painel vazio")
     header=lines[0].split("\t")
     if len(header)!=expected_cols: raise ValueError(f"cabeçalho {len(header)} != {expected_cols}")
+    if header[0]!="Date": raise ValueError("primeira coluna Date obrigatória")
     rows={}
     for line in lines[1:]:
         parts=line.split("\t")
