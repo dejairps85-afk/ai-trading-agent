@@ -542,3 +542,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## Atualização de custo WIN pelo titular
 - Dejair confirmou corretagem zero e R$0,51 por contrato ida e volta no WIN. Nova premissa principal de pesquisa, R$1 como cenário conservador. Não confirmado por extrato independente; não descontar slippage duas vezes. WDO permanece R$2,40 até confirmação específica. Instrução Galego 7665235688. QF014 oito pregões Q0/Q1/Q2/Q3 líquidos recalculados: R$73,44/88,48/85,13/88,66, com mesmos fills; nenhum novo backtest ou promoção.
+
+
+## QF016 — regressão RF de markout econômico
+- `scripts/qf016_cost_aware_rf.py` commit e9ac0a48b78b660ffaf946930f2fe1fa4f9ccf38, testes commit 27cc26b9055e040a2008aac20c2e611f8e895581. Reutiliza inventário QF008 22 datas, 9 WIN/22 WDO, 5 sessões iniciais. Features QF008 extended, RF regressor 100/prof4/folha30, mini/pareado mesma coorte, markout VWAP segundo k+11 a k+21, assinado menos WIN0,51/WDO2,40 e 2 ticks ida/volta assumidos. Janelas não sobrepostas reservadas antes de observar endpoint. Flat/todos/constante, cortes fixos >0 e >1 tick previstos, sensibilidade adicional 1 tick e WIN custo1. Markout proxy não fills nem PnL de execução, sem holdout independente ou promoção. Código e testes publicados, execução pendente. Missão Galego 7665258968. QF014 e QF015 preservados.
