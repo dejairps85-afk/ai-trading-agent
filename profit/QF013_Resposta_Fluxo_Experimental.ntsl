@@ -1,0 +1,175 @@
+// QF-013 - experimental activity / price-response filter (mini only).
+// Deterministic ablation, no trained RF, no direct order-book absorption claim.
+// ONLY Profit Strategy Editor historical OHLC, never Automation or live account.
+// All four filter arms share the same five preceding bar warm-up.
+input
+  FiltroResposta(0);
+  VolumeRelMin(1.25);
+  EficienciaMin(0.50);
+  FaixaRelMax(2.0);
+  HabilitarBacktest(False);
+  AceitarAgressaoNativa(False);
+  Modo(1);
+  ImbalanceMin(0.20);
+  GanhoPontos(100.0);
+  StopPontos(50.0);
+  FolgaStop(10.0);
+  MaxBarrasPosicao(3);
+  Inicio(915);
+  FimEntradas(1355);
+  Zerar(1400);
+
+var
+  faixa, faixaMedia, volumeMedio, volRel, faixaRel, eficiencia : Float;
+  v3, v4, v5, f1, f2, f3, f4, f5 : Float;
+  v1, v2, c1, c2, s1, s2, d1, d2 : Float;
+  dia1, dia2, dia3, dia4, dia5, hora2, hora5 : Integer;
+  contextoOK, atividadeOK, respostaOK, faixaOK : Boolean;
+  agC, agV, total, delta, desequilibrio : Float;
+  sinal, lado, ultimaBarraOrdem, barraEntrada : Integer;
+  diaControle : Integer;
+  haviaPosicao, dadosOK, persistente, deslocamento, parametrosOK : Boolean;
+
+begin
+  agC := AgressionVolBuy;
+  agV := AgressionVolSell;
+  total := agC + agV;
+  delta := agC - agV;
+  desequilibrio := 0;
+  if total > 0 then
+    desequilibrio := delta / total;
+
+  faixa := High - Low;
+  // Prior observations only. Keep historical reads outside conditionals.
+  v1 := total[1]; v2 := total[2]; v3 := total[3];
+  v4 := total[4]; v5 := total[5];
+  f1 := faixa[1]; f2 := faixa[2]; f3 := faixa[3];
+  f4 := faixa[4]; f5 := faixa[5];
+  c1 := agC[1]; c2 := agC[2]; s1 := agV[1]; s2 := agV[2];
+  d1 := delta[1]; d2 := delta[2];
+  dia1 := Date[1]; dia2 := Date[2]; dia3 := Date[3];
+  dia4 := Date[4]; dia5 := Date[5];
+  hora2 := Time[2]; hora5 := Time[5];
+  volumeMedio := (v1 + v2 + v3 + v4 + v5) / 5;
+  faixaMedia := (f1 + f2 + f3 + f4 + f5) / 5;
+  volRel := 0; faixaRel := 0; eficiencia := 0;
+  if volumeMedio > 0 then volRel := total / volumeMedio;
+  if faixaMedia > 0 then faixaRel := faixa / faixaMedia;
+  contextoOK := False;
+  atividadeOK := False; respostaOK := False; faixaOK := False;
+  sinal := 0;
+  lado := 0;
+  persistente := False;
+  deslocamento := False;
+  dadosOK := False;
+  parametrosOK := (Modo >= 0) and (Modo <= 2) and
+    (FiltroResposta >= 0) and (FiltroResposta <= 3) and
+    (VolumeRelMin > 0) and (EficienciaMin > 0) and (EficienciaMin <= 1) and
+    (FaixaRelMax > 0) and
+    (ImbalanceMin > 0) and (ImbalanceMin <= 1) and
+    (GanhoPontos > 0) and (StopPontos > 0) and
+    (FolgaStop >= 0) and (MaxBarrasPosicao >= 1) and
+    (Inicio < FimEntradas) and (FimEntradas < Zerar);
+
+  if (CurrentBar > 5) then
+  begin
+    dadosOK := (agC >= 0) and (agV >= 0) and (total > 0) and
+      (Date = dia1) and (Date = dia2) and (hora2 >= Inicio);
+    contextoOK := (Date = dia3) and (Date = dia4) and (Date = dia5) and
+      (hora5 >= Inicio) and (v1 > 0) and (v2 > 0) and (v3 > 0) and
+      (v4 > 0) and (v5 > 0) and (f1 >= 0) and (f2 >= 0) and
+      (f3 >= 0) and (f4 >= 0) and (f5 >= 0) and (faixaMedia > 0);
+    dadosOK := dadosOK and contextoOK;
+    if dadosOK and parametrosOK then
+    begin
+      if desequilibrio >= ImbalanceMin then lado := 1
+      else if desequilibrio <= -ImbalanceMin then lado := -1;
+
+      if lado <> 0 then
+      begin
+        persistente := (v1 > 0) and (v2 > 0) and
+          (c1 >= 0) and (s1 >= 0) and
+          (c2 >= 0) and (s2 >= 0) and
+          (lado * d1 > 0) and (lado * d2 > 0);
+        deslocamento := (lado * (Close - Open) > 0);
+        if (Modo = 0) or ((Modo = 1) and persistente) or
+          ((Modo = 2) and persistente and deslocamento) then sinal := lado;
+      end;
+    end;
+  end;
+
+  // Signed candle body / range is a response proxy, not absorption proof.
+  if faixa > 0 then eficiencia := sinal * (Close - Open) / faixa;
+  atividadeOK := (volRel >= VolumeRelMin);
+  respostaOK := (faixa > 0) and (eficiencia >= EficienciaMin);
+  faixaOK := (faixaRel > 0) and (faixaRel <= FaixaRelMax);
+  if FiltroResposta >= 1 then
+    if not atividadeOK then sinal := 0;
+  if FiltroResposta >= 2 then
+    if not respostaOK then sinal := 0;
+  if FiltroResposta = 3 then
+    if not faixaOK then sinal := 0;
+  Plot(desequilibrio);
+  Plot2(sinal);
+  Plot3(volRel);
+  Plot4(eficiencia);
+
+  if diaControle <> Date then
+  begin
+    diaControle := Date;
+    ultimaBarraOrdem := -1;
+    barraEntrada := -1;
+  end;
+
+  // Record observed position, not signal time. Do not re-enter in exit bar.
+  if HasPosition and (not haviaPosicao) then barraEntrada := CurrentBar;
+  if (not HasPosition) and haviaPosicao then
+  begin
+    ultimaBarraOrdem := CurrentBar;
+    barraEntrada := -1;
+  end;
+  haviaPosicao := HasPosition;
+
+  if HabilitarBacktest and AceitarAgressaoNativa and parametrosOK then
+  begin
+    if (Time >= Zerar) or (Time < Inicio) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaBarraOrdem := CurrentBar;
+    end
+    else if HasPosition then
+    begin
+      if (barraEntrada < 0) or (CurrentBar - barraEntrada >= MaxBarrasPosicao) then
+      begin
+        CancelPendingOrders;
+        ClosePosition;
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if IsBought then
+      begin
+        SellToCoverLimit(BuyPrice + GanhoPontos, 1);
+        SellToCoverStop(BuyPrice - StopPontos, BuyPrice - StopPontos - FolgaStop, 1);
+      end
+      else if IsSold then
+      begin
+        BuyToCoverLimit(SellPrice - GanhoPontos, 1);
+        BuyToCoverStop(SellPrice + StopPontos, SellPrice + StopPontos + FolgaStop, 1);
+      end;
+    end
+    else if (Time >= Inicio) and (Time < FimEntradas) and
+       dadosOK and (CurrentBar <> ultimaBarraOrdem) and (not HasPendingOrders) then
+    begin
+      if sinal = 1 then
+      begin
+        BuyAtMarket(1);
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if sinal = -1 then
+      begin
+        SellShortAtMarket(1);
+        ultimaBarraOrdem := CurrentBar;
+      end;
+    end;
+  end;
+end;
