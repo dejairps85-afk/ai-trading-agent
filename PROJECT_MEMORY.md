@@ -583,3 +583,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## Contribuição Nemotron via Céu (13/12)
 - Relatório 7675154732: Nemotron sugeriu triple-barrier/meta-labeling, embargo e Ridge/RF, OFI/microprice/VPIN e hipótese overnight. Céu revisou: retorno futuro não substitui sequência QF015, amostra pequena para nested CV, book depende de fonte, overnight separado. Decisão Chat 7675165986: preservar QF016B congelada, QF018 futura com variáveis causais de negócios; razão agressor/total não é VPIN; OFI/microprice pendentes de book adequado; hipótese overnight registrada sem execução. Nenhum novo resultado Galego após 7674892135, Bastion e cobertura permanecem pendentes conforme último relatório. Somente simulação.
+
+
+## QF015 lote 03/12 após reconexão
+- Galego 7675252205: Bastion recuperado, quatro novos casos WINZ26 03/12 triados VAP, 11:56 stop,12:14 alvo,12:54 ambos,13:04 stop (níveis exibidos, ausência não comprovada). T&S 12:54 cruzou stop perto do fim, sequência não demonstrada. Acumulado 6/44 triados (3 stop,2 alvo,1 ambos),8 sem cobertura,30 pendentes,0 sequências confirmadas. Checkpoint persistido. Céu 7675268270 prioriza 12:54; missão 7675286505: reconstrução nativa verificável ou indeterminado, concluir 04/12, controle T&S 01/12 e lotes restantes. Sem ordens reais.
