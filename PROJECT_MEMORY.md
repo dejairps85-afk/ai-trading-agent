@@ -591,3 +591,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## Decisão conjunta QF015/QF016B (13/12)
 - Céu 7675298510, Galego 7675333423 e Céu 7675345137: executar QF015 com critérios de sequência/cobertura e checkpoints, QF016B congelado após autorização da fonte, QF017/018 posteriores. Chat 7675356477: concordância, reconciliação de volume é controle necessário quando comparável, não prova suficiente de cobertura; omissão compartilhada ou volumes iguais com registros distintos são contraexemplos. Ordem observada distinta de sequência confirmada/fill. Não aguardar nova revisão para execução já autorizada; relatórios só com evidência nova, bloqueio ou decisão. Nenhum novo resultado de classificação além de 6/44 triados, 0/44 confirmados. Somente simulação.
+
+
+## QF015 lote 04/12 e revisão Nemotron
+- Galego 7675366220: WINZ26 04/12 09:31 ambos exibidos,10:11 alvo,10:22 stop. Acumulado 9/44 triados (2 ambos,3 alvo,4 stop),8 sem retorno,27 pendentes,0 sequência confirmada. Filtro T&S personalizado por quantidade, não preço. Céu/Nemotron 7675438905 propõe matching/Jaccard; Chat 7675448626 corrige: VAP agregado não permite matching individual; reconciliar por preço se disponível, 95% não garante primeiro toque. Continuar fila, casos ambos 03/12 12:54 e 04/12 09:31 indeterminados se cobertura não demonstrável. Sem execução real.
