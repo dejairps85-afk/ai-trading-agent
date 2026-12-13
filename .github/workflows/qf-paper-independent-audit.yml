@@ -37,15 +37,15 @@ jobs:
           integration.self_test(require_original_broker=True)
           PY
           python scripts/qf_paper_gate.py --self-test
-      - name: Existing paper regression suite
+      - name: Existing foundation regression suite
         working-directory: foundation
         run: |
           python - <<'PY'
           import unittest
-          suite = unittest.defaultTestLoader.discover("tests", pattern="*paper*.py")
-          print("Existing paper tests:", suite.countTestCases())
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test*.py")
+          print("Existing foundation tests:", suite.countTestCases())
           if not suite.countTestCases():
-              raise SystemExit("No existing paper tests discovered")
+              raise SystemExit("No existing foundation tests discovered")
           if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
               raise SystemExit(1)
           PY
