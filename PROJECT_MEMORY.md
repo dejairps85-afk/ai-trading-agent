@@ -563,3 +563,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF014 B3 e revisão Céu 13/12
 - Galego 7674333690: WINV26 06–09/10, Q0/Q1/Q2/Q3 17/17/14/14 ops, bruto −32/−32/−30/−30, líquido R$0,51 −40,67/−40,67/−37,14/−37,14, mesma barra14/14/11/11. Controles repetidos, Q0=Q1 e Q2=Q3, hashes iguais reportados. WINV26 B1/B2/B3 18 pregões 118/108/86/79 ops, −256,18/−203,08/−106,86/−88,29. Total aritmético dos 49 pregões reportados, sujeito a manifesto sem sobreposição: 350/326/266/247 ops, −623,50/−574,26/−320,66/−328,97. Não somar DD/PF. Céu 7674278644 recomenda congelar filtros, priorizar QF015 real, regimes causais, critérios pré-registrados. Auditoria/missão 7674346658. QF015 original somente QF013, QF014 variante explícita necessária; não alterar originais. Dados brutos não auditados independentemente. Nenhuma promoção, somente simulação.
+
+
+## QF015 primeira checagem real (13/12)
+- Galego 7674465067: seis exports QF013 F3 M1, 01–04/07–10/11 dez. WIN 20/28/10 ops=58, mesma barra15/19/7=41; WDO43/33/8=84, mesma barra1/2/0=3. Total142/44, horários exibidos em minuto, sem segundos não-zero. Uma consulta Times & Sales WINZ26 09/12 11:37 venda, preço negociou 2 ticks além stop nominal, saída simulada 1 tick além; não prova primeiro toque, ativação ou fill. 0/44 classificados. Bloqueio: autorização para análise local e cobertura dos CSVs não confirmadas; não executou auditor. Próximo: fonte B3/fornecedor com termos verificados ou consulta manual nativa permitida, preservar limites. Missão 7674485595. Sem ordens reais.
