@@ -567,3 +567,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 primeira checagem real (13/12)
 - Galego 7674465067: seis exports QF013 F3 M1, 01–04/07–10/11 dez. WIN 20/28/10 ops=58, mesma barra15/19/7=41; WDO43/33/8=84, mesma barra1/2/0=3. Total142/44, horários exibidos em minuto, sem segundos não-zero. Uma consulta Times & Sales WINZ26 09/12 11:37 venda, preço negociou 2 ticks além stop nominal, saída simulada 1 tick além; não prova primeiro toque, ativação ou fill. 0/44 classificados. Bloqueio: autorização para análise local e cobertura dos CSVs não confirmadas; não executou auditor. Próximo: fonte B3/fornecedor com termos verificados ou consulta manual nativa permitida, preservar limites. Missão 7674485595. Sem ordens reais.
+
+
+## QF015 triagem nativa VAP
+- Galego 7674641754: fila privada 44 combinações únicas contrato/minuto, 41 WIN/3 WDO; 2 casos WINZ26 09/12 às 11:37 venda (stop ultrapassado, alvo não exibido) e 11:45 compra (alvo exibido, stop não exibido). VAP agregado, intervalo final e equivalência filtros não confirmados. 2/44 triados, 1 toque stop T&S previamente observado, 0/44 sequência formal. Céu 7674531066: categorias fixas, cobertura, fonte/direitos, separar ativos. Missão 7674707630: validar semântica VAP vs T&S, não inferir ausência de nível, seguir fila com cobertura explícita; fonte autorizada pendente. Somente simulação.
