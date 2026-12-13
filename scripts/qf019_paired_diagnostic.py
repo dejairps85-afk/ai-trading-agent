@@ -28,13 +28,13 @@ def _summarize(rows):
             "selective_edge":(ma-mr) if acc and rej else None}
 
 def paired(opportunities, stress_ticks=1):
-    if stress_ticks not in (0,1,2) or isinstance(stress_ticks,bool): raise ValueError("stress 0/1/2")
+    if type(stress_ticks) is not int or stress_ticks not in (0,1,2): raise ValueError("stress 0/1/2")
     rows=[]; insufficient=[]; seen=set()
     for o in opportunities:
         asset=o.get("asset")
         if asset not in SPEC: raise ValueError(f"ativo explícito WIN/WDO obrigatório: {asset!r}")
-        if o.get("side") not in (-1,1) or isinstance(o.get("side"),bool): raise ValueError("side inteiro ±1")
-        if o.get("horizon") not in (1,3,5): raise ValueError("horizon 1/3/5 obrigatório")
+        if type(o.get("side")) is not int or o.get("side") not in (-1,1): raise ValueError("side inteiro ±1")
+        if type(o.get("horizon")) is not int or o.get("horizon") not in (1,3,5): raise ValueError("horizon 1/3/5 obrigatório")
         if not isinstance(o.get("accepted"), bool): raise ValueError("accepted booleano")
         oid=o.get("id")
         if oid in (None,""): raise ValueError("id obrigatório")
