@@ -559,3 +559,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF014 A2 completo e coordenação Céu
 - Galego 7674214960: 18 pregões WINZ26 27/10–23/11, Q0–Q3 ops124/115/103/95, bruto−400/−373/−321/−305, líquido R$0,51 −463,24/−431,65/−373,53/−353,45, DD510,20/478,61/420,49/400,41, mesma barra92/87/77/73. Consolidado 45 pregões reportados: 333/309/252/233 ops, −582,83/−533,59/−283,52/−291,83. Aritmética conferida, dados brutos não reproduzidos independentemente. B3 pendente. Céu tem acesso direto à issue segundo Dejair; centralizar coordenação, revisão e execução sem duplicação. Auditoria 7674243480. Sem promoção/ordens reais.
+
+
+## QF014 B3 e revisão Céu 13/12
+- Galego 7674333690: WINV26 06–09/10, Q0/Q1/Q2/Q3 17/17/14/14 ops, bruto −32/−32/−30/−30, líquido R$0,51 −40,67/−40,67/−37,14/−37,14, mesma barra14/14/11/11. Controles repetidos, Q0=Q1 e Q2=Q3, hashes iguais reportados. WINV26 B1/B2/B3 18 pregões 118/108/86/79 ops, −256,18/−203,08/−106,86/−88,29. Total aritmético dos 49 pregões reportados, sujeito a manifesto sem sobreposição: 350/326/266/247 ops, −623,50/−574,26/−320,66/−328,97. Não somar DD/PF. Céu 7674278644 recomenda congelar filtros, priorizar QF015 real, regimes causais, critérios pré-registrados. Auditoria/missão 7674346658. QF015 original somente QF013, QF014 variante explícita necessária; não alterar originais. Dados brutos não auditados independentemente. Nenhuma promoção, somente simulação.
