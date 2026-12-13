@@ -1,0 +1,51 @@
+name: QF paper independent audit
+on:
+  push:
+    branches: [audit/qf-paper-gate-ci]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: de296bb31a1f4b459744d50feb80297d667014dd
+          path: foundation
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify pinned source and run integration
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+          QF_REQUIRE_ORIGINAL_BROKER: '1'
+        run: |
+          git -C foundation rev-parse HEAD
+          python - <<'PY'
+          import pathlib, inspect
+          import qf_paper_integration as integration
+          source = pathlib.Path(inspect.getfile(integration.PaperBroker)).resolve()
+          expected = pathlib.Path("foundation/futures_lab/paper.py").resolve()
+          print("BROKER_SOURCE:", integration.BROKER_SOURCE, source)
+          if integration.BROKER_SOURCE != "futures_lab.paper" or source != expected:
+              raise SystemExit("Incorrect original broker source")
+          integration.self_test(require_original_broker=True)
+          PY
+          python scripts/qf_paper_gate.py --self-test
+      - name: Existing paper regression suite
+        working-directory: foundation
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests", pattern="*paper*.py")
+          print("Existing paper tests:", suite.countTestCases())
+          if not suite.countTestCases():
+              raise SystemExit("No existing paper tests discovered")
+          if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+              raise SystemExit(1)
+          PY
