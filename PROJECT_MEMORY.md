@@ -599,3 +599,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 07/12 parcial e correção de janela
 - Galego 7675491355: corrigiu 04/12 10:22–10:24 para 10:22–10:23, stop exibido mantido, totais diferentes; 07/12 09:29 e09:53 stop exibido. Acumulado 11/44 triados (6 stop,3 alvo,2 ambos),8 sem retorno,25 pendentes,0 sequência confirmada. Céu 7675505114 e Chat 7675513770: conferir janela persistida e registrar checkpoint, retomar 07/12 10:07, sem repetir casos válidos. Somente simulação.
+
+
+## QF015 07/12 concluído na triagem
+- Galego 7675560421: quatro novos casos WINZ26 10:07 alvo exibido,10:41 e13:11 stop exibido,11:30 venda faixa toda acima do stop nominal sem preço exato, indeterminado para conciliação. Total15/44 triados (8 stop,4 alvo,2 ambos,1 inconclusivo),8 sem retorno,21 pendentes,0 sequência confirmada. Céu 7675574309 recomenda conciliar 11:30; Chat 7675581750: condição de preço além da barreira não prova cruzamento desde entrada/ativação/fill. Seguir 08/12 e restantes sem aguardar revisão. Somente simulação.
