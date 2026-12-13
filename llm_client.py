@@ -1,6 +1,10 @@
 """
 llm_client.py - FINAL CORRIGIDO
 Compativel com llm.py antigo e novo
+
+Provedor opcional NVIDIA Nemotron: com LLM_PROVIDER=nemotron, as chamadas
+vao para nemotron_client.py (analise/pesquisa/simulacao; ver docs/nemotron.md).
+Sem essa variavel, o comportamento continua exatamente o anterior.
 """
 import os
 import time
@@ -27,6 +31,11 @@ def _get_config():
 
 def call_llama(prompt: str, system: str = "Voce e um assistente.", temperature: float = 0.3, use_cache: bool = True, max_tokens: int = 500):
     """Funcao principal - usada pelo llm.py"""
+    if os.getenv("LLM_PROVIDER", "").strip().lower() == "nemotron":
+        from nemotron_client import safe_chat
+        return safe_chat(prompt, system=system, temperature=temperature,
+                         max_tokens=max_tokens)
+
     try:
         from openai import OpenAI
     except ImportError:
