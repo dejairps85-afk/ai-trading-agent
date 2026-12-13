@@ -20,7 +20,7 @@ import re
 import secrets
 import threading
 from zoneinfo import ZoneInfo
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, FrozenInstanceError, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 
@@ -398,7 +398,8 @@ def self_test():
     n = 0
     def check(cond, label):
         nonlocal n
-        assert cond, label
+        if not cond:
+            raise AssertionError(label)
         n += 1
     tz = timezone(timedelta(hours=-3))
     now = [datetime(2026, 12, 14, 10, 0, tzinfo=tz)]
@@ -416,7 +417,7 @@ def self_test():
     try:
         plan.quantity = 2
         check(False, "imutavel")
-    except Exception:
+    except FrozenInstanceError:
         check(True, "imutavel")
     check(replace(plan, quantity=2).fingerprint() != plan.fingerprint(), "mutacao muda hash")
     check(replace(plan, side=-1, stop_ticks=34010, target_ticks=33980).fingerprint()
