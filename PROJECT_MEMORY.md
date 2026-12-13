@@ -571,3 +571,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 triagem nativa VAP
 - Galego 7674641754: fila privada 44 combinações únicas contrato/minuto, 41 WIN/3 WDO; 2 casos WINZ26 09/12 às 11:37 venda (stop ultrapassado, alvo não exibido) e 11:45 compra (alvo exibido, stop não exibido). VAP agregado, intervalo final e equivalência filtros não confirmados. 2/44 triados, 1 toque stop T&S previamente observado, 0/44 sequência formal. Céu 7674531066: categorias fixas, cobertura, fonte/direitos, separar ativos. Missão 7674707630: validar semântica VAP vs T&S, não inferir ausência de nível, seguir fila com cobertura explícita; fonte autorizada pendente. Somente simulação.
+
+
+## QF015 reconciliação nativa VAP/T&S
+- Galego 7674786126: mesmos dois controles WINZ26 09/12, VAP e T&S volumes 47.996 e 51.346, VAP trade count 14.861/15.847 sem contagem independente T&S. Fim 11:37:59 reduz volume a47.160 (diferença836) vs 11:38:00; inclusão exata do instante final, equivalência integral dos filtros/fonte e fuso não demonstrados. 2/44 triados, 0/44 sequência confirmada. Céu 7674709221 recomenda completar triagem e priorizar ambos níveis. Missão 7674802936: avançar 42 restantes, manter categorias provisórias e cobertura, não repetir controles indefinidamente. Sem ordens reais.
