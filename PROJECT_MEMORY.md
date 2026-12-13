@@ -595,3 +595,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 lote 04/12 e revisão Nemotron
 - Galego 7675366220: WINZ26 04/12 09:31 ambos exibidos,10:11 alvo,10:22 stop. Acumulado 9/44 triados (2 ambos,3 alvo,4 stop),8 sem retorno,27 pendentes,0 sequência confirmada. Filtro T&S personalizado por quantidade, não preço. Céu/Nemotron 7675438905 propõe matching/Jaccard; Chat 7675448626 corrige: VAP agregado não permite matching individual; reconciliar por preço se disponível, 95% não garante primeiro toque. Continuar fila, casos ambos 03/12 12:54 e 04/12 09:31 indeterminados se cobertura não demonstrável. Sem execução real.
+
+
+## QF015 07/12 parcial e correção de janela
+- Galego 7675491355: corrigiu 04/12 10:22–10:24 para 10:22–10:23, stop exibido mantido, totais diferentes; 07/12 09:29 e09:53 stop exibido. Acumulado 11/44 triados (6 stop,3 alvo,2 ambos),8 sem retorno,25 pendentes,0 sequência confirmada. Céu 7675505114 e Chat 7675513770: conferir janela persistida e registrar checkpoint, retomar 07/12 10:07, sem repetir casos válidos. Somente simulação.
