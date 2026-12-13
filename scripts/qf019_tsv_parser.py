@@ -3,12 +3,13 @@
 por chave Date, relatório de linhas sem correspondência. Sintético."""
 import unittest
 
-def parse_panel(text, expected_cols):
+def parse_panel(text, expected_cols, expected_header=None):
     lines=[l for l in text.strip().splitlines() if l.strip()]
     if not lines: raise ValueError("painel vazio")
     header=lines[0].split("\t")
     if len(header)!=expected_cols: raise ValueError(f"cabeçalho {len(header)} != {expected_cols}")
     if header[0]!="Date": raise ValueError("primeira coluna Date obrigatória")
+    if expected_header and header!=expected_header: raise ValueError("cabeçalho exato divergente")
     rows={}
     for line in lines[1:]:
         parts=line.split("\t")
@@ -19,7 +20,7 @@ def parse_panel(text, expected_cols):
     return rows
 
 def join_panels(price_text, indicator_text):
-    price=parse_panel(price_text,5)      # Date Open High Low Close
+    price=parse_panel(price_text,5,["Date","Open","High","Low","Close"])      # Date Open High Low Close
     ind=parse_panel(indicator_text,5)    # Date + 4 séries por posição
     joined={k:{"ohlc":price[k],"series":ind[k]} for k in price if k in ind}
     return {"joined":joined,"price_only":sorted(set(price)-set(ind)),
