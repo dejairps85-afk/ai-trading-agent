@@ -12,23 +12,23 @@ def to_opportunities(rows, horizon=1):
     for r in rows:
         t=datetime.fromisoformat(r["timestamp"])
         if t.utcoffset() is None: raise ValueError("timestamp com fuso explícito")
-        key=(r["asset"],t)
+        key=(r["asset"],r.get("contract"),t)
         if key in seen: raise ValueError("timestamp duplicado")
         seen.add(key); by[key]=r
         if r["base_signal"] not in (-1,0,1) or type(r["base_signal"]) is not int: raise ValueError("sinal inválido")
-        if r["filtered_signal"] not in (0,r["base_signal"]): raise ValueError("filtro só rejeita")
+        if type(r["filtered_signal"]) is not int or r["filtered_signal"] not in (0,r["base_signal"]): raise ValueError("filtro só rejeita")
     ops=[]
     for r in rows:
         if r["base_signal"]==0: continue
         t=datetime.fromisoformat(r["timestamp"])
         need=[t+k*MIN for k in range(1,horizon+2)]
-        covered = r.get("eligible") is True and all((r["asset"],x) in by and x.date()==t.date() for x in need)
+        covered = r.get("eligible") is True and 915 <= t.hour*100+t.minute < 1355 and all((r["asset"],r.get("contract"),x) in by and x.date()==t.date() for x in need) and need[-1].hour*100+need[-1].minute <= 1400
         ops.append({"id":f"{r['asset']}-{r['timestamp']}-{horizon}m","asset":r["asset"],
             "session":str(t.date()),"side":r["base_signal"],
             "accepted":r["filtered_signal"]==r["base_signal"],"horizon":horizon,
             "coverage_ok":covered,
-            "entry":by[(r["asset"],need[0])]["open"] if covered else None,
-            "exit":by[(r["asset"],need[-1])]["open"] if covered else None})
+            "entry":by[(r["asset"],r.get("contract"),need[0])]["open"] if covered else None,
+            "exit":by[(r["asset"],r.get("contract"),need[-1])]["open"] if covered else None})
     return ops
 
 class Tests(unittest.TestCase):
