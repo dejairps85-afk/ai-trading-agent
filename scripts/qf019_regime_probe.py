@@ -24,6 +24,23 @@ class Bar:
     close: float
 
 
+def trend_gate(adx):
+    """None means unavailable; exactly 22 fails the strict threshold."""
+    return None if adx is None else adx > LIMIT
+
+
+def regime_at_m1_close(readings, *, decision_close):
+    """Map an independently confirmed M1 CLOSE, never its opening stamp.
+
+    readings is keyed by M5 close for the same contract/session. A missing
+    latest bucket never falls back to an older one. Entry must be later.
+    """
+    if getattr(decision_close.tzinfo, "key", None) != ZONE.key or decision_close.second or decision_close.microsecond:
+        raise ValueError("Require a verified minute close in America/Sao_Paulo")
+    bucket_close = decision_close.replace(minute=decision_close.minute // 5 * 5)
+    return readings.get(bucket_close, (None, None))
+
+
 def closed_regimes(bars, *, asof):
     """Yield (M5 close time, ADX or None, pass or None) for completed buckets.
 
@@ -100,7 +117,7 @@ def closed_regimes(bars, *, asof):
                 else:
                     adx = (adx*(PERIOD-1)+dx)/PERIOD
         prev_m5 = (hi, lo, close)
-        yield end, adx, adx > LIMIT if adx is not None else None
+        yield end, adx, trend_gate(adx)
 
 
 def self_test():
@@ -153,6 +170,50 @@ def self_test():
         def test_no_next_session(self):
             with self.assertRaises(ValueError):
                 read(rows+[replace(rows[0],start=start+timedelta(days=1))])
+
+        def test_exact_cutoff(self):
+            from math import nextafter
+            self.assertIsNone(trend_gate(None))
+            self.assertIs(trend_gate(nextafter(22,0)),False)
+            self.assertIs(trend_gate(22.0),False)
+            self.assertIs(trend_gate(nextafter(22,100)),True)
+
+        def test_m1_close_mapping(self):
+            sample = {start+140*ONE:(25.0,True),start+145*ONE:(15.0,False)}
+            self.assertEqual(regime_at_m1_close(sample,decision_close=start+139*ONE),(None,None))
+            self.assertEqual(regime_at_m1_close(sample,decision_close=start+144*ONE),(25.0,True))
+            self.assertEqual(regime_at_m1_close(sample,decision_close=start+145*ONE),(15.0,False))
+            self.assertEqual(regime_at_m1_close(sample,decision_close=start+150*ONE),(None,None))
+
+        def test_decimal_batch_reference_mixed_series(self):
+            # Independent batch reference: closed-form weights, no rolling state.
+            from decimal import Decimal as D, localcontext
+            closes = [100 + (i%11)*2 + (i//11)*7 + (i%3)*3 for i in range(57)]
+            ranges = [(x+2+i%4,x-3-i%5) for i,x in enumerate(closes)]
+            sample = [Bar(start+(i*5+j)*ONE,x,hi,lo,x)
+                      for i,(x,(hi,lo)) in enumerate(zip(closes,ranges)) for j in range(5)]
+            pos, neg = [], []
+            for (a,b),(c,d) in zip(ranges,ranges[1:]):
+                rise, drop = c-a,b-d
+                pos.append(D(rise if rise>0 and rise>drop else 0))
+                neg.append(D(drop if drop>0 and drop>rise else 0))
+            with localcontext() as ctx:
+                ctx.prec = 60
+                ratio = D(13)/14
+                def smooth(xs, n):
+                    return (sum(xs[:14],D(0))*ratio**(n-14)
+                            +sum((xs[k]*ratio**(n-1-k) for k in range(14,n)),D(0)))
+                dx = []
+                for n in range(14,len(pos)+1):
+                    p,q = smooth(pos,n),smooth(neg,n)
+                    dx.append(100*abs(p-q)/(p+q) if p+q else D(0))
+                expected = [float(smooth(dx,n)/14) for n in range(14,len(dx)+1)]
+            actual = [adx for _,adx,_ in read(sample) if adx is not None]
+            self.assertEqual(len(expected),30)
+            self.assertEqual(len(actual),len(expected))
+            error = max(abs(a-b) for a,b in zip(actual,expected))
+            print(f"Mixed series: {len(actual)} values; max abs error={error:.3g}")
+            self.assertLess(error,1e-10)
 
     return unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromTestCase(Synthetic)
