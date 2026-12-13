@@ -41,8 +41,12 @@ Regras da integracao (somente simulacao, sem ordens reais):
   idempotencia nem autorizacao).
 - DataEvidence so vale emitida por esta instancia do IngestionVerifier
   (token opaco registrado por identidade); construir/copiar nao vale.
-- roll_session e monotonica: sessao nova estritamente maior que a
-  atual; voltar/repetir nao zera contadores diarios de novo.
+- roll_session: new_session precisa ser a data America/Sao_Paulo do
+  relogio e estritamente maior que a atual; data arbitraria/futura
+  nao fecha nada nem zera contadores. Entrada bloqueada com posicao
+  aberta de sessao anterior. Ledger de fills e autoritativo (saldo/
+  realizado derivados dele); transacao registra commit/abort em
+  tx_log append-only fora do rollback.
 - CI com broker original: --require-original-broker falha se cair no
   espelho local; se o pacote futures_lab existe no checkout, erro de
   import dele propaga em vez de mascarar com o espelho.
@@ -233,6 +237,7 @@ class IntegratedPaperBroker:
         self._lock = threading.Lock()
         self._auto_seq = 0
         self._last_now = None
+        self.tx_log = []  # commit/abort append-only, fora do rollback
         # broker existente com limites derivados da politica (preservados).
         # fee/slippage do broker comecam zerados: quem cobra custo e o
         # ledger (custo do plano) e slippage ja vai no preco do fill.
@@ -251,6 +256,16 @@ class IntegratedPaperBroker:
         self._session_floor = None  # maior sessao ja vista (roll monotonico)
 
     # -- utilidades -----------------------------------------------------
+    @property
+    def realized_pnl_brl(self):
+        # ledger autoritativo: realizado derivado dos fills de saida
+        return sum((f.net_brl for f in self.fills if f.kind == "exit"),
+                   Decimal("0"))
+
+    @realized_pnl_brl.setter
+    def realized_pnl_brl(self, value):
+        self._realized_cache = Decimal(value)  # compat snapshot; nao autoritativo
+
     @property
     def balance_brl(self):
         return self.initial_cash + self.realized_pnl_brl
@@ -297,11 +312,15 @@ class IntegratedPaperBroker:
         snap = self._snapshot()
         try:
             result = fn()
-        except Exception:
+        except Exception as exc:
             self._restore(snap)
+            self.tx_log.append({"kind": "abort", "reason": type(exc).__name__})
             raise
         if not result[0]:
             self._restore(snap)
+            self.tx_log.append({"kind": "abort", "reason": str(result[1])})
+        else:
+            self.tx_log.append({"kind": "commit", "reason": str(result[1])})
         return result
 
     def _reconcile(self):
@@ -364,6 +383,10 @@ class IntegratedPaperBroker:
             return False, "ingestao_ausente"
         if not self.ingestion.verify(evidence):
             return False, "evidencia_nao_emitida"
+        today_sp = now.astimezone(SP_TZ).date().isoformat()
+        if any(p["quantity_open"] > 0 and p["session"] != today_sp
+               for p in self._positions.values()):
+            return False, "posicao_sessao_anterior_aberta"
         if self._session_floor is not None and plan.session < self._session_floor:
             return False, "sessao_anterior_ao_roll"
         for p in self._positions.values():
@@ -523,7 +546,9 @@ class IntegratedPaperBroker:
         contadores de novo. So avanca (e zera) se tudo fechou.
         """
         with self._lock:
-            self._now()
+            now = self._now()
+            if new_session != now.astimezone(SP_TZ).date().isoformat():
+                return [(None, False, "roll_session_data_divergente_sao_paulo")]
             try:
                 datetime.strptime(new_session, "%Y-%m-%d")
             except (ValueError, TypeError):
@@ -572,7 +597,7 @@ class IntegratedPaperBroker:
                 "broker_pending_realized_brl": format(
                     (self.balance_brl - Decimal(str(self.broker.cash))).normalize(),
                     "f"),
-                "reconciled": self._reconcile()[0]}
+                "tx_log": list(self.tx_log), "reconciled": self._reconcile()[0]}
 
 
 def _make(now, **kw):
@@ -691,6 +716,7 @@ class IntegrationTest(unittest.TestCase):
     def test_transicao_sessao(self):
         ok, pid = self.broker.enter(self.plan(), self.evidence, "fill-e1")
         self.assertTrue(ok, pid)
+        self.now[0] = datetime(2026, 12, 15, 9, 0, tzinfo=self.tz)
         res = self.broker.roll_session("2026-12-15", {"WINZ26": 34005})
         self.assertTrue(res[0][1])
         self.assertEqual(self.broker.open_positions(), {})
@@ -704,6 +730,7 @@ class IntegrationTest(unittest.TestCase):
                      data_timestamp=ev.data_timestamp)
         ok, pid = self.broker.enter(plan, ev, "fill-en")
         self.assertTrue(ok, pid)
+        self.now[0] = datetime(2026, 12, 16, 9, 0, tzinfo=self.tz)
         res = self.broker.roll_session("2026-12-16", {})
         self.assertFalse(res[0][1])
         self.assertNotEqual(self.broker.open_positions(), {})
@@ -786,8 +813,12 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(self.broker.roll_session("2026-12-14", {"WINZ26": 34005}),
                          [(None, False, "roll_session_nao_monotonica")])
         self.assertEqual(self.broker.roll_session("2026-12-13", {"WINZ26": 34005}),
-                         [(None, False, "roll_session_nao_monotonica")])
+                         [(None, False, "roll_session_data_divergente_sao_paulo")])
+        self.assertEqual(self.broker.roll_session("2026-12-20", {"WINZ26": 34005}),
+                         [(None, False, "roll_session_data_divergente_sao_paulo")])
+        self.assertEqual(self.broker.gate.trades_today, 1)  # sem reset
         self.assertNotEqual(self.broker.open_positions(), {})
+        self.now[0] = datetime(2026, 12, 15, 9, 0, tzinfo=self.tz)
         res = self.broker.roll_session("2026-12-15", {"WINZ26": 34005})
         self.assertTrue(res[0][1])
         self.assertEqual(self.broker.gate.trades_today, 0)
@@ -796,6 +827,53 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(self.broker.roll_session("2026-12-15", {}),
                          [(None, False, "roll_session_nao_monotonica")])
         self.assertEqual(self.broker.gate.trades_today, 3)
+
+    def test_entrada_bloqueada_posicao_sessao_anterior_e_tx_log(self):
+        ok, pid = self.broker.enter(self.plan(), self.evidence, "fill-e1")
+        self.assertTrue(ok, pid)
+        self.now[0] = datetime(2026, 12, 15, 10, 0, tzinfo=self.tz)
+        ev = self.ingestion.ingest(b"s5", "profit-export", self.now[0], "uso")
+        plan = _plan(self.now[0], idempotency_key="kn2", decision_id="dn2",
+                     contract="WING27", session="2026-12-15",
+                     data_hash=ev.data_hash, data_timestamp=ev.data_timestamp)
+        self.assertEqual(self.broker.enter(plan, ev, "fill-e2"),
+                         (False, "posicao_sessao_anterior_aberta"))
+        kinds = [e["kind"] for e in self.broker.tx_log]
+        self.assertEqual(kinds, ["commit", "abort"])  # rollback log fora do restore
+        res = self.broker.roll_session("2026-12-15", {"WINZ26": 34005})
+        self.assertTrue(res[0][1])
+        ok, pid2 = self.broker.enter(plan, ev, "fill-e2")
+        self.assertTrue(ok, pid2)
+        # ledger autoritativo: saldo derivado dos fills
+        self.assertEqual(self.broker.balance_brl,
+                         self.broker.initial_cash + sum(
+                             f.net_brl for f in self.broker.fills if f.kind == "exit"))
+
+    def test_slippage_win_wdo_long_short(self):
+        cases = [
+            # asset, contract, side, entry, stop, target, cost, exit_fill, pnl
+            ("WIN", "WINZ26", 1, 34000, 33990, 34020, Decimal("1"), 34011, Decimal("9")),
+            ("WIN", "WINZ26", -1, 34000, 34010, 33980, Decimal("1"), 33989, Decimal("9")),
+            ("WDO", "WDOF27", 1, 10000, 9990, 10020, Decimal("2.40"), 10011, Decimal("47.60")),
+            ("WDO", "WDOF27", -1, 10000, 10010, 9980, Decimal("2.40"), 9989, Decimal("47.60")),
+        ]
+        for i, (asset, contract, side, entry, stop, target, cost, exit_fill, pnl) in enumerate(cases):
+            broker = IntegratedPaperBroker(
+                clock=lambda: self.now[0],
+                approved_configs={"qf019-frozen": Policy().version},
+                ingestion=self.ingestion)
+            plan = self.plan(asset=asset, contract=contract, side=side,
+                             entry_ref_ticks=entry, stop_ticks=stop,
+                             target_ticks=target, cost_brl=cost,
+                             idempotency_key=f"ks{i}", decision_id=f"ds{i}")
+            ok, pid = broker.enter(plan, self.evidence, f"fe{i}")
+            self.assertTrue(ok, pid)
+            # slippage adverso na entrada: long +1, short -1
+            self.assertEqual(broker.fills[-1].price_ticks, entry + side)
+            ok, got = broker.exit(pid, f"fx{i}", exit_fill)
+            self.assertEqual((ok, got), (True, pnl), (asset, side))
+            self.assertTrue(broker.status()["reconciled"])
+
 
     def test_regressao_broker_existente_e_gate(self):
         # bloqueios antigos do broker preservados

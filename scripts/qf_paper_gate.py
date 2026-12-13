@@ -112,9 +112,9 @@ class TradePlan:
 
     @property
     def risk_brl(self):
-        """Risco planejado ate o stop + custo + slippage (nao e perda maxima garantida)."""
+        """Risco ate stop + custo + slippage nas 2 pernas (entrada e saida)."""
         tick_brl = TICKS[self.asset][1]
-        ticks = abs(self.entry_ref_ticks - self.stop_ticks) + self.slippage_ticks
+        ticks = abs(self.entry_ref_ticks - self.stop_ticks) + 2 * self.slippage_ticks  # entrada+saida
         return (Decimal(ticks) * tick_brl + self.cost_brl) * self.quantity
 
     def canonical(self):
@@ -476,7 +476,10 @@ def self_test():
     wdo = _plan(now[0], idempotency_key="k12", asset="WDO", contract="WDOF27",
                 entry_ref_ticks=10000, stop_ticks=9990, target_ticks=10020,
                 cost_brl=Decimal("2.40"))
-    check(wdo.risk_brl == Decimal("57.40"), "risco WDO BRL")
+    check(wdo.risk_brl == Decimal("62.40"), "risco WDO BRL 2x slippage")
+    check(_plan(now[0]).risk_brl == Decimal("13"), "risco WIN long 2x slippage")
+    check(short.risk_brl == Decimal("13"), "risco WIN short 2x slippage")
+    check(replace(wdo, side=-1, stop_ticks=10010, target_ticks=9980).risk_brl == Decimal("62.40"), "risco WDO short 2x slippage")
     check(_plan(now[0], stop_ticks=34010).validate(), "stop long invalido")
     check(_plan(now[0].replace(tzinfo=None)).validate(), "sem fuso invalido")
 
