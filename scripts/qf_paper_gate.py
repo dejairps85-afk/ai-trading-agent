@@ -16,14 +16,17 @@ Camada exclusivamente paper/simulacao, sem ordens reais e sem codigo externo:
 import argparse
 import hashlib
 import json
+import secrets
 import threading
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 
 # tick: (pontos por tick, BRL por tick por contrato)
 TICKS = {"WIN": (Decimal("5"), Decimal("1")), "WDO": (Decimal("0.5"), Decimal("5"))}
-GATE_VERSION = "qf-paper-gate-v1"
+GATE_VERSION = "qf-paper-gate-v2"
+SP_TZ = ZoneInfo("America/Sao_Paulo")
 
 
 def _aware(dt):
@@ -73,6 +76,8 @@ class TradePlan:
                 errs.append("tempo_maximo_invalido")
             if self.slippage_ticks < 0:
                 errs.append("slippage_invalido")
+            if min(self.entry_ref_ticks, self.stop_ticks, self.target_ticks) <= 0:
+                errs.append("ticks_nao_positivos")
         if not _aware(self.created_at) or not _aware(self.valid_until):
             errs.append("timestamp_sem_fuso")
         elif self.valid_until <= self.created_at:
@@ -81,7 +86,7 @@ class TradePlan:
             datetime.strptime(self.session, "%Y-%m-%d")
         except (ValueError, TypeError):
             errs.append("sessao_invalida")
-        if not isinstance(self.cost_brl, Decimal) or not self.cost_brl.is_finite() or self.cost_brl < 0:
+        if not isinstance(self.cost_brl, Decimal) or not self.cost_brl.is_finite() or self.cost_brl <= 0:
             errs.append("custo_invalido")
         if not (isinstance(self.data_hash, str) and len(self.data_hash) == 64
                 and all(c in "0123456789abcdef" for c in self.data_hash)):
@@ -130,106 +135,202 @@ class Verdict:
     gate_version: str = GATE_VERSION
 
 
+@dataclass(frozen=True)
+class Policy:
+    version: str = "qf-policy-v1"
+    max_daily_loss_brl: Decimal = Decimal("300")
+    max_open_risk_brl: Decimal = Decimal("300")
+    max_trades_per_session: int = 10
+    max_quantity: int = 1
+    entry_start: time = time(9, 15)
+    entry_end: time = time(13, 55)
+    max_data_age_seconds: int = 120
+    verdict_ttl_seconds: int = 60
+    def validate(self):
+        errs=[]
+        if not self.version: errs.append("policy_version_ausente")
+        for n in ("max_daily_loss_brl","max_open_risk_brl"):
+            v=getattr(self,n)
+            if not isinstance(v,Decimal) or not v.is_finite() or v<=0: errs.append(n+"_invalido")
+        for n in ("max_trades_per_session","max_quantity","max_data_age_seconds","verdict_ttl_seconds"):
+            v=getattr(self,n)
+            if type(v) is not int or v<=0: errs.append(n+"_invalido")
+        if not isinstance(self.entry_start,time) or not isinstance(self.entry_end,time) or self.entry_start>=self.entry_end:
+            errs.append("janela_invalida")
+        return errs
+
+@dataclass(frozen=True)
+class Authorization:
+    """Opaca: so vale se emitida e registrada por esta instancia do gate."""
+    token: str
+    fingerprint: str
+    idempotency_key: str
+    session: str
+    policy_version: str
+    issued_at: datetime
+    expires_at: datetime
+
 class PaperGate:
-    def __init__(self, clock=None, max_daily_loss_brl=Decimal("300"),
-                 max_open_risk_brl=Decimal("300"), max_trades_per_session=10,
-                 max_quantity=1, entry_start=time(9, 15), entry_end=time(13, 55),
-                 max_data_age_seconds=120, verdict_ttl_seconds=60):
-        self.clock = clock or (lambda: datetime.now(timezone.utc))
-        self.max_daily_loss_brl = max_daily_loss_brl
-        self.max_open_risk_brl = max_open_risk_brl
-        self.max_trades_per_session = max_trades_per_session
-        self.max_quantity = max_quantity
-        self.entry_start, self.entry_end = entry_start, entry_end
-        self.max_data_age_seconds = max_data_age_seconds
-        self.verdict_ttl_seconds = verdict_ttl_seconds
+    def __init__(self, clock=None, policy=None, **kw):
+        # compat: kwargs antigos viram Policy versionada
+        if policy is None:
+            policy = Policy(**kw) if kw else Policy()
+        elif kw:
+            raise ValueError("policy_e_kwargs_conflitantes")
+        errs = policy.validate()
+        if errs:
+            raise ValueError(",".join(errs))
+        self.policy = policy
+        for n in ("max_daily_loss_brl","max_open_risk_brl","max_trades_per_session",
+                  "max_quantity","entry_start","entry_end","max_data_age_seconds",
+                  "verdict_ttl_seconds"):
+            setattr(self, n, getattr(policy, n))
+        self.clock = clock or (lambda: datetime.now(SP_TZ))
         self.realized_pnl_brl = Decimal("0")
-        self.open_risk_brl = Decimal("0")
         self.trades_today = 0
         self._seen_keys = set()
-        self._consumed = set()
+        self._authorizations = {}   # token -> registro emitido (opaco)
+        self._positions = {}        # position_id -> ledger
         self._lock = threading.Lock()
-        self.events = []       # log append-only em memoria (ancora externa pendente)
+        self.events = []
 
-    def _log(self, kind, verdict):
+    @property
+    def open_risk_brl(self):
+        return sum((pos["risk_brl"] for pos in self._positions.values()
+                    if pos["status"] == "open"), Decimal("0"))
+
+    @open_risk_brl.setter
+    def open_risk_brl(self, value):
+        # compat de testes antigos: posicao sintetica de ledger
+        v = Decimal(value)
+        if v == 0:
+            self._positions.pop("__legacy__", None)
+        else:
+            self._positions["__legacy__"] = {"status":"open","risk_brl":v,
+                "plan":None,"pnl_brl":None,"session":None}
+
+    def _log(self, kind, fingerprint, key, reasons=()):
         prev = self.events[-1]["hash"] if self.events else "0" * 64
-        payload = {"kind": kind, "status": verdict.status,
-                   "fingerprint": verdict.fingerprint,
-                   "idempotency_key": verdict.idempotency_key,
-                   "reasons": list(verdict.reasons), "prev": prev}
+        payload = {"kind": kind, "fingerprint": fingerprint,
+                   "idempotency_key": key, "reasons": list(reasons),
+                   "policy_version": self.policy.version, "prev": prev}
         payload["hash"] = hashlib.sha256(json.dumps(
             payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.events.append(payload)
 
+    def _reasons(self, plan, data_timestamp, now, check_idempotency=True):
+        reasons = list(plan.validate()) if plan is not None else ["plano_ausente"]
+        if plan is None or reasons:
+            return reasons
+        now_sp = now.astimezone(SP_TZ)
+        if check_idempotency and plan.idempotency_key in self._seen_keys:
+            reasons.append("idempotencia_duplicada")
+        if plan.session != now_sp.date().isoformat():
+            reasons.append("sessao_divergente_sao_paulo")
+        if plan.created_at.astimezone(SP_TZ).date().isoformat() != plan.session:
+            reasons.append("criacao_fora_da_sessao")
+        if now >= plan.valid_until:
+            reasons.append("plano_expirado")
+        if data_timestamp is None or not _aware(data_timestamp):
+            reasons.append("dados_ausentes")
+        elif (now - data_timestamp).total_seconds() > self.max_data_age_seconds \
+                or data_timestamp > now:
+            reasons.append("dados_velhos_ou_futuros")
+        if not (self.entry_start <= now_sp.time() <= self.entry_end):
+            reasons.append("fora_da_janela_de_entrada")
+        if plan.quantity > self.max_quantity:
+            reasons.append("quantidade_acima_do_limite")
+        if self.trades_today >= self.max_trades_per_session:
+            reasons.append("limite_de_trades")
+        if -self.realized_pnl_brl + self.open_risk_brl + plan.risk_brl \
+                > self.max_daily_loss_brl:
+            reasons.append("perda_diaria_mais_risco_aberto")
+        if self.open_risk_brl + plan.risk_brl > self.max_open_risk_brl:
+            reasons.append("risco_aberto_acima_do_limite")
+        return reasons
+
     def evaluate(self, plan, data_timestamp=None):
-        """Veredito PASS/BLOCK vinculado ao fingerprint; nao consome."""
+        """PASS emite Authorization opaca registrada; BLOCK nao emite."""
         now = self.clock()
+        if not _aware(now):
+            raise ValueError("relogio_sem_fuso")
         with self._lock:
-            reasons = list(plan.validate()) if plan is not None else ["plano_ausente"]
-            if plan is not None and not reasons:
-                if plan.idempotency_key in self._seen_keys:
-                    reasons.append("idempotencia_duplicada")
-                if now >= plan.valid_until:
-                    reasons.append("plano_expirado")
-                if data_timestamp is None or not _aware(data_timestamp):
-                    reasons.append("dados_ausentes")
-                elif (now - data_timestamp).total_seconds() > self.max_data_age_seconds \
-                        or data_timestamp > now:
-                    reasons.append("dados_velhos_ou_futuros")
-                if not (self.entry_start <= now.time() <= self.entry_end):
-                    reasons.append("fora_da_janela_de_entrada")
-                if plan.quantity > self.max_quantity:
-                    reasons.append("quantidade_acima_do_limite")
-                if self.trades_today >= self.max_trades_per_session:
-                    reasons.append("limite_de_trades")
-                # perda diaria: realizado negativo + risco aberto contam juntos
-                if -self.realized_pnl_brl + self.open_risk_brl + plan.risk_brl \
-                        > self.max_daily_loss_brl:
-                    reasons.append("perda_diaria_mais_risco_aberto")
-                if self.open_risk_brl + plan.risk_brl > self.max_open_risk_brl:
-                    reasons.append("risco_aberto_acima_do_limite")
+            reasons = self._reasons(plan, data_timestamp, now)
             fp = plan.fingerprint() if plan is not None and not plan.validate() else ""
-            verdict = Verdict(
-                status="BLOCK" if reasons else "PASS", reasons=tuple(reasons),
-                fingerprint=fp,
+            expires = min(plan.valid_until, now + timedelta(seconds=self.verdict_ttl_seconds)) \
+                if plan is not None and _aware(plan.valid_until) else now
+            verdict = Verdict(status="BLOCK" if reasons else "PASS",
+                reasons=tuple(reasons), fingerprint=fp,
                 idempotency_key=plan.idempotency_key if plan else "",
-                issued_at=now,
-                expires_at=min(plan.valid_until, now + timedelta(seconds=self.verdict_ttl_seconds))
-                if plan is not None and _aware(plan.valid_until) else now)
+                issued_at=now, expires_at=expires)
             if plan is not None:
                 self._seen_keys.add(plan.idempotency_key)
-            self._log("verdict", verdict)
-            return verdict
+            auth = None
+            if not reasons:
+                auth = Authorization(token=secrets.token_hex(32), fingerprint=fp,
+                    idempotency_key=plan.idempotency_key, session=plan.session,
+                    policy_version=self.policy.version, issued_at=now, expires_at=expires)
+                self._authorizations[auth.token] = {
+                    "auth": auth, "plan": plan, "data_timestamp": data_timestamp,
+                    "consumed": False}
+            self._log("verdict", fp, verdict.idempotency_key, reasons)
+            return verdict, auth
 
-    def consume(self, verdict, plan):
-        """Consumo unico: so PASS, fingerprint exato, dentro da validade."""
+    def consume(self, authorization, plan, data_timestamp=None):
+        """Revalida tudo atomicamente (TOCTOU) sob o mesmo lock do consumo."""
         now = self.clock()
+        if not _aware(now):
+            return False, "relogio_sem_fuso"
         with self._lock:
-            if verdict.status != "PASS":
-                return False, "veredito_block"
-            if plan is None or verdict.fingerprint != plan.fingerprint() \
-                    or verdict.idempotency_key != plan.idempotency_key:
-                return False, "fingerprint_divergente"
-            if verdict.fingerprint in self._consumed:
+            if not isinstance(authorization, Authorization):
+                return False, "autorizacao_nao_opaca"
+            rec = self._authorizations.get(authorization.token)
+            if rec is None or rec["auth"] is not authorization:
+                return False, "autorizacao_nao_emitida"
+            if rec["consumed"]:
                 return False, "aprovacao_ja_consumida"
-            if now >= verdict.expires_at or now >= plan.valid_until:
+            if plan is None or authorization.fingerprint != plan.fingerprint() \
+                    or authorization.idempotency_key != plan.idempotency_key \
+                    or rec["plan"] != plan:
+                return False, "fingerprint_divergente"
+            if authorization.policy_version != self.policy.version:
+                return False, "policy_divergente"
+            if now >= authorization.expires_at:
                 return False, "aprovacao_expirada"
-            self._consumed.add(verdict.fingerprint)
+            # revalidacao completa no instante do consumo; idempotencia ja vista
+            reasons = self._reasons(plan, data_timestamp if data_timestamp is not None
+                                    else rec["data_timestamp"], now,
+                                    check_idempotency=False)
+            if reasons:
+                return False, reasons[0]
+            rec["consumed"] = True
             self.trades_today += 1
-            self.open_risk_brl += plan.risk_brl
-            self._log("consumed", verdict)
+            pid = plan.idempotency_key
+            self._positions[pid] = {"status":"open","risk_brl":plan.risk_brl,
+                "plan":plan,"pnl_brl":None,"session":plan.session}
+            self._log("consumed", authorization.fingerprint, pid)
             return True, "ok"
 
     def can_exit(self, plan=None):
-        """Saida/reducao de exposicao: sempre permitida no paper."""
         return True
 
-    def close_position(self, plan, realized_pnl_brl):
+    def close_position(self, position_id, realized_pnl_brl):
+        """Ledger: fechamento idempotente, PnL Decimal finito obrigatorio."""
+        pid = position_id.idempotency_key if isinstance(position_id, TradePlan) else position_id
         with self._lock:
-            self.open_risk_brl = max(Decimal("0"), self.open_risk_brl - plan.risk_brl)
-            self.realized_pnl_brl += Decimal(realized_pnl_brl)
-            return True
-
+            pos = self._positions.get(pid)
+            if pos is None:
+                return False, "posicao_desconhecida"
+            if pos["status"] == "closed":
+                return True, "ja_fechada"
+            if not isinstance(realized_pnl_brl, Decimal) \
+                    or not realized_pnl_brl.is_finite():
+                return False, "pnl_invalido"
+            pos["status"] = "closed"
+            pos["pnl_brl"] = realized_pnl_brl
+            self.realized_pnl_brl += realized_pnl_brl
+            self._log("closed", pos["plan"].fingerprint() if pos["plan"] else "", pid)
+            return True, "ok"
 
 def _plan(now, **kw):
     base = dict(asset="WIN", contract="WINZ26", side=1, quantity=1,
@@ -255,10 +356,10 @@ def self_test():
 
     gate = PaperGate(clock=clock)
     plan = _plan(now[0])
-    v = gate.evaluate(plan, data_timestamp=now[0])
+    v, v_auth = gate.evaluate(plan, data_timestamp=now[0])
     check(v.status == "PASS" and v.fingerprint == plan.fingerprint(), "pass+fingerprint")
-    check(gate.consume(v, plan) == (True, "ok"), "consumo")
-    check(gate.consume(v, plan)[0] is False, "replay de aprovacao bloqueado")
+    check(gate.consume(v_auth, plan) == (True, "ok"), "consumo")
+    check(gate.consume(v_auth, plan)[0] is False, "replay de aprovacao bloqueado")
     check(gate.trades_today == 1 and gate.open_risk_brl == plan.risk_brl, "risco aberto")
 
     # mutacao: plano imutavel e fingerprint muda com qualquer campo
@@ -272,55 +373,55 @@ def self_test():
           != plan.fingerprint(), "lado muda hash")
 
     # duplicacao de idempotencia e veredito vinculado a outro plano
-    v2 = gate.evaluate(_plan(now[0]), data_timestamp=now[0])
+    v2, v2_auth = gate.evaluate(_plan(now[0]), data_timestamp=now[0])
     check(v2.status == "BLOCK" and "idempotencia_duplicada" in v2.reasons, "duplicado")
     g2 = PaperGate(clock=clock)
-    va = g2.evaluate(_plan(now[0], idempotency_key="ka"), data_timestamp=now[0])
-    check(g2.consume(va, _plan(now[0], idempotency_key="kb", decision_id="d2"))[0] is False,
+    va, va_auth = g2.evaluate(_plan(now[0], idempotency_key="ka"), data_timestamp=now[0])
+    check(g2.consume(va_auth, _plan(now[0], idempotency_key="kb", decision_id="d2"))[0] is False,
           "fingerprint divergente")
 
     # expiracao de plano e de veredito (relogio injetavel)
     g3 = PaperGate(clock=clock)
     p3 = _plan(now[0], idempotency_key="k3")
-    v3 = g3.evaluate(p3, data_timestamp=now[0])
+    v3, v3_auth = g3.evaluate(p3, data_timestamp=now[0])
     now[0] += timedelta(seconds=61)
-    check(g3.consume(v3, p3) == (False, "aprovacao_expirada"), "veredito expirado")
+    check(g3.consume(v3_auth, p3) == (False, "aprovacao_expirada"), "veredito expirado")
     now[0] += timedelta(minutes=10)
     check("plano_expirado" in g3.evaluate(
         _plan(now[0] - timedelta(minutes=20), idempotency_key="k3b",
               valid_until=now[0] - timedelta(minutes=1)),
-        data_timestamp=now[0]).reasons, "plano expirado")
+        data_timestamp=now[0])[0].reasons, "plano expirado")
     now[0] = datetime(2026, 12, 14, 10, 0, tzinfo=tz)
 
     # dados ausentes/velhos, janela, quantidade, trades, perda diaria, risco aberto
     g4 = PaperGate(clock=clock, max_trades_per_session=1)
-    check("dados_ausentes" in g4.evaluate(_plan(now[0], idempotency_key="k4")).reasons, "sem dados")
+    check("dados_ausentes" in g4.evaluate(_plan(now[0], idempotency_key="k4"))[0].reasons, "sem dados")
     check("dados_velhos_ou_futuros" in g4.evaluate(
         _plan(now[0], idempotency_key="k5"),
-        data_timestamp=now[0] - timedelta(minutes=10)).reasons, "dados velhos")
+        data_timestamp=now[0] - timedelta(minutes=10))[0].reasons, "dados velhos")
     now[0] = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
     check("fora_da_janela_de_entrada" in g4.evaluate(
-        _plan(now[0], idempotency_key="k6"), data_timestamp=now[0]).reasons, "janela")
+        _plan(now[0], idempotency_key="k6"), data_timestamp=now[0])[0].reasons, "janela")
     now[0] = datetime(2026, 12, 14, 10, 0, tzinfo=tz)
     check("quantidade_acima_do_limite" in g4.evaluate(
-        _plan(now[0], idempotency_key="k7", quantity=2), data_timestamp=now[0]).reasons, "qty")
+        _plan(now[0], idempotency_key="k7", quantity=2), data_timestamp=now[0])[0].reasons, "qty")
     g4.trades_today = 1
     check("limite_de_trades" in g4.evaluate(
-        _plan(now[0], idempotency_key="k8"), data_timestamp=now[0]).reasons, "trades")
+        _plan(now[0], idempotency_key="k8"), data_timestamp=now[0])[0].reasons, "trades")
     g5 = PaperGate(clock=clock)
     g5.realized_pnl_brl = Decimal("-295")
     check("perda_diaria_mais_risco_aberto" in g5.evaluate(
-        _plan(now[0], idempotency_key="k9"), data_timestamp=now[0]).reasons, "perda diaria")
+        _plan(now[0], idempotency_key="k9"), data_timestamp=now[0])[0].reasons, "perda diaria")
     g6 = PaperGate(clock=clock)
     g6.open_risk_brl = Decimal("295")
     check("risco_aberto_acima_do_limite" in g6.evaluate(
-        _plan(now[0], idempotency_key="k10"), data_timestamp=now[0]).reasons, "risco aberto")
+        _plan(now[0], idempotency_key="k10"), data_timestamp=now[0])[0].reasons, "risco aberto")
 
     # short valido, WDO, stop/alvo invertidos, sem fuso
     g7 = PaperGate(clock=clock)
     short = _plan(now[0], idempotency_key="k11", side=-1,
                   stop_ticks=34010, target_ticks=33980)
-    check(g7.evaluate(short, data_timestamp=now[0]).status == "PASS", "short pass")
+    check(g7.evaluate(short, data_timestamp=now[0])[0].status == "PASS", "short pass")
     wdo = _plan(now[0], idempotency_key="k12", asset="WDO", contract="WDOF27",
                 entry_ref_ticks=10000, stop_ticks=9990, target_ticks=10020,
                 cost_brl=Decimal("2.40"))
@@ -330,21 +431,76 @@ def self_test():
 
     # saida sempre permitida mesmo com gate bloqueando entrada; fechar libera risco
     check(g5.can_exit(plan) is True, "saida sempre permitida")
-    gate.close_position(plan, Decimal("-12"))
+    check(gate.close_position(plan, Decimal("-12")) == (True, "ok"), "close ok")
     check(gate.open_risk_brl == 0 and gate.realized_pnl_brl == Decimal("-12"), "fechar libera")
 
     # concorrencia: consumo simultaneo do mesmo veredito, um so vence
     g8 = PaperGate(clock=clock)
     p8 = _plan(now[0], idempotency_key="k13")
-    v8 = g8.evaluate(p8, data_timestamp=now[0])
+    v8, v8_auth = g8.evaluate(p8, data_timestamp=now[0])
     results = []
-    threads = [threading.Thread(target=lambda: results.append(g8.consume(v8, p8)[0]))
+    threads = [threading.Thread(target=lambda: results.append(g8.consume(v8_auth, p8)[0]))
                for _ in range(8)]
     [t.start() for t in threads]; [t.join() for t in threads]
     check(results.count(True) == 1, "concorrencia consumo unico")
     check(len(g8.events) >= 2 and g8.events[-1]["prev"] == g8.events[-2]["hash"],
           "cadeia de eventos encadeada")
+# --- contraexemplos auditoria 7681251552 ---
+    # autorizacao forjada/copiada nao emitida; Verdict PASS solto nao consome
+    gf = PaperGate(clock=clock)
+    pf = _plan(now[0], idempotency_key="kf")
+    vf, af = gf.evaluate(pf, data_timestamp=now[0])
+    forged = Authorization(token="f"*64, fingerprint=pf.fingerprint(),
+        idempotency_key="kf", session=pf.session, policy_version=gf.policy.version,
+        issued_at=now[0], expires_at=now[0]+timedelta(minutes=1))
+    check(gf.consume(forged, pf) == (False, "autorizacao_nao_emitida"), "forjada")
+    check(gf.consume(vf, pf)[0] is False, "verdict solto nao consome")
+    copied = Authorization(token=af.token, fingerprint=af.fingerprint,
+        idempotency_key=af.idempotency_key, session=af.session,
+        policy_version=af.policy_version, issued_at=af.issued_at, expires_at=af.expires_at)
+    check(gf.consume(copied, pf) == (False, "autorizacao_nao_emitida"), "copia nao emitida")
+    # TOCTOU: estado muda entre evaluate e consume -> revalida e nao consome
+    gf.realized_pnl_brl = Decimal("-295")
+    check(gf.consume(af, pf)[0] is False, "toctou perda diaria")
+    gf.realized_pnl_brl = Decimal("0")
+    check(gf.consume(af, pf, data_timestamp=now[0]-timedelta(minutes=10))[0] is False,
+          "toctou dados velhos")
+    check(gf.consume(af, pf) == (True, "ok"), "toctou nao queimou autorizacao")
+    # ledger: close idempotente, PnL nao finito/tipo errado, desconhecida
+    check(gf.close_position("kf", Decimal("NaN")) == (False, "pnl_invalido"), "pnl nan")
+    check(gf.close_position("kf", Decimal("Infinity"))[0] is False, "pnl inf")
+    check(gf.close_position("kf", -12.0)[0] is False, "pnl float")
+    check(gf.close_position("kf", Decimal("-12")) == (True, "ok"), "close ledger")
+    check(gf.close_position("kf", Decimal("-12")) == (True, "ja_fechada"), "close idempotente")
+    check(gf.realized_pnl_brl == Decimal("-12") and gf.open_risk_brl == 0, "ledger sem dupla contagem")
+    check(gf.close_position("nada", Decimal("1"))[0] is False, "posicao desconhecida")
+    # fuso America/Sao_Paulo: relogio UTC 13:00 = 10:00 SP dentro da janela
+    now_utc = [datetime(2026, 12, 14, 13, 0, tzinfo=timezone.utc)]
+    gu = PaperGate(clock=lambda: now_utc[0])
+    pu = _plan(now_utc[0], idempotency_key="ku")
+    check(gu.evaluate(pu, data_timestamp=now_utc[0])[0].status == "PASS", "janela em SP")
+    now_utc[0] = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)  # 08:00 SP
+    check("fora_da_janela_de_entrada" in gu.evaluate(
+        _plan(now_utc[0], idempotency_key="ku2"), data_timestamp=now_utc[0])[0].reasons,
+        "fora janela SP")
+    now_utc[0] = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)  # 14/12 22:00 SP
+    check("sessao_divergente_sao_paulo" in gu.evaluate(
+        _plan(now_utc[0], idempotency_key="ku3", session="2026-12-15"),
+        data_timestamp=now_utc[0])[0].reasons, "sessao SP nao UTC")
+    # politica versionada e validada; custo>0; ticks positivos
+    check(Policy().version and not Policy().validate(), "policy versionada")
+    for bad in (Policy(version=""), Policy(max_daily_loss_brl=Decimal("0")),
+                Policy(max_quantity=0), Policy(entry_start=time(14,0), entry_end=time(9,0))):
+        try:
+            PaperGate(clock=clock, policy=bad); check(False, "policy invalida")
+        except ValueError:
+            check(True, "policy invalida")
+    check("custo_invalido" in _plan(now[0], cost_brl=Decimal("0")).validate(), "custo zero")
+    check("custo_invalido" in _plan(now[0], cost_brl=Decimal("-1")).validate(), "custo negativo")
+    check("ticks_nao_positivos" in _plan(now[0], entry_ref_ticks=0, stop_ticks=-10,
+          target_ticks=10).validate(), "ticks nao positivos")
     return n
+
 
 
 if __name__ == "__main__":
