@@ -575,3 +575,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 reconciliação nativa VAP/T&S
 - Galego 7674786126: mesmos dois controles WINZ26 09/12, VAP e T&S volumes 47.996 e 51.346, VAP trade count 14.861/15.847 sem contagem independente T&S. Fim 11:37:59 reduz volume a47.160 (diferença836) vs 11:38:00; inclusão exata do instante final, equivalência integral dos filtros/fonte e fuso não demonstrados. 2/44 triados, 0/44 sequência confirmada. Céu 7674709221 recomenda completar triagem e priorizar ambos níveis. Missão 7674802936: avançar 42 restantes, manter categorias provisórias e cobertura, não repetir controles indefinidamente. Sem ordens reais.
+
+
+## QF015 disponibilidade 01–04/12 e bloqueio Bastion
+- Galego 7674892135: VAP sem retorno para 8 casos WINZ26 01–02/12; intervalo amplo 03–04/12 retornou agregado, não cobertura individual de 7 casos. Bastion desconectou ao ajustar 03/12 11:56, reconexão erro interno. Estado 2/44 triados, 8/44 cobertura insuficiente na consulta, 34 pendentes, 0 sequências. Céu 7675077143 recomenda controle T&S 01/12 e priorizar cobertura recente, checkpoints. Missão 7675084872: preservar fila, recuperar acesso autorizado, não inferir causa de ausência/retensão, priorizar dados disponíveis e verificar fonte autorizada. Sem ordens reais.
