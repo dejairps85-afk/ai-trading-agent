@@ -1,39 +1,58 @@
 #!/usr/bin/env python3
-"""Adaptador de ingestão QF019 (Céu): linhas exportadas (timestamp, asset,
-open, base_signal, filtered_signal) -> oportunidades do diagnóstico pareado.
-Sintético enquanto fonte pendente; zero habilitado != falta de cobertura."""
-from decimal import Decimal as D
+"""Adaptador de ingestão QF019 (Céu) v2: valida minutos consecutivos por
+ativo/sessão, timestamps únicos, entrada t+1, saída t+1+h, elegibilidade
+explícita. Lacuna/virada = sem cobertura, nunca abertura de outro ativo."""
+from datetime import datetime, timedelta
 import unittest
+MIN=timedelta(minutes=1)
 
 def to_opportunities(rows, horizon=1):
-    # rows ordenadas por timestamp; entrada próxima abertura, saída horizon depois
+    if type(horizon) is not int or horizon not in (1,3,5): raise ValueError("horizon 1/3/5")
+    seen=set(); by={}
+    for r in rows:
+        t=datetime.fromisoformat(r["timestamp"])
+        if t.utcoffset() is None: raise ValueError("timestamp com fuso explícito")
+        key=(r["asset"],t)
+        if key in seen: raise ValueError("timestamp duplicado")
+        seen.add(key); by[key]=r
+        if r["base_signal"] not in (-1,0,1) or type(r["base_signal"]) is not int: raise ValueError("sinal inválido")
+        if r["filtered_signal"] not in (0,r["base_signal"]): raise ValueError("filtro só rejeita")
     ops=[]
-    for i,r in enumerate(rows):
+    for r in rows:
         if r["base_signal"]==0: continue
-        entry_idx, exit_idx = i+1, i+1+horizon
-        covered = exit_idx < len(rows)
+        t=datetime.fromisoformat(r["timestamp"])
+        need=[t+k*MIN for k in range(1,horizon+2)]
+        covered = r.get("eligible") is True and all((r["asset"],x) in by and x.date()==t.date() for x in need)
         ops.append({"id":f"{r['asset']}-{r['timestamp']}-{horizon}m","asset":r["asset"],
-                    "session":str(r["timestamp"])[:10],"side":r["base_signal"],
-                    "accepted": r["filtered_signal"]==r["base_signal"],
-                    "horizon":horizon,"coverage_ok":covered,
-                    "entry": rows[entry_idx]["open"] if covered else None,
-                    "exit": rows[exit_idx]["open"] if covered else None})
+            "session":str(t.date()),"side":r["base_signal"],
+            "accepted":r["filtered_signal"]==r["base_signal"],"horizon":horizon,
+            "coverage_ok":covered,
+            "entry":by[(r["asset"],need[0])]["open"] if covered else None,
+            "exit":by[(r["asset"],need[-1])]["open"] if covered else None})
     return ops
 
 class Tests(unittest.TestCase):
     def rows(self):
         return [{"timestamp":f"2026-12-11T12:{48+i:02d}:00-03:00","asset":"WIN",
-                 "open":str(100000+5*i),"base_signal":b,"filtered_signal":f}
+                 "open":str(100000+5*i),"base_signal":b,"filtered_signal":f,"eligible":True}
                 for i,(b,f) in enumerate([(0,0),(1,0),(-1,-1),(0,0),(1,1)])]
-    def test_zero_skipped_rejected_kept(self):
-        ops=to_opportunities(self.rows())
-        self.assertEqual(len(ops),3); self.assertFalse(ops[0]["accepted"]); self.assertTrue(ops[1]["accepted"])
-    def test_next_open_entry(self):
-        ops=to_opportunities(self.rows())
-        self.assertEqual(ops[0]["entry"],"100010")  # abertura do minuto seguinte
-    def test_missing_exit_not_covered(self):
-        ops=to_opportunities(self.rows(),horizon=5)
-        self.assertTrue(all(not o["coverage_ok"] for o in ops))
+    def test_basic(self):
+        ops=to_opportunities(self.rows()); self.assertEqual(len(ops),3); self.assertEqual(ops[0]["entry"],"100010")
+    def test_gap_not_covered(self):
+        rows=self.rows(); del rows[2]
+        self.assertFalse(to_opportunities(rows)[0]["coverage_ok"])
+    def test_interleaved_asset(self):
+        rows=self.rows()+[{"timestamp":"2026-12-11T12:50:00-03:00","asset":"WDO","open":"5000",
+                           "base_signal":0,"filtered_signal":0,"eligible":True}]
+        self.assertEqual(to_opportunities(rows)[0]["entry"],"100010")
+    def test_duplicate_rejected(self):
+        with self.assertRaises(ValueError): to_opportunities(self.rows()+[self.rows()[0]])
+    def test_not_eligible(self):
+        rows=self.rows(); rows[1]["eligible"]=False
+        self.assertFalse(to_opportunities(rows)[0]["coverage_ok"])
+    def test_invalid_signal(self):
+        rows=self.rows(); rows[1]["base_signal"]=2
+        with self.assertRaises(ValueError): to_opportunities(rows)
 
 if __name__=="__main__":
     raise SystemExit(0 if unittest.main(argv=["x"],verbosity=2,exit=False).result.wasSuccessful() else 1)
