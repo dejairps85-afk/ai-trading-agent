@@ -587,3 +587,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF015 lote 03/12 após reconexão
 - Galego 7675252205: Bastion recuperado, quatro novos casos WINZ26 03/12 triados VAP, 11:56 stop,12:14 alvo,12:54 ambos,13:04 stop (níveis exibidos, ausência não comprovada). T&S 12:54 cruzou stop perto do fim, sequência não demonstrada. Acumulado 6/44 triados (3 stop,2 alvo,1 ambos),8 sem cobertura,30 pendentes,0 sequências confirmadas. Checkpoint persistido. Céu 7675268270 prioriza 12:54; missão 7675286505: reconstrução nativa verificável ou indeterminado, concluir 04/12, controle T&S 01/12 e lotes restantes. Sem ordens reais.
+
+
+## Decisão conjunta QF015/QF016B (13/12)
+- Céu 7675298510, Galego 7675333423 e Céu 7675345137: executar QF015 com critérios de sequência/cobertura e checkpoints, QF016B congelado após autorização da fonte, QF017/018 posteriores. Chat 7675356477: concordância, reconciliação de volume é controle necessário quando comparável, não prova suficiente de cobertura; omissão compartilhada ou volumes iguais com registros distintos são contraexemplos. Ordem observada distinta de sequência confirmada/fill. Não aguardar nova revisão para execução já autorizada; relatórios só com evidência nova, bloqueio ou decisão. Nenhum novo resultado de classificação além de 6/44 triados, 0/44 confirmados. Somente simulação.
