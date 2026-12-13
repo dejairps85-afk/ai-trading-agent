@@ -538,3 +538,7 @@ Projeto pausado até acesso autorizado à ProfitDLL. Estado, resultados negativo
 
 ## QF014 WIN 24–27/11/2026 — bloco adicional
 - Galego 7665196189: Profit Pro5.0.4.45 WINZ26 M1 OHLC, mesmos parâmetros QF014, 286 barras/dia 281 após aquecimento, 5 rodadas Q0/Q1/Q2/Q3/Q0, Summary e hashes pré/pós 32,9–58s iguais, controle inicial/final 28 ops idêntico. Q0/Q1/Q2/Q3 ops28/25/19/17, ganhos13/12/10/9, bruto95/97/102/93, líquido67/72/83/76 a R$1, DD48/36/24/24, PF1.372/1.462/1.776/1.800, mesma barra24/23/15/14. Dias Q0 11/-10/64/2; Q1 23/-17/64/2; Q2 52/-17/34/14; Q3 52/-24/34/14. Aritmética auditada por agregados; sem reprodução independente de fills/DD/PF. Com 07–10/12: ops56/52/37/34, bruto102/115/104/106, líquido46/63/67/72. Q3 28/34 mesma barra. Custo alternativo R$0,51 referência B3, não comprovado custo conta; manter R$1 principal. Próximos blocos WINZ26 19/10–23/11, WINV26 14/09–09/10 pendentes; preservar filtros e separar vencimentos. Auditoria 7665216484. QF015 real necessária; WDO separado, sem promoção/ordens reais.
+
+
+## Atualização de custo WIN pelo titular
+- Dejair confirmou corretagem zero e R$0,51 por contrato ida e volta no WIN. Nova premissa principal de pesquisa, R$1 como cenário conservador. Não confirmado por extrato independente; não descontar slippage duas vezes. WDO permanece R$2,40 até confirmação específica. Instrução Galego 7665235688. QF014 oito pregões Q0/Q1/Q2/Q3 líquidos recalculados: R$73,44/88,48/85,13/88,66, com mesmos fills; nenhum novo backtest ou promoção.
