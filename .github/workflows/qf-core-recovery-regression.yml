@@ -50,3 +50,6 @@ jobs:
           result=unittest.TextTestRunner(verbosity=1).run(suite)
           if not result.wasSuccessful(): raise SystemExit(1)
           PY
+
+      - name: QF016 adapter equivalence against recovered originals
+        run: python scripts/qf016_feature_adapter.py
