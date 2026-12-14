@@ -29,11 +29,12 @@ import hashlib
 import json
 import math
 import os
+import struct
 from types import MappingProxyType
 from dataclasses import dataclass
 from datetime import date
 
-MANIFEST_SCHEMA = "qf016b-frozen-model-v2"
+MANIFEST_SCHEMA = "qf016b-frozen-model-v3"
 FEATURE_SCHEMA_VERSION = "qf016-features-v1"
 SCOPE_SIZE = {"mini": 14, "paired": 27}
 TICK_BRL = {"WIN": 1.0, "WDO": 5.0}      # 1 tick: WIN 5pts*0.20; WDO 0.5*10
@@ -41,8 +42,30 @@ RIDGE_ALPHA = 10.0                        # desenho congelado QF016B
 RF_MAX_DEPTH = 4                          # qf016_cost_aware_rf original
 RF_N_ESTIMATORS = 100                     # configuracao de pesquisa congelada
 MIN_TRAINING_SESSIONS = 5
-MIN_EMBARGO_SESSIONS = 1
+EMBARGO_SESSIONS = 1  # fixo: uma sessao registrada excluida (original)
 CUT_POLICIES = ("gt_0", "gt_1tick")
+# Calendario original profit_rf_multiday.CALENDAR (referencia externa):
+_NOV = tuple(f"2026-11-{d:02d}" for d in
+             (11, 12, 13, 16, 17, 18, 19, 23, 24, 25, 26, 27, 30))
+_DEC = tuple(f"2026-12-{d:02d}" for d in (1, 2, 3, 4, 7, 8, 9, 10, 11))
+ORIGINAL_CALENDAR = {"WIN": _DEC, "WDO": _NOV + _DEC}
+ORIGINAL_CALENDAR_ID = "profit_rf_multiday.CALENDAR@a24e9261"
+# Hiperparametros COMPLETOS originais (qf016b_baseline_embargo.evaluate):
+RIDGE_HYPERPARAMETERS = {
+    "alpha": RIDGE_ALPHA, "fit_intercept": True, "copy_X": True,
+    "max_iter": None, "tol": 0.0001, "solver": "auto",
+    "positive": False, "random_state": None}
+RF_HYPERPARAMETERS = {
+    "n_estimators": RF_N_ESTIMATORS, "criterion": "squared_error",
+    "max_depth": RF_MAX_DEPTH, "min_samples_split": 2,
+    "min_samples_leaf": 30, "min_weight_fraction_leaf": 0.0,
+    "max_features": 1.0, "max_leaf_nodes": None,
+    "min_impurity_decrease": 0.0, "bootstrap": True,
+    "oob_score": False, "n_jobs": 2, "random_state": 42, "verbose": 0,
+    "warm_start": False, "categorical_features": None,
+    "ccp_alpha": 0.0,
+    "max_samples": None, "monotonic_cst": None}
+FLOAT32_MAX = 3.4028234663852886e38
 
 
 def _adapter_feature_names():
@@ -98,6 +121,24 @@ def manifest_hash(manifest_dict):
     return hashlib.sha256(_canonical(body)).hexdigest()
 
 
+def calendar_hash(calendar):
+    return hashlib.sha256(_canonical(list(calendar))).hexdigest()
+
+
+def float32_value(v):
+    """Arredonda como o cast float32 do sklearn; None em overflow.
+
+    A arvore do sklearn percorre X convertido a float32 (DTYPE) e
+    compara com threshold float64. Sem este cast, vizinhos f64 de um
+    threshold nao representavel caem do lado errado.
+    """
+    try:
+        out = struct.unpack("<f", struct.pack("<f", float(v)))[0]
+    except (OverflowError, struct.error):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _is_num(v):
     return type(v) in (int, float) and math.isfinite(v)
 
@@ -123,7 +164,8 @@ def _validate_tree(node, n_features, depth=0):
         raise ValueError("arvore_invalida")
     if (type(node["feature"]) is not int
             or not 0 <= node["feature"] < n_features
-            or not _is_num(node["threshold"])):
+            or not _is_num(node["threshold"])
+            or abs(node["threshold"]) > FLOAT32_MAX):
         raise ValueError("arvore_invalida")
     _validate_tree(node["left"], n_features, depth + 1)
     _validate_tree(node["right"], n_features, depth + 1)
@@ -149,7 +191,8 @@ class FrozenModel:
         return SCOPE_SIZE[self.scope]
 
 
-def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
+def load_manifest(manifest_dict, expected_sha256,
+                  expected_calendar_sha256, allow_fixture=False):
     """Valida manifesto de modelo congelado ou levanta ValueError.
 
     Nao treina nada: apenas confere schema/hash/proveniencia/embargo e
@@ -195,8 +238,8 @@ def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
             or not all(_session_ok(s) for s in sessions)):
         raise ValueError("training_sessions_invalidas")
     embargo = m.get("embargo_sessions")
-    if type(embargo) is not int or embargo < MIN_EMBARGO_SESSIONS:
-        raise ValueError("embargo_invalido")
+    if type(embargo) is not int or embargo != EMBARGO_SESSIONS:
+        raise ValueError("embargo_nao_fixo_1_sessao")
     until = m.get("embargo_until_session")
     if not _session_ok(until) or until <= sessions[-1]:
         raise ValueError("embargo_until_invalido")
@@ -206,9 +249,13 @@ def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
             or not all(_session_ok(d) for d in calendar)
             or not isinstance(m.get("calendar_id"), str)
             or not m["calendar_id"]
-            or m.get("calendar_sha256") != hashlib.sha256(
-                _canonical(calendar)).hexdigest()):
-        raise ValueError("calendario_pregoes_invalido")
+            or m.get("calendar_sha256") != calendar_hash(calendar)
+            or expected_calendar_sha256 != calendar_hash(calendar)):
+        raise ValueError("calendario_referencia_externa_divergente")
+    if profile == "research_frozen" and (
+            tuple(calendar) != ORIGINAL_CALENDAR[asset]
+            or m.get("calendar_id") != ORIGINAL_CALENDAR_ID):
+        raise ValueError("calendario_original_divergente")
     if any(d not in calendar for d in sessions) or until not in calendar:
         raise ValueError("sessao_fora_do_calendario")
     # Embargo exato em pregoes do calendario: sessoes estritamente entre
@@ -216,7 +263,8 @@ def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
     gap = calendar.index(until) - calendar.index(sessions[-1]) - 1
     if gap != embargo:
         raise ValueError("embargo_contagem_divergente")
-    for field in ("training_data_sha256", "code_version", "created_at"):
+    for field in ("training_data_sha256", "code_version", "created_at",
+                  "sklearn_version"):
         if not isinstance(m.get(field), str) or not m[field]:
             raise ValueError(f"proveniencia_ausente:{field}")
     params = m.get("parameters")
@@ -224,8 +272,8 @@ def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
         raise ValueError("parameters_ausentes")
     n = SCOPE_SIZE[scope]
     if model_type == "ridge":
-        if m.get("hyperparameters") != {"alpha": RIDGE_ALPHA}:
-            raise ValueError("ridge_alpha_fora_do_congelado")
+        if m.get("hyperparameters") != RIDGE_HYPERPARAMETERS:
+            raise ValueError("ridge_hiperparametros_fora_do_congelado")
         for field in ("coefficients", "scaler_mean", "scaler_scale"):
             v = params.get(field)
             if (not isinstance(v, list) or len(v) != n
@@ -238,12 +286,12 @@ def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
     else:
         hyper = m.get("hyperparameters") or {}
         trees = params.get("trees")
-        expected_trees = (hyper.get("n_estimators")
-                          if profile == "fixture" else RF_N_ESTIMATORS)
-        if (type(hyper.get("n_estimators")) is not int
-                or hyper["n_estimators"] != expected_trees
+        expected_hyper = dict(RF_HYPERPARAMETERS)
+        if profile == "fixture":  # so o numero de arvores pode diferir
+            expected_hyper["n_estimators"] = hyper.get("n_estimators")
+        if (hyper != expected_hyper
+                or type(hyper.get("n_estimators")) is not int
                 or hyper["n_estimators"] < 1
-                or hyper.get("max_depth") != RF_MAX_DEPTH
                 or not isinstance(trees, list)
                 or len(trees) != hyper["n_estimators"]):
             raise ValueError("rf_hiperparametros_invalidos")
@@ -318,7 +366,10 @@ def predict(model, record):
                 params["coefficients"], x, params["scaler_mean"],
                 params["scaler_scale"]))
     else:
-        pred = sum(_tree_value(t, x) for t in params["trees"]) \
+        x32 = [float32_value(v) for v in x]
+        if any(v is None for v in x32):
+            return _abstain(model, record, "feature_overflow_float32")
+        pred = sum(_tree_value(t, x32) for t in params["trees"]) \
             / len(params["trees"])
     if not math.isfinite(pred):
         return _abstain(model, record, "predicao_nao_finita")
@@ -341,7 +392,8 @@ _CALENDAR = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05",
 
 
 def _load(m, **kw):
-    return load_manifest(m, manifest_hash(m), **kw)
+    return load_manifest(m, manifest_hash(m),
+                         calendar_hash(m["trading_calendar"]), **kw)
 
 
 def _manifest(model_type="ridge", scope="mini", asset="WIN", **over):
@@ -364,12 +416,13 @@ def _manifest(model_type="ridge", scope="mini", asset="WIN", **over):
         "cut_policy": "gt_1tick",
         "training_data_sha256": "0" * 64,
         "code_version": "fixture", "created_at": "2026-11-07T00:00:00-03:00",
-        "hyperparameters": {"alpha": RIDGE_ALPHA},
+        "sklearn_version": "fixture",
+        "hyperparameters": dict(RIDGE_HYPERPARAMETERS),
         "parameters": {"coefficients": [0.0] * n, "intercept": 2.0,
                        "scaler_mean": [0.0] * n, "scaler_scale": [1.0] * n},
     }
     if model_type == "random_forest":
-        m["hyperparameters"] = {"n_estimators": 2, "max_depth": RF_MAX_DEPTH}
+        m["hyperparameters"] = {**RF_HYPERPARAMETERS, "n_estimators": 2}
         m["parameters"] = {"trees": [
             {"feature": 0, "threshold": 0.5,
              "left": {"value": -1.0}, "right": {"value": 3.0}},
@@ -452,9 +505,12 @@ def _self_test():
             m["parameters"]["intercept"] = 99.0  # re-hash interno nao basta
             m["manifest_sha256"] = manifest_hash(m)
             with self.assertRaises(ValueError):
-                load_manifest(m, pinned, allow_fixture=True)
+                load_manifest(m, pinned, calendar_hash(m["trading_calendar"]),
+                          allow_fixture=True)
             with self.assertRaises(ValueError):
-                _load(_manifest(hyperparameters={"alpha": 1.0}), allow_fixture=True)
+                _load(_manifest(hyperparameters={
+                    **RIDGE_HYPERPARAMETERS, "alpha": 1.0}),
+                    allow_fixture=True)
             with self.assertRaises(ValueError):
                 _load(_manifest(embargo_sessions=0), allow_fixture=True)
             with self.assertRaises(ValueError):
@@ -488,17 +544,58 @@ def _self_test():
             fixture = _manifest("random_forest")  # 2 arvores
             with self.assertRaises(ValueError):
                 _load(fixture)  # fixture sem autorizacao explicita
-            research = _manifest("random_forest",
-                                 config_profile="research_frozen")
+            research = _manifest(
+                "random_forest", config_profile="research_frozen",
+                calendar_id=ORIGINAL_CALENDAR_ID,
+                trading_calendar=list(ORIGINAL_CALENDAR["WIN"]),
+                calendar_sha256=calendar_hash(ORIGINAL_CALENDAR["WIN"]),
+                training_sessions=list(ORIGINAL_CALENDAR["WIN"][:5]),
+                embargo_until_session=ORIGINAL_CALENDAR["WIN"][6])
             with self.assertRaises(ValueError):
                 _load(research)  # 2 != 100 congeladas
-            research["hyperparameters"] = {
-                "n_estimators": RF_N_ESTIMATORS, "max_depth": RF_MAX_DEPTH}
+            research["hyperparameters"] = dict(RF_HYPERPARAMETERS)
             research["parameters"] = {"trees": [{"value": 2.0}]
                                       * RF_N_ESTIMATORS}
             model = _load(research)
             self.assertFalse(model.is_fixture)
-            self.assertEqual(predict(model, _record()).predicted_net_brl, 2.0)
+            rec = _record(session=ORIGINAL_CALENDAR["WIN"][6])
+            self.assertEqual(predict(model, rec).predicted_net_brl, 2.0)
+
+        def test_calendar_external_reference_and_fixed_embargo(self):
+            m = _manifest()
+            with self.assertRaises(ValueError):  # pin externo errado
+                load_manifest(m, manifest_hash(m), "0" * 64,
+                              allow_fixture=True)
+            with self.assertRaises(ValueError):  # embargo nao e variavel
+                _load(_manifest(embargo_sessions=2,
+                                embargo_until_session="2026-11-11"),
+                      allow_fixture=True)
+            with self.assertRaises(ValueError):  # research: calendario original
+                _load(_manifest(config_profile="research_frozen"))
+
+        def test_rf_float32_threshold_neighbors_overflow(self):
+            thr = float32_value(0.1)  # 0.10000000149011612
+            m = _manifest("random_forest")
+            m["parameters"] = {"trees": [
+                {"feature": 0, "threshold": thr,
+                 "left": {"value": -1.0}, "right": {"value": 3.0}},
+                {"value": 1.0}]}
+            m["manifest_sha256"] = manifest_hash(m)
+            model = _load(m, allow_fixture=True)
+            def at(v):
+                rec = _record(); rec.mini_features = (v,) + rec.mini_features[1:]
+                return predict(model, rec)
+            # vizinho f64 acima do threshold arredonda p/ o mesmo f32: esquerda
+            self.assertEqual(at(math.nextafter(thr, 1.0)).predicted_net_brl, 0.0)
+            self.assertEqual(at(thr).predicted_net_brl, 0.0)
+            # meio-ulp f32 acima: proximo f32 > threshold: direita
+            self.assertEqual(at(thr + 2**-28).predicted_net_brl, 2.0)
+            self.assertEqual(at(math.nextafter(thr, -1.0)).predicted_net_brl, 0.0)
+            for v in (1e39, -1e39, FLOAT32_MAX * 2):
+                p = at(v)
+                self.assertEqual((p.decision, p.reasons),
+                                 ("ABSTAIN", ("feature_overflow_float32",)))
+            self.assertEqual(at(1e-50).predicted_net_brl, 0.0)  # underflow -> 0
 
         def test_no_fit_surface(self):
             for name in ("fit", "train", "evaluate", "partial_fit"):
