@@ -1,0 +1,39 @@
+name: QF Quality TSV audit
+on:
+  push:
+    branches: [audit/qf-c1-quality-tsv]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: de296bb31a1f4b459744d50feb80297d667014dd
+          path: foundation
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Confirm original broker and run regression
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+          QF_REQUIRE_ORIGINAL_BROKER: '1'
+        run: |
+          python - <<'PY'
+          import inspect
+          from pathlib import Path
+          import qf_paper_integration as i
+          assert i.BROKER_SOURCE == "futures_lab.paper"
+          assert Path(inspect.getfile(i.PaperBroker)).resolve() == Path("foundation/futures_lab/paper.py").resolve()
+          print("ORIGINAL BROKER VERIFIED")
+          PY
+          python scripts/qf_entry_quality.py
+          python scripts/qf_paper_historical_driver.py --self-test --require-original-broker
+          python scripts/qf_c1_quality_experiment.py --self-test --require-original-broker
+          python scripts/qf_paper_integration.py
+          python scripts/qf_paper_gate.py
