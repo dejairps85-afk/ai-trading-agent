@@ -1,0 +1,30 @@
+// QF-Aggression-Observer v1 - QuantumFlow - SOMENTE LEITURA
+// Observador de agressao nativa por barra M1 para exportacao.
+// NAO envia ordens: sem Buy/Sell/Close/Cancel, sem HasPosition,
+// sem automacao. Seguro para grafico comum (nao associar a robo).
+//
+// Uso: grafico WIN (contrato explicito, ex. WINZ26) 1 minuto,
+// indicador em painel SEPARADO (nao sobreposto ao preco).
+// Colunas exportadas POR POSICAO (cabecalhos repetem o nome):
+//   Plot  = AggBuy  = AgressionVolBuy  da barra
+//   Plot2 = AggSell = AgressionVolSell da barra
+//   Plot3 = Open    = abertura da barra (conferencia de alinhamento)
+// A barra corrente (em formacao) pode mudar ate fechar; para o
+// painel final exportar somente apos o fechamento das barras do
+// periodo, ou descartar a ultima linha em formacao na ingestao.
+// Zero/ausente = indisponivel na ingestao (nao reconstruir de volume).
+// Nao alterar QF019/v2/main. Sem ordens reais.
+
+var
+  aggBuyQF, aggSellQF, aberturaQF : Float;
+
+begin
+  // Leituras incondicionais, sem condicional (sem aviso posicional).
+  aggBuyQF := AgressionVolBuy;
+  aggSellQF := AgressionVolSell;
+  aberturaQF := Open;
+
+  Plot(aggBuyQF);
+  Plot2(aggSellQF);
+  Plot3(aberturaQF);
+end;
