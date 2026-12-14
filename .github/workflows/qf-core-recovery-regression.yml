@@ -53,3 +53,6 @@ jobs:
 
       - name: QF016 adapter equivalence against recovered originals
         run: python scripts/qf016_feature_adapter.py
+
+      - name: Session-bound QF016 equivalence
+        run: python scripts/qf016_session_equivalence.py --self-test
