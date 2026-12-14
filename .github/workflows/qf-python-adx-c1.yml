@@ -36,3 +36,5 @@ jobs:
           PY
           python scripts/qf019_regime_probe.py
           python scripts/qf_c1_adx_experiment.py --self-test
+
+          python scripts/qf_paired_evidence.py --self-test
