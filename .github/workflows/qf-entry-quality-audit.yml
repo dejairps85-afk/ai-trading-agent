@@ -1,0 +1,40 @@
+name: QF entry quality audit
+on:
+  push:
+    branches: [audit/qf-entry-quality-v1]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Original synthetic tests
+        run: python scripts/qf_entry_quality.py
+      - name: Reproduce audit findings (not acceptance tests)
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python - <<'PY'
+          from dataclasses import replace
+          import qf_entry_quality as q
+          rows=q._serie_boa()
+          rows[3]=replace(rows[3],agressao_compra=float("nan"))
+          assert q.evaluate_signal(rows,3).accepted
+          print("DEFECT REPRODUCED: NaN aggression accepted")
+          rows=q._serie_boa()
+          rows[3]=replace(rows[3],agressao_compra=None)
+          r=q.evaluate(rows)
+          assert r["base_sem_filtro"]["operacoes"]==1 and r["filtrado"]["operacoes"]==0
+          print("DEFECT REPRODUCED: missing aggression only removes treatment")
+          rows=q._serie_boa()
+          rows[3]=replace(rows[3],elegivel=False)
+          r=q.evaluate(rows)
+          assert r["diagnostico_descritivo_sem_ocupacao"]["rejeitadas"]["operacoes"]==1
+          print("DEFECT REPRODUCED: ineligible opportunity counted in paired diagnostic")
+          PY
