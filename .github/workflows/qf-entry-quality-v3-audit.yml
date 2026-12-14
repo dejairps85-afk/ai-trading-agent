@@ -1,0 +1,53 @@
+name: QF entry quality v3 audit
+on:
+  push:
+    branches: [audit/qf-entry-quality-v3]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Original regression tests
+        run: python scripts/qf_entry_quality.py
+      - name: Independent boundary retest
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python - <<'PY'
+          from dataclasses import replace
+          from datetime import timezone
+          import qf_entry_quality as q
+          rows=q._serie_boa()
+          b=rows[0]
+          bad=[
+              lambda: replace(b,open_ticks=-4,low_ticks=-5,high_ticks=-1,close_ticks=-2),
+              lambda: replace(b,at=b.at.replace(tzinfo=timezone.utc)),
+              lambda: replace(b,at=b.at.replace(tzinfo=None)),
+              lambda: q.EntryQualityConfig(peso_imb=-1),
+              lambda: q.EntryQualityConfig(dir_imb_minimo=2),
+              lambda: q.EntryQualityConfig(peso_imb=.1),
+              lambda: replace(b,agressao_compra=float("nan")),
+          ]
+          for i,case in enumerate(bad):
+              try:
+                  case()
+              except ValueError:
+                  print(f"FIX VERIFIED {i+1}")
+              else:
+                  raise AssertionError(f"Invalid input accepted: {i+1}")
+          rows[3]=replace(rows[3],agressao_compra=None)
+          r=q.evaluate(rows)
+          assert r["base_sem_filtro"]["operacoes"]==r["filtrado"]["operacoes"]==0
+          print("COMMON COVERAGE VERIFIED")
+          rows=q._serie_boa()
+          rows[3]=replace(rows[3],elegivel=False)
+          assert q.evaluate(rows)["diagnostico_descritivo_sem_ocupacao"]["rejeitadas"]["operacoes"]==0
+          print("ELIGIBILITY VERIFIED")
+          PY
