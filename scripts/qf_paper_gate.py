@@ -27,7 +27,8 @@ from decimal import Decimal
 # tick: (pontos por tick, BRL por tick por contrato)
 TICKS = {"WIN": (Decimal("5"), Decimal("1")), "WDO": (Decimal("0.5"), Decimal("5"))}
 GATE_VERSION = "qf-paper-gate-v3"
-MIN_COST_BRL = {"WIN": Decimal("1"), "WDO": Decimal("2.40")}
+# politica v2 (7684127868): WIN R$0,51 ida/volta, derrapagem a parte
+MIN_COST_BRL = {"WIN": Decimal("0.51"), "WDO": Decimal("2.40")}
 CONTRACT_RE = re.compile(r"^(WIN|WDO)[FGHJKMNQUVXZ](\d{2})$")
 CONFIG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 SP_TZ = ZoneInfo("America/Sao_Paulo")
@@ -574,7 +575,8 @@ def self_test():
     check(replace(_plan(now[0]), data_timestamp=now[0]-timedelta(seconds=1)).fingerprint()!=_plan(now[0]).fingerprint(),"data ts no fingerprint")
     # config/custo minimo/contrato
     check("config_version_invalida" in _plan(now[0], config_version="!!").validate(),"config invalida")
-    check("custo_abaixo_minimo" in _plan(now[0], cost_brl=Decimal("0.51")).validate(),"custo WIN minimo")
+    check("custo_abaixo_minimo" not in _plan(now[0], cost_brl=Decimal("0.51")).validate(),"custo WIN 0.51 politica v2 ok")
+    check("custo_abaixo_minimo" in _plan(now[0], cost_brl=Decimal("0.50")).validate(),"custo WIN abaixo 0.51")
     check("custo_abaixo_minimo" in _plan(now[0], asset="WDO", contract="WDOF27", cost_brl=Decimal("1")).validate(),"custo WDO minimo")
     for badc in ("WINZ99","WIN26","XXXX26","WDOZ26"):
         check("contrato_invalido" in _plan(now[0], contract=badc).validate(),f"contrato {badc}")
