@@ -69,11 +69,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 import unittest
-from dataclasses import asdict, dataclass
-from datetime import datetime, time
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -83,7 +84,9 @@ from qf_entry_quality import (  # noqa: E402
     Bar, EntryQualityConfig, evaluate_signal)
 from qf_paper_gate import Policy  # noqa: E402
 from qf_paper_historical_driver import (  # noqa: E402
-    FrozenConfig, HistoricalEvent, code_hashes, run_historical)
+    FrozenConfig, HistoricalEvent, _parse_eligible, _parse_panel,
+    _parse_price_ticks, _parse_signal, _parse_ts, code_hashes,
+    parse_tsv_panels, run_historical)
 from qf_paper_integration import BROKER_SOURCE  # noqa: E402
 
 EXPERIMENT_ID = "QF-C1-quality-v1"
@@ -144,7 +147,9 @@ def bars_sha256(bars: list[Bar]) -> str:
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
-def _c1_config(contract: str, expected_minutes: int) -> FrozenConfig:
+def _c1_config(contract: str, expected_minutes: int,
+               price_sha256: str = None,
+               signal_sha256: str = None) -> FrozenConfig:
     """C1 congelado: F0, stop 50pts, alvo 100pts, 5min, cap via policy."""
     return FrozenConfig(
         asset="WIN", contract=contract, quantity=1,
@@ -154,7 +159,9 @@ def _c1_config(contract: str, expected_minutes: int) -> FrozenConfig:
         cost_brl=Decimal("0.51"), slippage_ticks=1,
         config_version=CONFIG_VERSION, experiment_id=EXPERIMENT_ID,
         policy_version=POLICY_VERSION, signal_column="F0",
-        expected_minutes_per_session=expected_minutes)
+        expected_minutes_per_session=expected_minutes,
+        expected_price_sha256=price_sha256,
+        expected_signal_sha256=signal_sha256)
 
 
 def _c1_policy() -> Policy:
@@ -249,6 +256,7 @@ def _arm_summary(report: dict) -> dict:
         drawdown = max(drawdown, pico - acumulado)
     trades = len(exits)
     return {
+        "trades": trades,
         "operacoes_encerradas": trades,
         "orders_attempted": report["orders_attempted"],
         "orders_accepted": report["orders_accepted"],
@@ -257,6 +265,8 @@ def _arm_summary(report: dict) -> dict:
         "fees_brl": report["costs_brl"],
         "net_brl": report["net_brl"],
         # estresse: tick WIN = R$1/contrato, por operacao completa
+        "stress_extra_1_tick_brl": str(net - trades),
+        "stress_extra_2_ticks_brl": str(net - 2 * trades),
         "net_mais1tick_brl": str(net - trades),
         "net_mais2ticks_brl": str(net - 2 * trades),
         "drawdown_brl": str(drawdown),
@@ -270,38 +280,40 @@ def _arm_summary(report: dict) -> dict:
     }
 
 
-def _daily(bars, reports: dict) -> list[dict]:
-    sessions = sorted({b.at.date().isoformat() for b in bars})
+def _daily(bars, reports: dict, included_sessions=None) -> list[dict]:
+    # Sessao excluida NAO entra no daily analitico (7685547653);
+    # sessao completa sem trades permanece com zeros.
+    sessions = sorted(included_sessions) if included_sessions is not None \
+        else sorted({b.at.date().isoformat() for b in bars})
     per_arm = {}
     for arm, report in reports.items():
         days = {s: {"operacoes_encerradas": 0, "gross": Decimal("0"),
                     "fees": Decimal("0"), "net": Decimal("0")}
                 for s in sessions}
         for f in report["fills"]:
-            if f["kind"] != "exit":
-                continue
-            day = days.setdefault(f["at"][:10], {
-                "operacoes_encerradas": 0, "gross": Decimal("0"),
-                "fees": Decimal("0"), "net": Decimal("0")})
+            if f["kind"] != "exit" or f["at"][:10] not in days:
+                continue  # fill de sessao excluida nao entra no daily
+            day = days[f["at"][:10]]
             day["operacoes_encerradas"] += 1
             day["gross"] += Decimal(f["gross_brl"])
             day["fees"] += Decimal(f["cost_brl"])
             day["net"] += Decimal(f["net_brl"])
         per_arm[arm] = days
     daily = []
-    for session in sorted(set(per_arm["controle"]) | set(per_arm["tratamento"])):
+    for session in sessions:
         row = {"session": session}
-        for arm in ("controle", "tratamento"):
-            d = per_arm[arm].get(session) or {
-                "operacoes_encerradas": 0, "gross": Decimal("0"),
-                "fees": Decimal("0"), "net": Decimal("0")}
-            row[arm] = {"operacoes_encerradas": d["operacoes_encerradas"],
-                        "gross_brl": str(d["gross"]),
-                        "fees_brl": str(d["fees"]),
-                        "net_brl": str(d["net"])}
-        row["delta_net_brl"] = str(
-            Decimal(row["tratamento"]["net_brl"])
-            - Decimal(row["controle"]["net_brl"]))
+        for arm, label in (("controle", "common_control"),
+                           ("tratamento", "quality_v1")):
+            d = per_arm[arm][session]
+            row[label] = {"trades": d["operacoes_encerradas"],
+                          "operacoes_encerradas": d["operacoes_encerradas"],
+                          "gross_brl": str(d["gross"]),
+                          "fees_brl": str(d["fees"]),
+                          "net_brl": str(d["net"])}
+        row["paired_session_delta_brl"] = str(
+            Decimal(row["quality_v1"]["net_brl"])
+            - Decimal(row["common_control"]["net_brl"]))
+        row["delta_net_brl"] = row["paired_session_delta_brl"]
         daily.append(row)
     return daily
 
@@ -309,7 +321,10 @@ def _daily(bars, reports: dict) -> list[dict]:
 def run_experiment(bars: list[Bar], manifest: AggressionManifest,
                    quality_config: EntryQualityConfig = EntryQualityConfig(),
                    expected_minutes_per_session: int = EXPECTED_MINUTES_DEFAULT,
-                   require_original_broker: bool = False) -> dict:
+                   require_original_broker: bool = False,
+                   session_meta: dict = None,
+                   source_hashes_extra: dict = None,
+                   expected_bars_sha256: str = None) -> dict:
     """C1 controle vs C1+Quality, mesma cobertura/custos/driver.
 
     Fail-closed: manifesto divergente, pesos nao congelados, barras
@@ -330,14 +345,37 @@ def run_experiment(bars: list[Bar], manifest: AggressionManifest,
         raise ValueError(
             f"manifesto_agressao_divergente:esperado={manifest.sha256}"
             f":obtido={actual_sha}")
+    # Hash das barras (inclui F0/elegibilidade): F0 adulterado nao passa
+    # quando o hash esperado e fornecido (CLI TSV usa os hashes dos
+    # arquivos; ver run_tsv_experiment).
+    actual_bars_sha = bars_sha256(bars)
+    if expected_bars_sha256 is not None and \
+            expected_bars_sha256.strip().lower() != actual_bars_sha:
+        raise ValueError(
+            f"manifesto_barras_divergente:esperado={expected_bars_sha256}"
+            f":obtido={actual_bars_sha}")
+
+    # session_meta original do driver quando vem do adaptador TSV;
+    # sessoes excluidas saem ANTES da mascara: fora de oportunidades,
+    # entry_map e daily analitico (7685547653).
+    meta = session_meta if session_meta is not None else \
+        _session_meta(bars, expected_minutes_per_session)
+    all_sessions = sorted({b.at.date().isoformat() for b in bars}
+                          | set(meta))
+    excluded = [s for s in all_sessions
+                if (meta.get(s) or {}).get("excluded")]
+    included = [s for s in all_sessions if s not in excluded]
 
     decisions = [(i, evaluate_signal(bars, i, quality_config))
-                 for i in range(len(bars)) if bars[i].sinal_base != 0]
+                 for i in range(len(bars)) if bars[i].sinal_base != 0
+                 and bars[i].at.date().isoformat() in included]
     entry_map, counts = {}, {
         "sinais_base_f0": len(decisions),
         "aceitas": 0, "rejeitadas_economicas": 0,
         "indisponiveis_mascaradas_dois_bracos": 0, "fora_universo": 0}
+    por_motivo = {}
     for i, d in decisions:
+        por_motivo[d.reason] = por_motivo.get(d.reason, 0) + 1
         if d.cobertura_comum:
             # universo comum: controle entra; tratamento so se aceita.
             # Decision.entry_at so vem na aceita; a entrada e a barra
@@ -349,11 +387,13 @@ def run_experiment(bars: list[Bar], manifest: AggressionManifest,
         else:
             counts["fora_universo"] += 1
 
-    config = _c1_config(manifest.contract, expected_minutes_per_session)
+    extra = source_hashes_extra or {}
+    config = _c1_config(manifest.contract, expected_minutes_per_session,
+                        price_sha256=extra.get("price_tsv_sha256"),
+                        signal_sha256=extra.get("signal_tsv_sha256"))
     policy = _c1_policy()
-    meta = _session_meta(bars, expected_minutes_per_session)
     source_hashes = {"aggression_sha256": actual_sha,
-                     "bars_sha256": bars_sha256(bars)}
+                     "bars_sha256": actual_bars_sha, **extra}
     reports = {}
     for arm in ("controle", "tratamento"):
         events = _arm_events(bars, entry_map, arm, manifest.contract, manifest)
@@ -377,11 +417,25 @@ def run_experiment(bars: list[Bar], manifest: AggressionManifest,
 
     controle, tratamento = (_arm_summary(reports[a])
                             for a in ("controle", "tratamento"))
+    daily = _daily(bars, reports, included_sessions=included)
+    for arm, label in ((controle, "common_control"),
+                       (tratamento, "quality_v1")):
+        arm["daily_net_brl"] = {row["session"]: row[label]["net_brl"]
+                                for row in daily}
     return {
-        "mode": "PAPER_ONLY_HISTORICAL",
+        "mode": "PAPER_RESEARCH_ONLY",
         "experiment_id": EXPERIMENT_ID,
         "candidate_id": quality_config.candidate_id,
+        "contract": manifest.contract,
+        "sessions": included,
+        "excluded_sessions": excluded,
+        "excluded_reasons": {s: (meta.get(s) or {}).get("reasons", [])
+                             for s in excluded},
         "experiment_fingerprint": fingerprint,
+        "config_fingerprints": {
+            "driver": config.fingerprint(policy),
+            "quality": quality_config.fingerprint(),
+            "experiment": fingerprint},
         "manifest": {**asdict(manifest), "verified": True},
         "source_hashes": source_hashes,
         "c1": {"signal": "F0", "horizonte_min": 5, "stop_pontos": 50,
@@ -398,18 +452,17 @@ def run_experiment(bars: list[Bar], manifest: AggressionManifest,
             "config_fingerprint": quality_config.fingerprint()},
         "expected_minutes_per_session": expected_minutes_per_session,
         "cobertura_comum": counts,
-        "decisoes": [{
-            "signal_at": d.signal_at.isoformat(), "side": d.side,
-            "accepted": d.accepted, "reason": d.reason,
-            "score": d.score, "cobertura_comum": d.cobertura_comum,
-            "entry_at": (bars[i + 1].at.isoformat() if d.cobertura_comum
-                         else None)}
-            for i, d in decisions],
+        "opportunities": {**counts, "por_motivo": por_motivo},
+        # sem decisoes individuais no relatorio (7685470087/7685547653)
+        "common_control": controle,
+        "quality_v1": tratamento,
         "controle": controle,
         "tratamento": tratamento,
+        "paired_session_delta_brl": {
+            row["session"]: row["paired_session_delta_brl"] for row in daily},
         "delta_net_brl": str(Decimal(tratamento["net_brl"])
                              - Decimal(controle["net_brl"])),
-        "daily": _daily(bars, reports),
+        "daily": daily,
         "code_hashes": hashes,
         "broker_source": BROKER_SOURCE,
         "limitacoes": [
@@ -422,6 +475,181 @@ def run_experiment(bars: list[Bar], manifest: AggressionManifest,
             "sem aprovacao financeira; WDO separado",
         ],
     }
+
+
+# ------------------------------------------------- adaptador CLI TSV
+# Caminho real (7685547653): --prices/--signals/--aggression/--manifest.
+# expected_minutes=286 IMUTAVEL aqui (sem arg de CLI nem campo de
+# manifesto que reduza); fixtures internas usam run_experiment direto.
+# Hashes independentes dos tres arquivos conferidos antes do ensaio:
+# F0/elegibilidade adulterados mudam o hash do painel de sinais e
+# abortam. Broker original exigido incondicionalmente neste caminho.
+MANIFEST_TIMEZONE = "America/Sao_Paulo"
+MANIFEST_TIMESTAMP_SEMANTICS = "bar_open"
+MANIFEST_AGGRESSION_UNIT = "contracts"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _manifest_field(manifest: dict, name: str):
+    value = manifest.get(name)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"manifesto_campo_ausente:{name}")
+    return value
+
+
+def _validate_tsv_manifest(manifest: dict) -> dict:
+    if not isinstance(manifest, dict):
+        raise ValueError("manifesto_invalido")
+    # 286 imutavel: manifesto nao pode reduzir (nem declarar outro valor)
+    for key in ("expected_minutes_per_session", "expected_minutes"):
+        if key in manifest and manifest[key] != EXPECTED_MINUTES_DEFAULT:
+            raise ValueError(
+                f"expected_minutes_imutavel_286:{key}={manifest[key]!r}")
+    contract = _manifest_field(manifest, "contract")
+    if not isinstance(contract, str) or not re.fullmatch(
+            r"WIN[A-Z]\d{2}", contract):
+        raise ValueError(f"manifesto_contrato_win_explicito_invalido:{contract!r}")
+    if _manifest_field(manifest, "asset") != "WIN":
+        raise ValueError("manifesto_asset_deve_ser_WIN")
+    if _manifest_field(manifest, "timezone") != MANIFEST_TIMEZONE:
+        raise ValueError("manifesto_timezone_divergente")
+    if _manifest_field(manifest, "timestamp_semantics") != \
+            MANIFEST_TIMESTAMP_SEMANTICS:
+        raise ValueError("manifesto_timestamp_semantics_divergente")
+    if _manifest_field(manifest, "aggression_unit") != \
+            MANIFEST_AGGRESSION_UNIT:
+        raise ValueError("manifesto_aggression_unit_divergente")
+    _manifest_field(manifest, "source")
+    _manifest_field(manifest, "authorized_use_ref")
+    sessions = _manifest_field(manifest, "sessions")
+    if not isinstance(sessions, list) or not sessions or any(
+            not isinstance(s, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s)
+            for s in sessions):
+        raise ValueError("manifesto_sessoes_invalidas")
+    hashes = {}
+    for name in ("price_sha256", "signal_sha256", "aggression_sha256"):
+        value = str(_manifest_field(manifest, name)).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError(f"manifesto_hash_invalido:{name}")
+        hashes[name] = value
+    return {"contract": contract, "sessions": list(sessions), **hashes}
+
+
+def _parse_aggression_panel(data: bytes) -> dict:
+    """Date\\tAggBuy\\tAggSell por M1 fechado; ausente/zero=indisponivel."""
+    text = data.decode("utf-8-sig")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise ValueError("painel_agressao_sem_linhas_de_dados")
+    header = tuple(c.strip() for c in lines[0].split("\t"))
+    if header != ("Date", "AggBuy", "AggSell"):
+        raise ValueError(f"cabecalho_agressao_invalido:{header!r}")
+    out = {}
+    for line in lines[1:]:
+        parts = tuple(c.strip() for c in line.split("\t"))
+        if parts == header:
+            continue
+        if len(parts) != 3:
+            raise ValueError(f"linha_agressao_sem_3_colunas:{line!r}")
+        at = _parse_ts(parts[0], "%m/%d/%Y %H:%M")
+        if at in out:
+            raise ValueError(f"timestamp_duplicado_agressao:{at.isoformat()}")
+        values = []
+        for raw in parts[1:3]:
+            if raw in ("", "null", "None", "-"):
+                values.append(None)
+                continue
+            try:
+                value = float(raw.replace(",", "."))
+            except ValueError:
+                raise ValueError(f"agressao_invalida:{raw!r}") from None
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"agressao_invalida:{raw!r}")
+            values.append(value)
+        out[at] = tuple(values)
+    return out
+
+
+def run_tsv_experiment(price_data: bytes, signal_data: bytes,
+                       aggression_data: bytes, manifest: dict) -> dict:
+    """CLI real: hashes dos 3 arquivos, 286 fixo, broker original.
+
+    Bloqueia ausencia de cobertura comum e falha de conciliacao.
+    """
+    spec = _validate_tsv_manifest(manifest)
+    actual = {"price_sha256": _sha256_bytes(bytes(price_data)),
+              "signal_sha256": _sha256_bytes(bytes(signal_data)),
+              "aggression_sha256": _sha256_bytes(bytes(aggression_data))}
+    for name, obtained in actual.items():
+        if spec[name] != obtained:
+            raise ValueError(
+                f"manifest_divergente:{name}:esperado={spec[name]}"
+                f":obtido={obtained}")
+    policy = _c1_policy()
+    config = _c1_config(spec["contract"], EXPECTED_MINUTES_DEFAULT,
+                        price_sha256=spec["price_sha256"],
+                        signal_sha256=spec["signal_sha256"])
+    # session_meta original do driver + hashes verificados por ele;
+    # F0/elegibilidade vem do painel, nao sao reconstruidos aqui.
+    dataset = parse_tsv_panels(price_data, signal_data, config=config,
+                               policy=policy)
+    if not dataset.manifest_verified:
+        raise ValueError("manifest_tsv_nao_verificado")
+    aggression = _parse_aggression_panel(bytes(aggression_data))
+
+    _, price_rows, _ = _parse_panel(bytes(price_data), "precos")
+    _, signal_rows, _ = _parse_panel(bytes(signal_data), "sinais")
+    signals = {}
+    for parts in signal_rows:
+        at = _parse_ts(parts[0], "%m/%d/%Y %H:%M")
+        signals[at] = {"F0": _parse_signal(parts[1], "."),
+                       "eligible": _parse_eligible(parts[4])}
+    bars = []
+    for parts in price_rows:
+        at = _parse_ts(parts[0], "%m/%d/%Y %H:%M")
+        o, h, l, c = (_parse_price_ticks(p, "WIN", ".") for p in parts[1:5])
+        sig = signals.get(at)
+        buy, sell = aggression.get(at, (None, None))
+        bars.append(Bar(
+            at=at, open_ticks=o, high_ticks=h, low_ticks=l, close_ticks=c,
+            agressao_compra=buy, agressao_venda=sell,
+            sinal_base=sig["F0"] if sig else 0,
+            elegivel=sig["eligible"] if sig else False))
+    bars.sort(key=lambda b: b.at)
+    # sessoes de avaliacao atestadas: sessao fora do manifesto aborta
+    present = {b.at.date().isoformat() for b in bars}
+    if present != set(spec["sessions"]):
+        raise ValueError(
+            f"manifesto_sessoes_divergentes:esperadas={sorted(spec['sessions'])}"
+            f":presentes={sorted(present)}")
+    agg_manifest = AggressionManifest(
+        contract=spec["contract"], unit=AGGRESSION_UNIT, clock=AGGRESSION_CLOCK,
+        sha256=aggression_sha256(bars), source=str(manifest["source"]))
+    report = run_experiment(
+        bars, agg_manifest,
+        expected_minutes_per_session=EXPECTED_MINUTES_DEFAULT,
+        require_original_broker=True,  # incondicional no caminho real
+        session_meta=dataset.session_meta,
+        source_hashes_extra={
+            "price_tsv_sha256": actual["price_sha256"],
+            "signal_tsv_sha256": actual["signal_sha256"],
+            "aggression_tsv_sha256": actual["aggression_sha256"]})
+    common = report["cobertura_comum"]
+    if common["aceitas"] + common["rejeitadas_economicas"] == 0:
+        raise ValueError("sem_cobertura_comum_bloqueado")
+    for label in ("common_control", "quality_v1"):
+        if not report[label]["reconciled"]:
+            raise ValueError(f"conciliacao_falhou:{label}")
+    report["manifest"] = {**report["manifest"],
+                          "asset": "WIN", "timezone": MANIFEST_TIMEZONE,
+                          "timestamp_semantics": MANIFEST_TIMESTAMP_SEMANTICS,
+                          "aggression_unit": MANIFEST_AGGRESSION_UNIT,
+                          "authorized_use_ref": manifest["authorized_use_ref"],
+                          "sessions": spec["sessions"]}
+    return report
 
 
 def _bars_from_json(payload: dict) -> tuple[list[Bar], AggressionManifest, int]:
@@ -535,10 +763,17 @@ class C1QualityTest(unittest.TestCase):
     def test_sessao_incompleta_excluida_sem_maquiar_success(self):
         bars = _serie()  # 12 minutos << 286 esperados
         r = run_experiment(bars, _manifest(bars))
-        for arm in ("controle", "tratamento"):
+        for arm in ("common_control", "quality_v1"):
             self.assertEqual(r[arm]["orders_accepted"], 0, arm)
             self.assertFalse(r[arm]["success"], arm)
             self.assertEqual(r[arm]["excluded_sessions"], ["2026-12-11"], arm)
+        # excluida fora de daily/oportunidades/sessions (7685547653)
+        self.assertEqual(r["daily"], [])
+        self.assertEqual(r["sessions"], [])
+        self.assertEqual(r["excluded_sessions"], ["2026-12-11"])
+        self.assertEqual(r["opportunities"]["sinais_base_f0"], 0)
+        self.assertEqual(r["paired_session_delta_brl"], {})
+        self.assertNotIn("decisoes", r)
 
     def test_invariancia_hlc_barra_entrada(self):
         bars = _serie()
@@ -552,15 +787,133 @@ class C1QualityTest(unittest.TestCase):
                          agressao_venda=entrada.agressao_venda,
                          sinal_base=0, elegivel=True)
         r1, r2 = self.run_exp(bars), self.run_exp(mutadas)
-        self.assertEqual(r1["decisoes"], r2["decisoes"])
-        self.assertEqual(r1["tratamento"]["net_brl"],
-                         r2["tratamento"]["net_brl"])
+        self.assertEqual(r1["opportunities"], r2["opportunities"])
+        self.assertEqual(r1["quality_v1"]["net_brl"],
+                         r2["quality_v1"]["net_brl"])
 
     def test_barras_duplicadas_rejeitadas(self):
         bars = _serie()
         with self.assertRaisesRegex(ValueError, "duplicadas"):
             run_experiment(bars + [bars[-1]], _manifest(bars + [bars[-1]]),
                            expected_minutes_per_session=len(bars))
+
+    def test_short_aceito_e_stop_alvo_tempo(self):
+        # short: preco caindo, agressao vendedora, sinal -1
+        bars, preco = [], 34000
+        for m in range(12):
+            kw = {"buy": 200.0, "sell": 800.0, "side": -1} if m == 3 else \
+                {"buy": 200.0, "sell": 800.0}
+            bars.append(_bar(m, preco, preco - 4, **kw))
+            preco -= 4
+        r = self.run_exp(bars)
+        self.assertEqual(r["opportunities"]["aceitas"], 1)
+        self.assertEqual(r["quality_v1"]["trades"], 1)
+        # alvo: salto de +25 ticks apos a entrada fecha no alvo
+        alvo = _serie()
+        for i in range(5, 12):
+            b = alvo[i]
+            alvo[i] = replace(b, open_ticks=b.open_ticks + 25,
+                              high_ticks=b.high_ticks + 25,
+                              low_ticks=b.low_ticks + 25,
+                              close_ticks=b.close_ticks + 25)
+        r = self.run_exp(alvo)
+        self.assertEqual(r["quality_v1"]["trades"], 1)
+        self.assertGreater(Decimal(r["quality_v1"]["net_brl"]), 0)
+        # stop: queda de -15 ticks apos a entrada fecha no stop
+        stop = _serie()
+        for i in range(5, 12):
+            b = stop[i]
+            stop[i] = replace(b, open_ticks=b.open_ticks - 15,
+                              high_ticks=b.high_ticks - 15,
+                              low_ticks=b.low_ticks - 15,
+                              close_ticks=b.close_ticks - 15)
+        r = self.run_exp(stop)
+        self.assertEqual(r["quality_v1"]["trades"], 1)
+        self.assertLess(Decimal(r["quality_v1"]["net_brl"]), 0)
+
+    def _tsv_fixture(self, minutes=286, f0_at=10):
+        """Fixture 286 aberturas 09:15-14:00 + manifesto com hashes."""
+        start = datetime(2026, 12, 14, 9, 15)
+        price_lines = ["Date\tOpen\tHigh\tLow\tClose"]
+        signal_lines = ["Date\tInd\tInd\tInd\tInd"]
+        agg_lines = ["Date\tAggBuy\tAggSell"]
+        for i in range(minutes):
+            at = start + timedelta(minutes=i)
+            stamp = at.strftime("%m/%d/%Y %H:%M")
+            open_pts = (34000 + i) * 5
+            price_lines.append(
+                f"{stamp}\t{open_pts}.0\t{open_pts + 30}.0"
+                f"\t{open_pts - 10}.0\t{open_pts + 20}.0")
+            f0 = 1 if i == f0_at else 0
+            signal_lines.append(f"{stamp}\t{f0}.00\t0.00\t{open_pts}.0\t1.00")
+            agg_lines.append(f"{stamp}\t800\t200")
+        price = ("\n".join(price_lines) + "\n").encode()
+        signal = ("\n".join(signal_lines) + "\n").encode()
+        agg = ("\n".join(agg_lines) + "\n").encode()
+        manifest = {
+            "contract": "WINZ26", "asset": "WIN",
+            "timezone": "America/Sao_Paulo",
+            "timestamp_semantics": "bar_open",
+            "aggression_unit": "contracts", "source": "fixture-sintetica",
+            "authorized_use_ref": "teste-interno",
+            "sessions": ["2026-12-14"],
+            "price_sha256": _sha256_bytes(price),
+            "signal_sha256": _sha256_bytes(signal),
+            "aggression_sha256": _sha256_bytes(agg)}
+        return price, signal, agg, manifest
+
+    def _run_tsv_fixture(self, price, signal, agg, manifest):
+        # broker original e exigido no caminho real; neste checkout o
+        # espelho local so e rotulado p/ a fixture (CI usa o original)
+        import qf_paper_historical_driver as driver
+        original = driver.BROKER_SOURCE
+        driver.BROKER_SOURCE = "futures_lab.paper"
+        try:
+            return run_tsv_experiment(price, signal, agg, manifest)
+        finally:
+            driver.BROKER_SOURCE = original
+
+    def test_tsv_286_barras_hashes_e_schema(self):
+        price, signal, agg, manifest = self._tsv_fixture()
+        r = self._run_tsv_fixture(price, signal, agg, manifest)
+        self.assertEqual(r["mode"], "PAPER_RESEARCH_ONLY")
+        self.assertEqual(r["sessions"], ["2026-12-14"])
+        self.assertEqual(r["excluded_sessions"], [])
+        self.assertEqual(r["expected_minutes_per_session"], 286)
+        self.assertEqual(r["source_hashes"]["price_tsv_sha256"],
+                         manifest["price_sha256"])
+        self.assertEqual(r["source_hashes"]["signal_tsv_sha256"],
+                         manifest["signal_sha256"])
+        self.assertEqual(r["source_hashes"]["aggression_tsv_sha256"],
+                         manifest["aggression_sha256"])
+        self.assertEqual(r["opportunities"]["aceitas"], 1)
+        for arm in ("common_control", "quality_v1"):
+            self.assertEqual(r[arm]["trades"], 1, arm)
+            self.assertIn("daily_net_brl", r[arm])
+            self.assertIn("stress_extra_1_tick_brl", r[arm])
+            self.assertIn("stress_extra_2_ticks_brl", r[arm])
+        self.assertEqual(len(r["daily"]), 1)
+        self.assertEqual(r["paired_session_delta_brl"], {"2026-12-14": "0.00"})
+        self.assertNotIn("decisoes", r)
+
+    def test_tsv_f0_adulterado_e_286_imutavel(self):
+        price, signal, agg, manifest = self._tsv_fixture()
+        adulterado = signal.replace(b"\t1.00\t0.00\t", b"\t-1.00\t0.00\t", 1)
+        self.assertNotEqual(adulterado, signal)
+        with self.assertRaisesRegex(ValueError, "manifest_divergente:signal"):
+            self._run_tsv_fixture(price, adulterado, agg, manifest)
+        reduzido = {**manifest, "expected_minutes_per_session": 12}
+        with self.assertRaisesRegex(ValueError, "expected_minutes_imutavel_286"):
+            self._run_tsv_fixture(price, signal, agg, reduzido)
+        sem_contrato = {**manifest, "contract": "WIN"}
+        with self.assertRaisesRegex(ValueError, "contrato_win_explicito"):
+            self._run_tsv_fixture(price, signal, agg, sem_contrato)
+
+    def test_tsv_sessao_incompleta_bloqueia_sem_cobertura(self):
+        # 285 aberturas: sessao excluida -> sem oportunidade comum -> bloqueia
+        price, signal, agg, manifest = self._tsv_fixture(minutes=285)
+        with self.assertRaisesRegex(ValueError, "sem_cobertura_comum"):
+            self._run_tsv_fixture(price, signal, agg, manifest)
 
     def test_json_roundtrip(self):
         bars = _serie()
@@ -598,18 +951,40 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--require-original-broker", action="store_true",
-                        help="CI: falha se futures_lab.paper nao for o broker")
+                        help="CI self-test: falha se futures_lab.paper "
+                             "nao for o broker (execucao TSV ja exige "
+                             "incondicionalmente)")
+    # caminho real: expected_minutes=286 imutavel, sem arg para reduzir
+    parser.add_argument("--prices", help="TSV precos Date/Open/High/Low/Close")
+    parser.add_argument("--signals", help="TSV sinais Date/F0/F3/Open/elegivel")
+    parser.add_argument("--aggression", help="TSV agressao Date/AggBuy/AggSell")
+    parser.add_argument("--manifest", help="JSON manifesto com hashes/sessoes")
     parser.add_argument("--input-json",
-                        help="JSON {manifest, bars, expected_minutes_per_session}")
+                        help="fixture interna JSON {manifest, bars} "
+                             "(286 imutavel tambem aqui)")
     args = parser.parse_args()
+    tsv_args = [args.prices, args.signals, args.aggression, args.manifest]
     if args.self_test:
         self_test(require_original_broker=args.require_original_broker)
+    elif any(tsv_args):
+        if not all(tsv_args):
+            parser.error("--prices/--signals/--aggression/--manifest "
+                         "sao obrigatorios juntos")
+        report = run_tsv_experiment(
+            Path(args.prices).read_bytes(), Path(args.signals).read_bytes(),
+            Path(args.aggression).read_bytes(),
+            json.loads(Path(args.manifest).read_text(encoding="utf-8")))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     elif args.input_json:
         payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
-        bars, manifest, expected = _bars_from_json(payload)
+        if payload.get("expected_minutes_per_session",
+                       EXPECTED_MINUTES_DEFAULT) != EXPECTED_MINUTES_DEFAULT:
+            raise SystemExit("expected_minutes_imutavel_286")
+        bars, manifest, _ = _bars_from_json(payload)
         report = run_experiment(
-            bars, manifest, expected_minutes_per_session=expected,
-            require_original_broker=args.require_original_broker)
+            bars, manifest,
+            expected_minutes_per_session=EXPECTED_MINUTES_DEFAULT,
+            require_original_broker=True)
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         parser.print_help()
