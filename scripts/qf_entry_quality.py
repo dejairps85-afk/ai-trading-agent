@@ -18,8 +18,11 @@ Contrato causal
   no preco de entrada (teste de invariancia cobre isso).
 - Agressao: volumes nativos de agressao compradora/vendedora POR
   BARRA FECHADA, fornecidos pelo chamador a partir de fonte
-  autorizada. Sem agressao (None) ou volume zero = rejeita
-  (fail-closed); nao se reconstrói agressao de volume total.
+  autorizada. Sem agressao (None) ou volume zero = indisponivel
+  (fail-closed, fora da cobertura comum); nao se reconstrói
+  agressao de volume total. NaN/infinito/tipo invalido em preco,
+  agressao ou config e rejeitado na construcao (comparacoes com
+  NaN sao falsas e nao podem aprovar score).
 - Sinal base (ex.: F0) vem de fora (-1/0/+1); este modulo so
   filtra qualidade, nao gera sinal nem inverte lado.
 
@@ -51,9 +54,17 @@ Avaliacao (descritiva, nao promocao)
   derrapagem de 1 tick por perna (tick WIN = 5 pts = R$1/contrato),
   sem dupla contagem. Estresse +1/+2 ticks adicionais por operacao
   completa, mantendo os fills (recontabilidade).
-- Diagnostico pareado em oportunidades comuns (aceitas vs
-  rejeitadas, ignorando ocupacao) e rotulado descritivo: nao isola
-  causalidade do filtro porque a ocupacao difere entre politicas.
+- Cobertura comum (auditoria 7685277649): oportunidade com dado
+  indisponivel para o filtro (agressao ausente/zero na barra ou na
+  continuidade, warmup, lacuna de continuidade, valor nao finito)
+  e mascarada nos DOIS bracos e fora do diagnostico, separada de
+  rejeicao economica (score/imb/resposta/absorcao), que permanece
+  no controle. Inelegiveis e sinais fora da janela tambem ficam
+  fora do universo comum/diagnostico. Precos nunca sao removidos:
+  barras indisponiveis continuam servindo como preco de saida.
+- Diagnostico pareado somente nesse universo comum (aceitas vs
+  rejeitadas economicas, ignorando ocupacao) e rotulado descritivo:
+  nao isola causalidade do filtro porque a ocupacao difere.
 - Comparar sempre na mesma cobertura/custos contra a base sem
   filtro e validar em sessoes ineditas pre-fixadas antes de
   qualquer reconsideracao. Nao reotimizar pesos/limiares vendo o
@@ -64,6 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import unittest
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta
@@ -72,6 +84,19 @@ from decimal import Decimal
 CANDIDATE_ID = "QF-entry-quality-v1"
 # WIN: 1 tick = 5 pontos = R$1,00 por contrato.
 TICK_BRL_WIN = Decimal("1")
+
+
+def _int_estrito(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _real_finito(v) -> bool:
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(float(v)))
+
+
+def _decimal_finito(v) -> bool:
+    return isinstance(v, Decimal) and v.is_finite()
 
 
 @dataclass(frozen=True)
@@ -98,6 +123,41 @@ class EntryQualityConfig:
     custo_brl: Decimal = Decimal("0.51")    # WIN ida e volta, 1x
     slippage_ticks_por_perna: int = 1
     tick_brl: Decimal = TICK_BRL_WIN
+
+    def __post_init__(self):
+        # Finitude/tipos: NaN em peso/limiar aprovaria por comparacao
+        # falsa; denominadores/limites invalidos idem. Pesos e
+        # limiares congelados NAO mudam nesta correcao.
+        if not isinstance(self.candidate_id, str) or not self.candidate_id:
+            raise ValueError("candidate_id_invalido")
+        for nome in ("lookback", "deslocamento_saturacao_ticks",
+                     "resposta_minima_ticks",
+                     "absorcao_resposta_maxima_ticks", "horizonte_min",
+                     "teto_dia", "slippage_ticks_por_perna"):
+            if not _int_estrito(getattr(self, nome)):
+                raise ValueError(f"config_tipo_invalido:{nome}")
+        if self.lookback < 1 or self.deslocamento_saturacao_ticks < 1:
+            raise ValueError("config_denominador_invalido")
+        if self.horizonte_min < 1 or self.teto_dia < 0:
+            raise ValueError("config_limite_invalido")
+        if (self.resposta_minima_ticks < 0
+                or self.absorcao_resposta_maxima_ticks < 0
+                or self.slippage_ticks_por_perna < 0):
+            raise ValueError("config_limite_invalido")
+        for nome in ("peso_imb", "peso_eficiencia", "peso_continuidade",
+                     "peso_deslocamento", "limiar_score",
+                     "dir_imb_minimo", "absorcao_imb_minimo"):
+            if not _real_finito(getattr(self, nome)):
+                raise ValueError(f"config_nao_finita:{nome}")
+        if not _decimal_finito(self.custo_brl) or self.custo_brl < 0:
+            raise ValueError("config_custo_invalido")
+        if not _decimal_finito(self.tick_brl) or self.tick_brl <= 0:
+            raise ValueError("config_tick_invalido")
+        for nome in ("entrada_inicio", "entrada_corte", "flat_by"):
+            if not isinstance(getattr(self, nome), time):
+                raise ValueError(f"config_horario_invalido:{nome}")
+        if not (self.entrada_inicio <= self.entrada_corte <= self.flat_by):
+            raise ValueError("config_janela_invalida")
 
     def fingerprint(self) -> str:
         payload = json.dumps(
@@ -126,14 +186,24 @@ class Bar:
     elegivel: bool = True
 
     def __post_init__(self):
-        if self.sinal_base not in (-1, 0, 1):
+        if not isinstance(self.at, datetime):
+            raise ValueError("timestamp_invalido")
+        if self.at.second or self.at.microsecond:
+            raise ValueError("timestamp_fora_do_minuto")
+        if not _int_estrito(self.sinal_base) or self.sinal_base not in (-1, 0, 1):
             raise ValueError("sinal_base_invalido")
+        if not isinstance(self.elegivel, bool):
+            raise ValueError("elegivel_invalido")
+        for v in (self.open_ticks, self.high_ticks, self.low_ticks,
+                  self.close_ticks):
+            if not _int_estrito(v):
+                raise ValueError("preco_nao_inteiro_ou_nao_finito")
         if not (self.low_ticks <= self.open_ticks <= self.high_ticks
                 and self.low_ticks <= self.close_ticks <= self.high_ticks):
             raise ValueError("ohlc_invalido")
         for v in (self.agressao_compra, self.agressao_venda):
-            if v is not None and v < 0:
-                raise ValueError("agressao_negativa")
+            if v is not None and (not _real_finito(v) or v < 0):
+                raise ValueError("agressao_invalida_ou_nao_finita")
 
 
 @dataclass(frozen=True)
@@ -146,16 +216,24 @@ class Decision:
     features: dict = field(default_factory=dict)
     entry_at: datetime | None = None        # T+1, se houver barra
     entry_open_ticks: int | None = None     # somente Open de T+1
+    # True somente se a oportunidade pertence ao universo de
+    # cobertura comum (dado do filtro disponivel; rejeicao
+    # economica continua comum, indisponibilidade nao).
+    cobertura_comum: bool = False
 
 
 def _imbalance(bar: Bar) -> float | None:
     """Desequilibrio bruto (buy-sell)/(buy+sell); None fail-closed."""
     if bar.agressao_compra is None or bar.agressao_venda is None:
         return None
-    total = bar.agressao_compra + bar.agressao_venda
-    if total <= 0:
+    if not (_real_finito(bar.agressao_compra)
+            and _real_finito(bar.agressao_venda)):
         return None
-    return (bar.agressao_compra - bar.agressao_venda) / total
+    total = bar.agressao_compra + bar.agressao_venda
+    if not math.isfinite(total) or total <= 0:
+        return None
+    imb = (bar.agressao_compra - bar.agressao_venda) / total
+    return imb if math.isfinite(imb) and -1.0 <= imb <= 1.0 else None
 
 
 def _consecutive(prev: Bar, cur: Bar) -> bool:
@@ -174,9 +252,9 @@ def evaluate_signal(bars: list[Bar], idx: int,
     bar = bars[idx]
     side = bar.sinal_base
 
-    def reject(reason, score=None, features=None):
+    def reject(reason, score=None, features=None, comum=False):
         return Decision(bar.at, side, False, reason, score,
-                        features or {})
+                        features or {}, cobertura_comum=comum)
 
     if side == 0:
         return reject("sem_sinal_base")
@@ -234,18 +312,22 @@ def evaluate_signal(bars: list[Bar], idx: int,
         "score": round(score, 6),
     }
 
+    if not all(math.isfinite(v) for v in
+               (dir_imb, eficiencia, continuidade, desloc_norm, score)):
+        return reject("valor_nao_finito")
     if (dir_imb >= config.absorcao_imb_minimo
             and resposta <= config.absorcao_resposta_maxima_ticks):
-        return reject("absorcao_sem_resposta", score, features)
+        return reject("absorcao_sem_resposta", score, features, comum=True)
     if dir_imb < config.dir_imb_minimo:
-        return reject("imb_alinhado_insuficiente", score, features)
+        return reject("imb_alinhado_insuficiente", score, features, comum=True)
     if resposta < config.resposta_minima_ticks:
-        return reject("preco_sem_resposta", score, features)
+        return reject("preco_sem_resposta", score, features, comum=True)
     if score < config.limiar_score:
-        return reject("score_abaixo_limiar", score, features)
+        return reject("score_abaixo_limiar", score, features, comum=True)
 
     return Decision(bar.at, side, True, "aceita", score, features,
-                    entry_at=nxt.at, entry_open_ticks=nxt.open_ticks)
+                    entry_at=nxt.at, entry_open_ticks=nxt.open_ticks,
+                    cobertura_comum=True)
 
 
 def net_brl(side: int, entry_open_ticks: int, exit_open_ticks: int,
@@ -256,6 +338,12 @@ def net_brl(side: int, entry_open_ticks: int, exit_open_ticks: int,
     Derrapagem adversa nas duas pernas (entrada e saida) e estresse
     adicional por operacao completa, sem dupla contagem do custo.
     """
+    if not _int_estrito(side) or side not in (-1, 1):
+        raise ValueError("side_invalido")
+    if not (_int_estrito(entry_open_ticks)
+            and _int_estrito(exit_open_ticks)
+            and _int_estrito(stress_ticks) and stress_ticks >= 0):
+        raise ValueError("preco_ou_estresse_invalido")
     bruto_ticks = side * (exit_open_ticks - entry_open_ticks)
     derrapagem_ticks = 2 * config.slippage_ticks_por_perna + stress_ticks
     return (Decimal(bruto_ticks - derrapagem_ticks) * config.tick_brl
@@ -299,39 +387,58 @@ def _aggregate(trades: list[dict]) -> dict:
     }
 
 
+_MOTIVOS_INDISPONIVEIS = {
+    "agressao_ausente_ou_zero", "agressao_ausente_continuidade",
+    "warmup_insuficiente", "lacuna_continuidade", "valor_nao_finito",
+}
+
+
 def evaluate(bars: list[Bar],
              config: EntryQualityConfig = EntryQualityConfig()) -> dict:
-    """Base sem filtro vs filtrado, mesma cobertura/custos.
+    """Base sem filtro vs filtrado, MESMA cobertura/custos.
 
-    Politica nao-sobreposta com teto/dia nas duas variantes; o
-    diagnostico aceitas-vs-rejeitadas ignora ocupacao (descritivo).
+    Universo comum pre-definido: sinal elegivel na janela, entrada
+    consecutiva ate o corte, dado do filtro disponivel e barra de
+    saida temporal presente. Indisponibilidade mascara os dois
+    bracos (precos preservados para saidas); rejeicao economica
+    fica no controle e fora do tratamento. Diagnostico somente
+    nesse universo. Politica nao-sobreposta com teto/dia.
     """
+    if any(not isinstance(b, Bar) for b in bars):
+        raise ValueError("barra_tipo_invalido")
     ats = [b.at for b in bars]
     if ats != sorted(ats) or len(set(ats)) != len(ats):
         raise ValueError("barras_fora_de_ordem_ou_duplicadas")
     by_at = {b.at: b for b in bars}
-    decisions = [evaluate_signal(bars, i, config)
-                 for i in range(len(bars)) if bars[i].sinal_base != 0]
+    decisoes = [(i, evaluate_signal(bars, i, config))
+                for i in range(len(bars)) if bars[i].sinal_base != 0]
+
+    oportunidades, indisponiveis, fora_universo, sem_saida = [], 0, 0, 0
+    for i, d in decisoes:
+        if not d.cobertura_comum:
+            if d.reason in _MOTIVOS_INDISPONIVEIS:
+                indisponiveis += 1
+            else:  # inelegivel, fora da janela, sem entrada etc.
+                fora_universo += 1
+            continue
+        # Decisao comum ja passou janela/entrada consecutiva.
+        nxt = bars[i + 1]
+        exit_bar = _exit_bar(by_at, nxt.at, config)
+        if exit_bar is None:
+            sem_saida += 1  # mascarada nos dois bracos, sem fill
+            continue
+        oportunidades.append((i, d, nxt, exit_bar))
 
     def run(use_filter: bool) -> list[dict]:
         trades, ocupado_ate, por_dia = [], None, {}
-        for i, bar in enumerate(bars):
-            if bar.sinal_base == 0 or not bar.elegivel:
-                continue
-            if bar.at.time() < config.entrada_inicio or i + 1 >= len(bars):
-                continue
-            nxt = bars[i + 1]
-            if not _consecutive(bar, nxt) or nxt.at.time() > config.entrada_corte:
-                continue
-            if use_filter and not evaluate_signal(bars, i, config).accepted:
+        for i, d, nxt, exit_bar in oportunidades:
+            bar = bars[i]
+            if use_filter and not d.accepted:
                 continue
             if ocupado_ate is not None and nxt.at < ocupado_ate:
                 continue
             if por_dia.get(nxt.at.date(), 0) >= config.teto_dia:
                 continue
-            exit_bar = _exit_bar(by_at, nxt.at, config)
-            if exit_bar is None:
-                continue  # sem preco contemporaneo: nao inventa fill
             por_dia[nxt.at.date()] = por_dia.get(nxt.at.date(), 0) + 1
             ocupado_ate = exit_bar.at
             trades.append({
@@ -346,38 +453,34 @@ def evaluate(bars: list[Bar],
             })
         return trades
 
-    # Diagnostico pareado descritivo (sem ocupacao/teto).
+    # Diagnostico pareado descritivo: somente universo comum,
+    # aceitas vs rejeitadas ECONOMICAS (sem ocupacao/teto).
     diag = {"aceitas": [], "rejeitadas": []}
-    for d in decisions:
-        if d.entry_at is None:
-            # Rejeitada antes de localizar entrada: tenta localizar
-            # so para o diagnostico, sem mudar a decisao.
-            idx = ats.index(d.signal_at)
-            if idx + 1 >= len(bars) or not _consecutive(bars[idx], bars[idx + 1]):
-                continue
-            entry_at, entry_open = bars[idx + 1].at, bars[idx + 1].open_ticks
-            if entry_at.time() > config.entrada_corte:
-                continue
-        else:
-            entry_at, entry_open = d.entry_at, d.entry_open_ticks
-        exit_bar = _exit_bar(by_at, entry_at, config)
-        if exit_bar is None:
-            continue
+    for i, d, nxt, exit_bar in oportunidades:
         item = {
-            "liquido": net_brl(d.side, entry_open, exit_bar.open_ticks, config),
-            "liquido_mais1": net_brl(d.side, entry_open, exit_bar.open_ticks, config, 1),
-            "liquido_mais2": net_brl(d.side, entry_open, exit_bar.open_ticks, config, 2),
+            "liquido": net_brl(d.side, nxt.open_ticks,
+                               exit_bar.open_ticks, config),
+            "liquido_mais1": net_brl(d.side, nxt.open_ticks,
+                                     exit_bar.open_ticks, config, 1),
+            "liquido_mais2": net_brl(d.side, nxt.open_ticks,
+                                     exit_bar.open_ticks, config, 2),
         }
         diag["aceitas" if d.accepted else "rejeitadas"].append(item)
 
     motivos: dict[str, int] = {}
-    for d in decisions:
+    for _, d in decisoes:
         motivos[d.reason] = motivos.get(d.reason, 0) + 1
     return {
         "candidate_id": config.candidate_id,
         "config_fingerprint": config.fingerprint(),
-        "sinais_base": len(decisions),
+        "sinais_base": len(decisoes),
         "motivos": dict(sorted(motivos.items())),
+        "cobertura_comum": {
+            "oportunidades": len(oportunidades),
+            "indisponiveis_mascaradas_dois_bracos": indisponiveis,
+            "fora_universo": fora_universo,
+            "sem_saida_contemporanea_mascaradas": sem_saida,
+        },
         "base_sem_filtro": _aggregate(run(False)),
         "filtrado": _aggregate(run(True)),
         "diagnostico_descritivo_sem_ocupacao": {
@@ -386,6 +489,8 @@ def evaluate(bars: list[Bar],
         "limitacoes": [
             "markout em aberturas M1, nao fill tick a tick",
             "sem stop/alvo intrabar; saida somente temporal",
+            "nao equivale ao C1 stop50/alvo100; integrar mascara "
+            "causal ao driver v2 para comparacao financeira",
             "diagnostico aceitas/rejeitadas nao isola causalidade",
             "pesos/limiares congelados; validar em sessoes ineditas",
         ],
@@ -527,6 +632,99 @@ class EntryQualityTest(unittest.TestCase):
         bars = _serie_boa()
         with self.assertRaises(ValueError):
             evaluate(bars + [bars[-1]])
+
+    def test_nan_e_nao_finitos_rejeitados(self):
+        # Contraprova auditoria 7685277649: NaN passava o score.
+        for buy, sell in ((float("nan"), 200.0), (800.0, float("inf")),
+                          (float("-inf"), 200.0), (True, 200.0)):
+            with self.assertRaises(ValueError):
+                _bar(3, buy=buy, sell=sell, side=1)
+        with self.assertRaises(ValueError):
+            _bar(3, open_t=float("nan"))
+        with self.assertRaises(ValueError):
+            _bar(3, side=1.0)
+        with self.assertRaises(ValueError):
+            _bar(3, side=True)
+        for kw in ({"peso_imb": float("nan")},
+                   {"limiar_score": float("inf")},
+                   {"lookback": 0}, {"lookback": True},
+                   {"deslocamento_saturacao_ticks": 0},
+                   {"custo_brl": Decimal("NaN")},
+                   {"tick_brl": Decimal("Infinity")},
+                   {"horizonte_min": 0}, {"teto_dia": -1}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                EntryQualityConfig(**kw)
+        # Pesos/limiares congelados nao mudaram na correcao.
+        c = EntryQualityConfig()
+        self.assertEqual((c.peso_imb, c.peso_eficiencia,
+                          c.peso_continuidade, c.peso_deslocamento,
+                          c.limiar_score), (0.45, 0.25, 0.20, 0.10, 0.20))
+
+    def test_cobertura_comum_agressao_ausente_mascara_dois_bracos(self):
+        # Contraprova: controle operava sem agressao, tratamento nao.
+        for mutar in ("sinal", "continuidade"):
+            bars = _serie_boa(n=12)
+            if mutar == "sinal":
+                bars[3] = _bar(3, open_t=34012, close_t=34016,
+                               buy=None, sell=None, side=1)
+            else:
+                bars[2] = _bar(2, open_t=34008, close_t=34012,
+                               buy=None, sell=None)
+            rel = evaluate(bars)
+            self.assertEqual(rel["base_sem_filtro"]["operacoes"], 0, mutar)
+            self.assertEqual(rel["filtrado"]["operacoes"], 0, mutar)
+            self.assertEqual(rel["cobertura_comum"]["oportunidades"], 0)
+            self.assertEqual(
+                rel["cobertura_comum"]
+                ["indisponiveis_mascaradas_dois_bracos"], 1)
+            diag = rel["diagnostico_descritivo_sem_ocupacao"]
+            self.assertEqual(diag["aceitas"]["operacoes"], 0)
+            self.assertEqual(diag["rejeitadas"]["operacoes"], 0)
+
+    def test_diagnostico_universo_exclui_inelegivel_e_fora_janela(self):
+        # Contraprova: inelegivel entrava no diagnostico.
+        bars = _serie_boa(n=12)
+        bars[3] = _bar(3, open_t=34012, close_t=34016, side=1,
+                       elegivel=False)
+        rel = evaluate(bars)
+        diag = rel["diagnostico_descritivo_sem_ocupacao"]
+        self.assertEqual((diag["aceitas"]["operacoes"],
+                          diag["rejeitadas"]["operacoes"]), (0, 0))
+        self.assertEqual(rel["base_sem_filtro"]["operacoes"], 0)
+        self.assertEqual(rel["cobertura_comum"]["fora_universo"], 1)
+        # Sinal antes das 09:15 tambem fora do universo/diagnostico.
+        cedo = [_bar(m, hour=9, side=1 if m == 3 else 0)
+                for m in range(12)]
+        rel2 = evaluate(cedo)
+        diag2 = rel2["diagnostico_descritivo_sem_ocupacao"]
+        self.assertEqual((diag2["aceitas"]["operacoes"],
+                          diag2["rejeitadas"]["operacoes"]), (0, 0))
+        self.assertEqual(rel2["base_sem_filtro"]["operacoes"], 0)
+        # Rejeicao economica permanece no controle e no diagnostico.
+        bars3 = _serie_boa(n=12)
+        bars3[3] = _bar(3, open_t=34012, close_t=34012, buy=950,
+                        sell=50, side=1)  # absorcao
+        rel3 = evaluate(bars3)
+        self.assertEqual(rel3["base_sem_filtro"]["operacoes"], 1)
+        self.assertEqual(rel3["filtrado"]["operacoes"], 0)
+        self.assertEqual(
+            rel3["diagnostico_descritivo_sem_ocupacao"]
+            ["rejeitadas"]["operacoes"], 1)
+        self.assertEqual(rel3["cobertura_comum"]["oportunidades"], 1)
+
+    def test_short_aceito_e_cobertura(self):
+        bars, preco = [], 34000
+        for m in range(12):
+            bars.append(_bar(m, open_t=preco, close_t=preco - 4,
+                             buy=200.0, sell=800.0,
+                             side=-1 if m == 3 else 0))
+            preco -= 4
+        d = evaluate_signal(bars, 3)
+        self.assertTrue(d.accepted, d)
+        self.assertTrue(d.cobertura_comum)
+        rel = evaluate(bars)
+        self.assertEqual(rel["filtrado"]["operacoes"], 1)
+        self.assertEqual(rel["base_sem_filtro"]["operacoes"], 1)
 
 
 if __name__ == "__main__":
