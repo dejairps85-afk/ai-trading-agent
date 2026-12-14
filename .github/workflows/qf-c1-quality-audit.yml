@@ -1,0 +1,62 @@
+name: QF C1 quality integration audit
+on:
+  push:
+    branches: [audit/qf-c1-quality-integration]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: de296bb31a1f4b459744d50feb80297d667014dd
+          path: foundation
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Original broker and regression
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+          QF_REQUIRE_ORIGINAL_BROKER: '1'
+        run: |
+          python - <<'PY'
+          import inspect
+          from pathlib import Path
+          import qf_paper_integration as i
+          assert i.BROKER_SOURCE == "futures_lab.paper"
+          assert Path(inspect.getfile(i.PaperBroker)).resolve() == Path("foundation/futures_lab/paper.py").resolve()
+          print("ORIGINAL BROKER VERIFIED")
+          PY
+          python scripts/qf_entry_quality.py
+          python scripts/qf_paper_historical_driver.py --self-test --require-original-broker
+          python scripts/qf_c1_quality_experiment.py --self-test --require-original-broker
+      - name: Reproduce remaining provenance and coverage defects
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+        run: |
+          python - <<'PY'
+          from dataclasses import replace
+          import qf_c1_quality_experiment as q
+          rows=q._serie()
+          m=q._manifest(rows)
+          altered=list(rows)
+          b=altered[3]
+          altered[3]=replace(b,sinal_base=-1)
+          assert q.aggression_sha256(altered)==m.sha256
+          r=q.run_experiment(altered,m,expected_minutes_per_session=12,require_original_broker=True)
+          assert r["manifest"]["verified"]
+          print("DEFECT: altered F0 not rejected by independent expected signal hash")
+          r=q.run_experiment(rows,m,expected_minutes_per_session=12,require_original_broker=True)
+          assert r["controle"]["orders_accepted"]==1
+          assert r["expected_minutes_per_session"]==12
+          print("DEFECT: incomplete session caller override allows trade")
+          r=q.run_experiment(rows,m,require_original_broker=True)
+          assert r["controle"]["excluded_sessions"]==["2026-12-11"]
+          assert r["cobertura_comum"]["aceitas"]==1 and r["daily"][0]["session"]=="2026-12-11"
+          print("DEFECT: excluded session counted in opportunities and daily")
+          PY
