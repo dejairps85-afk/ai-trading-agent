@@ -61,7 +61,7 @@ FEE = {"WIN": Decimal("0.51"), "WDO": Decimal("2.40")}
 TICK = {"WIN": Decimal(5), "WDO": Decimal("0.5")}
 SLIP_TICKS = 2
 _PAIR_PREFIX = {"WIN": ("WIN", "IND"), "WDO": ("WDO", "DOL")}  # (mini, full)
-_CONTRACT_RE = re.compile(r"^(WIN|IND|WDO|DOL)([FGHJKMNQUVXZ])(\d{2})$")
+_CONTRACT_RE = re.compile(r"(WIN|IND|WDO|DOL)([FGHJKMNQUVXZ])(\d{2})")
 
 _BASE_NAMES = ("imbalance_aligned", "log_total", "large_lot_imbalance_aligned")
 _HISTORY_NAMES = (
@@ -101,7 +101,7 @@ def _validate_meta(asset, session, contract_mini, contract_full):
                                    ("full", contract_full, full_prefix)):
         if not isinstance(contract, str):
             raise ValueError(f"contrato_{name}_invalido")
-        m = _CONTRACT_RE.match(contract)
+        m = _CONTRACT_RE.fullmatch(contract)
         if m is None or m.group(1) != prefix:
             raise ValueError(f"contrato_{name}_invalido")
         parsed[name] = m.group(2) + m.group(3)
@@ -145,7 +145,7 @@ def scan_sources(entry, day, symbol, tick, lot):
     lot canonico: 100 (cheio) / 250 (mini), como nas chamadas QF016.
     Sem reimplementar o parser de Trades nem degradar sem o original.
     """
-    if not isinstance(symbol, str) or _CONTRACT_RE.match(symbol) is None:
+    if not isinstance(symbol, str) or _CONTRACT_RE.fullmatch(symbol) is None:
         raise ValueError("contrato_invalido")
     prefix = symbol[:3]
     asset = "WIN" if prefix in ("WIN", "IND") else "WDO"
@@ -295,11 +295,14 @@ def extract_features(full, mini, *, asset, session, contract_mini,
     return records, coverage
 
 
-def _validate_record(rec, asset):
+def _validate_record(rec, asset, session, contract_mini, contract_full):
     """Proveniencia do registro antes de qualquer label futuro."""
-    if not isinstance(rec, FeatureRecord) or not rec.valid:
+    if not isinstance(rec, FeatureRecord) or rec.valid is not True:
         raise ValueError("registro_invalido")
-    if rec.schema_version != FEATURE_SCHEMA_VERSION or rec.asset != asset:
+    if (rec.schema_version != FEATURE_SCHEMA_VERSION or rec.asset != asset
+            or rec.session != session
+            or rec.contract_mini != contract_mini
+            or rec.contract_full != contract_full):
         raise ValueError("registro_proveniencia_divergente")
     _validate_meta(rec.asset, rec.session, rec.contract_mini,
                    rec.contract_full)
@@ -307,7 +310,7 @@ def _validate_record(rec, asset):
             or not START <= rec.bin_start < END
             or rec.decision_at != rec.bin_start + 11
             or rec.bin_start + 21 >= END
-            or rec.side not in (1, -1)):
+            or type(rec.side) is not int or rec.side not in (1, -1)):
         raise ValueError("registro_proveniencia_divergente")
     for feats, n in ((rec.mini_features, 14), (rec.paired_features, 27)):
         if (not isinstance(feats, tuple) or len(feats) != n or any(
@@ -318,17 +321,21 @@ def _validate_record(rec, asset):
         raise ValueError("registro_vetor_inconsistente")
 
 
-def attach_labels(records, prices, *, asset, tick):
+def attach_labels(records, prices, *, asset, session, contract_mini,
+                  contract_full, tick):
     """Label futuro separado: reproduz qf016.examples (markout - custos).
 
-    prices: {segundo: [soma_preco_ticks_x_qtd, qtd]} de scan(). Retorna
+    prices: {segundo: [soma_preco_ticks_x_qtd, qtd]} de scan() da MESMA
+    sessao e do MESMO par cheio/mini declarados em session/contract_mini/
+    contract_full (proveniencia obrigatoria dos precos). Retorna
     (rows, coverage) com rows=(mini14, paired27, label, record_id).
     Proveniencia (asset/contratos/sessao/grade/vetor) e tick canonico
-    sao revalidados; precos malformados levantam ValueError, endpoint
-    ausente apenas conta missing_endpoint (reserva ja feita no sinal).
+    sao revalidados; registro de outra sessao/par, duplicata de
+    identidade (sessao/par/bin) ou de record_id e precos malformados
+    levantam ValueError; endpoint ausente apenas conta
+    missing_endpoint (reserva ja feita no sinal).
     """
-    if asset not in POINT:
-        raise ValueError("asset_desconhecido")
+    _validate_meta(asset, session, contract_mini, contract_full)
     if not isinstance(tick, Decimal) or tick != TICK[asset]:
         raise ValueError("tick_invalido")
     if not isinstance(prices, dict):
@@ -339,12 +346,18 @@ def attach_labels(records, prices, *, asset, tick):
                 or any(type(v) is not int for v in pq)
                 or pq[0] <= 0 or pq[1] <= 0):
             raise ValueError("precos_invalidos")
-    seen = set()
+    if not isinstance(records, (list, tuple)):
+        raise ValueError("registros_invalidos")
+    records = tuple(records)
+    seen_ids, seen_identity = set(), set()
     for rec in records:
-        _validate_record(rec, asset)
-        if rec.record_id in seen:
+        _validate_record(rec, asset, session, contract_mini, contract_full)
+        identity = (rec.asset, rec.session, rec.contract_mini,
+                    rec.contract_full, rec.bin_start)
+        if rec.record_id in seen_ids or identity in seen_identity:
             raise ValueError("registro_duplicado")
-        seen.add(rec.record_id)
+        seen_ids.add(rec.record_id)
+        seen_identity.add(identity)
     tick_value = tick * POINT[asset]
     cost = FEE[asset] + SLIP_TICKS * tick_value
     rows, missing = [], 0
@@ -395,8 +408,7 @@ def _self_test():
         def _equivalence(self, meta, tick):
             k, full, mini, prices = _fixture()
             recs, cov = extract_features(full, mini, **meta)
-            rows, lcov = attach_labels(recs, prices, asset=meta["asset"],
-                                       tick=tick)
+            rows, lcov = attach_labels(recs, prices, tick=tick, **meta)
             ref, rcov = original_examples(full, mini, prices,
                                           meta["asset"], tick)
             self.assertEqual(len(recs), 1)
@@ -460,8 +472,8 @@ def _self_test():
             full[k + 30] = [9000, 1000, 0, 0]
             prices = {k + 41: [34000 * 10, 10], k + 51: [33990 * 10, 10]}
             recs, _ = extract_features(full, mini, **meta_win)
-            rows, lcov = attach_labels(recs, prices, asset="WIN",
-                                       tick=Decimal(5))
+            rows, lcov = attach_labels(recs, prices, tick=Decimal(5),
+                                       **meta_win)
             ref, rcov = original_examples(full, mini, prices, "WIN",
                                           Decimal(5))
             self.assertEqual(lcov["missing_endpoint"], 1)
@@ -483,6 +495,14 @@ def _self_test():
             for meta in bad_meta:
                 with self.assertRaises(ValueError, msg=str(meta)):
                     feature_record(full, mini, k, **meta)
+            # fullmatch: sufixo/quebra de linha nao escapam do contrato
+            for contract in ("WINZ26\n", "WINZ26X", " WINZ26", "WINZ266"):
+                with self.assertRaises(ValueError, msg=repr(contract)):
+                    feature_record(full, mini, k,
+                                   **dict(meta_win, contract_mini=contract))
+                with self.assertRaises(ValueError, msg=repr(contract)):
+                    scan_sources({"path": "x", "sha256": "y", "rows": 0},
+                                 "2026-12-11", contract, Decimal(5), 250)
             with self.assertRaises(ValueError):           # fora da grade
                 feature_record(full, mini, k + 5, **meta_win)
             for mutate in (
@@ -503,16 +523,47 @@ def _self_test():
             k, full, mini, prices = _fixture()
             recs, _ = extract_features(full, mini, **meta_win)
             with self.assertRaises(ValueError):           # tick errado
-                attach_labels(recs, prices, asset="WIN",
-                              tick=Decimal("0.5"))
+                attach_labels(recs, prices, tick=Decimal("0.5"), **meta_win)
             with self.assertRaises(ValueError):           # asset divergente
-                attach_labels(recs, prices, asset="WDO",
-                              tick=Decimal("0.5"))
+                attach_labels(recs, prices, tick=Decimal("0.5"), **meta_wdo)
             with self.assertRaises(ValueError):           # duplicado
-                attach_labels(recs * 2, prices, asset="WIN", tick=Decimal(5))
+                attach_labels(recs * 2, prices, tick=Decimal(5), **meta_win)
             with self.assertRaises(ValueError):           # preco malformado
-                attach_labels(recs, {k + 11: [0, 10]}, asset="WIN",
-                              tick=Decimal(5))
+                attach_labels(recs, {k + 11: [0, 10]}, tick=Decimal(5),
+                              **meta_win)
+            # proveniencia dos precos: outra sessao ou outro par nao casa
+            with self.assertRaises(ValueError):
+                attach_labels(recs, prices, tick=Decimal(5),
+                              **dict(meta_win, session="2026-12-10"))
+            with self.assertRaises(ValueError):
+                attach_labels(recs, prices, tick=Decimal(5),
+                              **dict(meta_win, contract_mini="WINX26",
+                                     contract_full="INDX26"))
+            # registro de outra sessao misturado ao lote
+            other, _ = extract_features(
+                full, mini, **dict(meta_win, session="2026-12-10"))
+            with self.assertRaises(ValueError):
+                attach_labels(recs + other, prices, tick=Decimal(5),
+                              **meta_win)
+            # duplicata de identidade com vetor alterado (record_id difere)
+            from dataclasses import replace
+            altered = replace(
+                recs[0],
+                mini_features=(recs[0].mini_features[0] + 1.0,)
+                + recs[0].mini_features[1:],
+                paired_features=(recs[0].paired_features[0] + 1.0,)
+                + recs[0].paired_features[1:])
+            self.assertNotEqual(altered.record_id, recs[0].record_id)
+            with self.assertRaises(ValueError):
+                attach_labels([recs[0], altered], prices, tick=Decimal(5),
+                              **meta_win)
+            # side bool nao e side inteiro (True == 1 nao passa)
+            with self.assertRaises(ValueError):
+                attach_labels([replace(recs[0], side=True)], prices,
+                              tick=Decimal(5), **meta_win)
+            with self.assertRaises(ValueError):
+                attach_labels([replace(recs[0], valid=1)], prices,
+                              tick=Decimal(5), **meta_win)
 
         def test_scan_original_real(self):
             rows = [["WINZ26", "12/11/2026", "09:20:05", "B1", "170000",
