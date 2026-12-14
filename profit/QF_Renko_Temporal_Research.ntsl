@@ -1,40 +1,156 @@
-// QF Renko Temporal Research - SOMENTE PESQUISA/SIMULADOR, sem ordens reais
-// Etapa C 7684338550: Renko nativo Profit 10R/20R, blocos fechados,
-// relogio temporal em minutos de mercado (nao blocos), limites diario/janela.
-// Galego: compilar no Profit, validar convencao bloco e agressao por bloco,
-// Replay 3x simulador, registrar sinais/fills. Nao alterar QF019/v2/main.
+// QF-Renko-Temporal v1 - QuantumFlow - SOMENTE SIMULADOR/REPLAY
+// Codigo completo. Nao alterar QF019/v2/main.
+// Uso: grafico Renko nativo Profit 10R ou 20R, WIN, Replay 3x, conta Simulador.
+// Sinal causal: agressao SOMENTE de blocos ja fechados ([1],[2],[3]);
+// entrada no bloco corrente apos o fechamento do bloco do sinal.
+// Filtro=0 (F0): desequilibrio do ultimo bloco fechado.
+// Filtro=3 (F3): F0 + persistencia de delta nos 2 blocos anteriores
+//                + deslocamento de preco a favor no bloco do sinal.
+// Relogio de saida em minutos de mercado, nao em blocos Renko.
+// Para rodar: HabilitarSimulador=True e AceitarAgressaoNativa=True
+// somente depois de confirmar rota exclusivamente simulada.
 input
-  HorizonteMin(3);        // 3/5/10/15 pre-fixado
-  TetoDia(10);            // 3/5/10 pre-fixado
-  StopPontos(50);
-  AlvoPontos(100);
-  HoraInicio(915);
-  HoraFimEntrada(1345);
-  HoraFlat(1400);
+  HabilitarSimulador(False);
+  AceitarAgressaoNativa(False);
+  Filtro(3);              // 0=F0, 3=F3, pre-fixado por ensaio
+  ImbalanceMin(0.20);
+  HorizonteMin(5);        // 3/5/10/15 pre-fixado
+  TetoDia(5);             // 3/5/10 pre-fixado
+  GanhoPontos(100.0);
+  StopPontos(50.0);
+  FolgaStop(10.0);
+  Inicio(915);
+  FimEntradas(1345);
+  Zerar(1400);
+
 var
-  sinal, tradesHoje, emPosicao, lado, precoEntrada, minutoEntrada, diaAtual : integer;
-  horaAtual, minutoAtual : integer;
+  agC, agV, total, delta, desequilibrio : Float;
+  sinal, lado, tradesHoje, diaControle, ultimoBlocoOrdem : Integer;
+  minutoAtual, minutoEntrada, barraEntrada : Integer;
+  haviaPosicao, dadosOK, persistente, deslocamento, parametrosOK : Boolean;
+
 begin
-  // TODO Galego: ligar sinal ao QF013 F0/F3 (Plot2) somente bloco fechado:
-  // sinal := QF013...; // +1 compra, -1 venda, 0 nada, apos fechamento bloco
+  // Agressao do ultimo bloco FECHADO. Nunca usar bloco corrente (aberto).
+  agC := AgressionVolBuy[1];
+  agV := AgressionVolSell[1];
+  total := agC + agV;
+  delta := agC - agV;
+  desequilibrio := 0;
+  if total > 0 then
+    desequilibrio := delta / total;
+
+  minutoAtual := (Time div 100) * 60 + (Time mod 100);
+
   sinal := 0;
-  horaAtual := Hour * 100 + Minute;
-  minutoAtual := Hour * 60 + Minute;
-  if Date <> diaAtual then begin diaAtual := Date; tradesHoje := 0; emPosicao := 0; end;
-  // Saida temporal/flat independente do bloco Renko
-  if emPosicao <> 0 then begin
-    if (minutoAtual - minutoEntrada >= HorizonteMin) or (horaAtual >= HoraFlat) then begin
-      // ClosePosition; // somente simulador, apos validar rota
-      emPosicao := 0;
+  lado := 0;
+  persistente := False;
+  deslocamento := False;
+  dadosOK := False;
+  parametrosOK := ((Filtro = 0) or (Filtro = 3)) and
+    (ImbalanceMin > 0) and (ImbalanceMin <= 1) and
+    (HorizonteMin >= 1) and (TetoDia >= 1) and
+    (GanhoPontos > 0) and (StopPontos > 0) and (FolgaStop >= 0) and
+    (Inicio < FimEntradas) and (FimEntradas < Zerar);
+
+  if CurrentBar > 4 then
+  begin
+    dadosOK := (agC >= 0) and (agV >= 0) and (total > 0) and
+      (Date[1] = Date[2]) and (Date[2] = Date[3]) and
+      (Time[3] >= Inicio);
+    if dadosOK and parametrosOK then
+    begin
+      if desequilibrio >= ImbalanceMin then lado := 1
+      else if desequilibrio <= -ImbalanceMin then lado := -1;
+
+      if lado <> 0 then
+      begin
+        persistente :=
+          (AgressionVolBuy[2] + AgressionVolSell[2] > 0) and
+          (AgressionVolBuy[3] + AgressionVolSell[3] > 0) and
+          (lado * (AgressionVolBuy[2] - AgressionVolSell[2]) > 0) and
+          (lado * (AgressionVolBuy[3] - AgressionVolSell[3]) > 0);
+        deslocamento := (lado * (Close[1] - Open[1]) > 0);
+        if (Filtro = 0) or ((Filtro = 3) and persistente and deslocamento) then
+          sinal := lado;
+      end;
     end;
   end;
-  // Entrada: bloco fechado, janela, teto, sem posicao
-  if (emPosicao = 0) and (sinal <> 0) and (tradesHoje < TetoDia)
-     and (horaAtual >= HoraInicio) and (horaAtual <= HoraFimEntrada) then begin
-    lado := sinal; precoEntrada := Close; minutoEntrada := minutoAtual;
-    tradesHoje := tradesHoje + 1; emPosicao := 1;
-    // if lado > 0 then BuyAtMarket else SellShortAtMarket; // simulador apenas
-  end;
+
   Plot(sinal);
-  Plot2(tradesHoje);
+  Plot2(desequilibrio);
+  Plot3(total);
+  Plot4(tradesHoje);
+
+  if diaControle <> Date then
+  begin
+    diaControle := Date;
+    tradesHoje := 0;
+    ultimoBlocoOrdem := -1;
+    barraEntrada := -1;
+    minutoEntrada := -1;
+  end;
+
+  if HasPosition and (not haviaPosicao) then
+  begin
+    barraEntrada := CurrentBar;
+    minutoEntrada := minutoAtual;
+  end;
+  if (not HasPosition) and haviaPosicao then
+  begin
+    ultimoBlocoOrdem := CurrentBar;
+    barraEntrada := -1;
+    minutoEntrada := -1;
+  end;
+  haviaPosicao := HasPosition;
+
+  if HabilitarSimulador and AceitarAgressaoNativa and parametrosOK then
+  begin
+    if (Time >= Zerar) or (Time < Inicio) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimoBlocoOrdem := CurrentBar;
+    end
+    else if HasPosition then
+    begin
+      // Saida temporal em minutos de mercado + flat, independente do Renko.
+      if (minutoEntrada < 0) or
+         (minutoAtual - minutoEntrada >= HorizonteMin) or
+         (Time >= Zerar) then
+      begin
+        CancelPendingOrders;
+        ClosePosition;
+        ultimoBlocoOrdem := CurrentBar;
+      end
+      else if IsBought then
+      begin
+        SellToCoverLimit(BuyPrice + GanhoPontos, 1);
+        SellToCoverStop(BuyPrice - StopPontos,
+                        BuyPrice - StopPontos - FolgaStop, 1);
+      end
+      else if IsSold then
+      begin
+        BuyToCoverLimit(SellPrice - GanhoPontos, 1);
+        BuyToCoverStop(SellPrice + StopPontos,
+                       SellPrice + StopPontos + FolgaStop, 1);
+      end;
+    end
+    else if (Time >= Inicio) and (Time <= FimEntradas) and
+       dadosOK and (sinal <> 0) and (tradesHoje < TetoDia) and
+       (CurrentBar <> ultimoBlocoOrdem) and (not HasPendingOrders) then
+    begin
+      if sinal = 1 then
+      begin
+        BuyAtMarket(1);
+        tradesHoje := tradesHoje + 1;
+        ultimoBlocoOrdem := CurrentBar;
+      end
+      else if sinal = -1 then
+      begin
+        SellShortAtMarket(1);
+        tradesHoje := tradesHoje + 1;
+        ultimoBlocoOrdem := CurrentBar;
+      end;
+    end;
+  end;
 end;
