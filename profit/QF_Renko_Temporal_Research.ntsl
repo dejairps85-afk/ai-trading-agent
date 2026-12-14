@@ -1,4 +1,9 @@
-// QF-Renko-Temporal v2 - QuantumFlow - SOMENTE SIMULADOR/REPLAY
+// QF-Renko-Temporal v3 - QuantumFlow - SOMENTE SIMULADOR/REPLAY
+// v3: leituras posicionais (Date/Time/Agression/Close/Open com offset)
+// movidas para variaveis incondicionais no inicio, antes de qualquer
+// calculo/condicional (avisos posicionais do compilador); warmup
+// explicito (CurrentBar > 4) antes do calculo do sinal. Hipotese,
+// parametros e logica inalterados em relacao a v2.
 // Codigo completo. Nao alterar QF019/v2/main.
 // Uso: grafico Renko nativo Profit 10R ou 20R, WIN, Replay 3x, conta Simulador.
 // Sinal causal: agressao SOMENTE de blocos ja fechados ([1],[2],[3]);
@@ -28,22 +33,48 @@ input
   Zerar(1400);
 
 var
-  agC, agV, total, deltaAgressao, desequilibrio : Float;
+  agC, agV, agC2, agV2, agC3, agV3 : Float;
+  abertura1QF, fechamento1QF : Float;
+  total, deltaAgressao, desequilibrio : Float;
   sinal, lado, tradesHoje, diaControle, ultimoBlocoOrdem : Integer;
   minutoAtual, minutoEntrada, barraEntrada : Integer;
+  dataAtualQF, data1QF, data2QF, data3QF : Integer;
+  horaAtualQF, hora3QF : Integer;
   haviaPosicao, dadosOK, persistente, deslocamento, parametrosOK : Boolean;
+  aquecimentoOK : Boolean;
 
 begin
-  // Agressao do ultimo bloco FECHADO. Nunca usar bloco corrente (aberto).
+  // Leituras posicionais INCONDICIONAIS, antes de qualquer calculo ou
+  // condicional: toda serie com offset e lida aqui, sempre, para nao
+  // gerar aviso posicional nem desalinhar os buffers. O restante do
+  // codigo usa somente estas variaveis, nunca Date/Time/Agression/
+  // Close/Open direto dentro de if.
+  dataAtualQF := Date;
+  data1QF := Date[1];
+  data2QF := Date[2];
+  data3QF := Date[3];
+  horaAtualQF := Time;
+  hora3QF := Time[3];
+  // Agressao somente de blocos FECHADOS. Nunca usar bloco corrente (aberto).
   agC := AgressionVolBuy[1];
   agV := AgressionVolSell[1];
+  agC2 := AgressionVolBuy[2];
+  agV2 := AgressionVolSell[2];
+  agC3 := AgressionVolBuy[3];
+  agV3 := AgressionVolSell[3];
+  abertura1QF := Open[1];
+  fechamento1QF := Close[1];
+
+  // Warmup: so calcula sinal com historico suficiente para [3].
+  aquecimentoOK := CurrentBar > 4;
+
   total := agC + agV;
   deltaAgressao := agC - agV;
   desequilibrio := 0;
   if total > 0 then
     desequilibrio := deltaAgressao / total;
 
-  minutoAtual := TimeToMinutes(Time);
+  minutoAtual := TimeToMinutes(horaAtualQF);
 
   sinal := 0;
   lado := 0;
@@ -56,11 +87,11 @@ begin
     (GanhoPontos > 0) and (StopPontos > 0) and (FolgaStop >= 0) and
     (InicioQF < FimEntradas) and (FimEntradas < Zerar);
 
-  if CurrentBar > 4 then
+  if aquecimentoOK then
   begin
     dadosOK := (agC >= 0) and (agV >= 0) and (total > 0) and
-      (Date[1] = Date[2]) and (Date[2] = Date[3]) and
-      (Time[3] >= InicioQF);
+      (data1QF = data2QF) and (data2QF = data3QF) and
+      (hora3QF >= InicioQF);
     if dadosOK and parametrosOK then
     begin
       if desequilibrio >= ImbalanceMin then lado := 1
@@ -69,11 +100,11 @@ begin
       if lado <> 0 then
       begin
         persistente :=
-          (AgressionVolBuy[2] + AgressionVolSell[2] > 0) and
-          (AgressionVolBuy[3] + AgressionVolSell[3] > 0) and
-          (lado * (AgressionVolBuy[2] - AgressionVolSell[2]) > 0) and
-          (lado * (AgressionVolBuy[3] - AgressionVolSell[3]) > 0);
-        deslocamento := (lado * (Close[1] - Open[1]) > 0);
+          (agC2 + agV2 > 0) and
+          (agC3 + agV3 > 0) and
+          (lado * (agC2 - agV2) > 0) and
+          (lado * (agC3 - agV3) > 0);
+        deslocamento := (lado * (fechamento1QF - abertura1QF) > 0);
         if (Filtro = 0) or ((Filtro = 3) and persistente and deslocamento) then
           sinal := lado;
       end;
@@ -85,9 +116,9 @@ begin
   Plot3(total);
   Plot4(tradesHoje);
 
-  if diaControle <> Date then
+  if diaControle <> dataAtualQF then
   begin
-    diaControle := Date;
+    diaControle := dataAtualQF;
     tradesHoje := 0;
     ultimoBlocoOrdem := -1;
     barraEntrada := -1;
@@ -109,7 +140,7 @@ begin
 
   if HabilitarSimulador and AceitarAgressaoNativa and parametrosOK then
   begin
-    if (Time >= Zerar) or (Time < InicioQF) then
+    if (horaAtualQF >= Zerar) or (horaAtualQF < InicioQF) then
     begin
       if HasPendingOrders then CancelPendingOrders;
       if HasPosition then ClosePosition;
@@ -122,7 +153,7 @@ begin
       // Atraso possivel alem do horizonte/flat ate fechar nova barra/bloco.
       if (minutoEntrada < 0) or
          (minutoAtual - minutoEntrada >= HorizonteMin) or
-         (Time >= Zerar) then
+         (horaAtualQF >= Zerar) then
       begin
         CancelPendingOrders;
         ClosePosition;
@@ -141,7 +172,7 @@ begin
                        SellPrice + StopPontos + FolgaStop, 1);
       end;
     end
-    else if (Time >= InicioQF) and (Time <= FimEntradas) and
+    else if (horaAtualQF >= InicioQF) and (horaAtualQF <= FimEntradas) and
        dadosOK and (sinal <> 0) and (tradesHoje < TetoDia) and
        (CurrentBar <> ultimoBlocoOrdem) and (not HasPendingOrders) then
     begin
