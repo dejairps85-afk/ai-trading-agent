@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 ROOTS = ("WIN", "WDO", "IND", "DOL")
+DEFAULT_CODES = ("WINZ26", "WDOF27", "INDZ26", "DOLF27")
 CONTRACT = re.compile(r"(WIN|WDO|IND|DOL)[FGHJKMNQUVXZ][0-9]{2}")
 
 
@@ -96,7 +97,18 @@ def poll(api, symbols, seconds):
                     levels_max=m["levels_max"]) for s, m in measurements.items()}
 
 
-def sample(api, start, end, seconds=10, check=False):
+def contract_codes(codes):
+    if len(codes) != 4 or any(not CONTRACT.fullmatch(s) for s in codes):
+        raise ValueError("Informe os quatro códigos de vencimento B3, sem aliases")
+    by_root = {s[:3]: s for s in codes}
+    if (set(by_root) != set(ROOTS) or by_root["WIN"][3:] != by_root["IND"][3:] or
+            by_root["WDO"][3:] != by_root["DOL"][3:]):
+        raise ValueError("O cheio e o mini precisam ter o mesmo vencimento")
+    return tuple(by_root[r] for r in ROOTS)
+
+
+def sample(api, start, end, seconds=10, check=False, codes=DEFAULT_CODES):
+    codes = contract_codes(codes)
     terminal = require_demo(api)
     symbols = api.symbols_get()
     if symbols is None:
@@ -114,7 +126,6 @@ def sample(api, start, end, seconds=10, check=False):
                   native_contract_identity_verified=False, symbols={}, orders_sent=0)
     # Small explicit research sample: Dec/26 índice, Jan/27 dólar.
     # Prefixes/continuous series are inventory only, never a B3 identification.
-    codes = ("WINZ26", "INDZ26", "WDOF27", "DOLF27")
     result["canonical_exact_matches"] = explicit_contracts[:40]
     for s in codes:
         require_demo(api)
@@ -153,6 +164,7 @@ def main():
     p.add_argument("--utc-start", required=True)
     p.add_argument("--minutes", type=int, default=5, choices=range(1, 61))
     p.add_argument("--poll-seconds", type=int, default=10, choices=range(1, 121))
+    p.add_argument("--symbols", nargs=4, default=DEFAULT_CODES)
     p.add_argument("--check-only", action="store_true")
     a = p.parse_args()
     start = datetime.fromisoformat(a.utc_start.replace("Z", "+00:00"))
@@ -164,7 +176,7 @@ def main():
     try:
         print(json.dumps(sample(api, start.astimezone(timezone.utc),
                                 start + timedelta(minutes=a.minutes), a.poll_seconds,
-                                a.check_only), indent=2, allow_nan=False))
+                                a.check_only, a.symbols), indent=2, allow_nan=False))
     finally:
         api.shutdown()
 
