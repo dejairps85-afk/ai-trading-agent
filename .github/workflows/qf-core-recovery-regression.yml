@@ -1,0 +1,52 @@
+name: QuantumFlow original core regression
+on:
+  push:
+    branches: [research/qf-core-recovery]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Pinned research dependencies
+        run: python -m pip install scikit-learn==1.8.0 pyarrow==26.0.1
+      - name: Verify original book, OFI, flow and ML tests
+        run: |
+          python - <<'PY'
+          import pathlib, unittest
+          from fnmatch import fnmatch
+          patterns = ('test_profit_flow*.py','test_profit_trade_parquet*.py','test_research_order_book*.py','test_umdf_ofi*.py','test_research_forest*.py','test_research_ensemble*.py','test_walk_forward*.py')
+          loader=unittest.TestLoader()
+          suite=unittest.TestSuite()
+          names=[]
+          for p in sorted(pathlib.Path('tests').glob('test_*.py')):
+              if any(fnmatch(p.name,pat) for pat in patterns):
+                  names.append(p.name)
+                  suite.addTests(loader.discover('tests',pattern=p.name))
+          print("RECOVERED TEST FILES", names)
+          assert names and suite.countTestCases()>0
+          result=unittest.TextTestRunner(verbosity=1).run(suite)
+          if not result.wasSuccessful(): raise SystemExit(1)
+          PY
+      - name: Existing multi-day, confidence and cost-aware training fixtures
+        env:
+          PYTHONPATH: ${{ github.workspace }}/scripts:${{ github.workspace }}
+        run: |
+          python - <<'PY'
+          import pathlib, unittest
+          paths=[p for p in sorted(pathlib.Path('scripts').glob('test_*.py')) if any(x in p.name for x in ('profit_rf_multiday','profit_rf_confidence','qf016'))]
+          print("RECOVERED TRAINING TEST FILES",[p.name for p in paths])
+          assert paths
+          suite=unittest.TestSuite()
+          for p in paths:
+              suite.addTests(unittest.defaultTestLoader.discover('scripts',pattern=p.name))
+          assert suite.countTestCases()>0
+          result=unittest.TextTestRunner(verbosity=1).run(suite)
+          if not result.wasSuccessful(): raise SystemExit(1)
+          PY
