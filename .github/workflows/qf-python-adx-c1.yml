@@ -1,0 +1,38 @@
+name: QF Python C1 ADX research
+on:
+  push:
+    branches: [research/qf-python-adx-c1]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: de296bb31a1f4b459744d50feb80297d667014dd
+          path: foundation
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify source and test research pipeline
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+          QF_REQUIRE_ORIGINAL_BROKER: '1'
+        run: |
+          python -m compileall -q scripts/qf019_regime_probe.py scripts/qf_c1_adx_experiment.py
+          python - <<'PY'
+          import inspect
+          from pathlib import Path
+          import qf_paper_integration as i
+          assert i.BROKER_SOURCE == "futures_lab.paper"
+          assert Path(inspect.getfile(i.PaperBroker)).resolve() == Path("foundation/futures_lab/paper.py").resolve()
+          print("Original broker verified")
+          PY
+          python scripts/qf019_regime_probe.py
+          python scripts/qf_c1_adx_experiment.py --self-test
