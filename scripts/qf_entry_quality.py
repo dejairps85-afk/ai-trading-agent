@@ -25,6 +25,12 @@ Contrato causal
   NaN sao falsas e nao podem aprovar score).
 - Sinal base (ex.: F0) vem de fora (-1/0/+1); este modulo so
   filtra qualidade, nao gera sinal nem inverte lado.
+- Fronteiras (auditoria 7685353441): precos OHLC e de entrada/
+  saida estritamente positivos; timestamp aware no relogio de
+  parede America/Sao_Paulo (naive ou outro fuso rejeitados, sem
+  conversao silenciosa); config no dominio -- pesos em [0,1]
+  somando 1, limiares de score/imb em [-1,1], absorcao em [0,1],
+  horarios de janela naive (hora de parede SP).
 
 Features (todas na direcao do sinal, barra T fechada)
 ------------------------------------------------------
@@ -80,10 +86,12 @@ import unittest
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 CANDIDATE_ID = "QF-entry-quality-v1"
 # WIN: 1 tick = 5 pontos = R$1,00 por contrato.
 TICK_BRL_WIN = Decimal("1")
+SP_TZ = ZoneInfo("America/Sao_Paulo")
 
 
 def _int_estrito(v) -> bool:
@@ -149,12 +157,26 @@ class EntryQualityConfig:
                      "dir_imb_minimo", "absorcao_imb_minimo"):
             if not _real_finito(getattr(self, nome)):
                 raise ValueError(f"config_nao_finita:{nome}")
+        pesos = (self.peso_imb, self.peso_eficiencia,
+                 self.peso_continuidade, self.peso_deslocamento)
+        if any(not 0.0 <= w <= 1.0 for w in pesos):
+            raise ValueError("config_peso_fora_dominio")
+        if abs(sum(pesos) - 1.0) > 1e-9:
+            raise ValueError("config_pesos_soma_diferente_1")
+        if not -1.0 <= self.limiar_score <= 1.0:
+            raise ValueError("config_limiar_score_fora_dominio")
+        if not -1.0 <= self.dir_imb_minimo <= 1.0:
+            raise ValueError("config_dir_imb_minimo_fora_dominio")
+        if not 0.0 <= self.absorcao_imb_minimo <= 1.0:
+            raise ValueError("config_absorcao_imb_fora_dominio")
         if not _decimal_finito(self.custo_brl) or self.custo_brl < 0:
             raise ValueError("config_custo_invalido")
         if not _decimal_finito(self.tick_brl) or self.tick_brl <= 0:
             raise ValueError("config_tick_invalido")
         for nome in ("entrada_inicio", "entrada_corte", "flat_by"):
-            if not isinstance(getattr(self, nome), time):
+            horario = getattr(self, nome)
+            if not isinstance(horario, time) or horario.tzinfo is not None:
+                # Hora de parede SP; time aware nao tem data p/ offset.
                 raise ValueError(f"config_horario_invalido:{nome}")
         if not (self.entrada_inicio <= self.entrada_corte <= self.flat_by):
             raise ValueError("config_janela_invalida")
@@ -171,8 +193,8 @@ class EntryQualityConfig:
 class Bar:
     """Barra M1 fechada. Precos em ticks inteiros (WIN: pts/5).
 
-    `at` e o inicio do minuto (America/Sao_Paulo, naive por
-    convencao do chamador). Agressao None = fonte nao forneceu.
+    `at` e o inicio do minuto, aware no relogio de parede
+    America/Sao_Paulo. Agressao None = fonte nao forneceu.
     """
 
     at: datetime
@@ -188,6 +210,15 @@ class Bar:
     def __post_init__(self):
         if not isinstance(self.at, datetime):
             raise ValueError("timestamp_invalido")
+        if self.at.tzinfo is None or self.at.utcoffset() is None:
+            raise ValueError("timestamp_naive_sem_fuso")
+        # Relogio de parede SP: offset precisa ser o de SP para
+        # essa hora local (aceita ZoneInfo SP ou offset fixo igual;
+        # rejeita UTC/outro fuso sem converter silenciosamente,
+        # pois .time()/.date() sao a janela/sessao da decisao).
+        esperado = self.at.replace(tzinfo=SP_TZ).utcoffset()
+        if self.at.utcoffset() != esperado:
+            raise ValueError("timestamp_fora_fuso_sao_paulo")
         if self.at.second or self.at.microsecond:
             raise ValueError("timestamp_fora_do_minuto")
         if not _int_estrito(self.sinal_base) or self.sinal_base not in (-1, 0, 1):
@@ -198,6 +229,8 @@ class Bar:
                   self.close_ticks):
             if not _int_estrito(v):
                 raise ValueError("preco_nao_inteiro_ou_nao_finito")
+            if v <= 0:
+                raise ValueError("preco_nao_positivo")
         if not (self.low_ticks <= self.open_ticks <= self.high_ticks
                 and self.low_ticks <= self.close_ticks <= self.high_ticks):
             raise ValueError("ohlc_invalido")
@@ -344,6 +377,8 @@ def net_brl(side: int, entry_open_ticks: int, exit_open_ticks: int,
             and _int_estrito(exit_open_ticks)
             and _int_estrito(stress_ticks) and stress_ticks >= 0):
         raise ValueError("preco_ou_estresse_invalido")
+    if entry_open_ticks <= 0 or exit_open_ticks <= 0:
+        raise ValueError("preco_nao_positivo")
     bruto_ticks = side * (exit_open_ticks - entry_open_ticks)
     derrapagem_ticks = 2 * config.slippage_ticks_por_perna + stress_ticks
     return (Decimal(bruto_ticks - derrapagem_ticks) * config.tick_brl
@@ -502,7 +537,7 @@ def _bar(minute: int, open_t=34000, close_t=None, buy=800.0, sell=200.0,
          side=0, day=11, hour=10, high_t=None, low_t=None, **kw) -> Bar:
     close_t = open_t + 4 if close_t is None else close_t
     return Bar(
-        at=datetime(2026, 12, day, hour, minute),
+        at=datetime(2026, 12, day, hour, minute, tzinfo=SP_TZ),
         open_ticks=open_t, close_ticks=close_t,
         high_ticks=max(open_t, close_t) + 2 if high_t is None else high_t,
         low_ticks=min(open_t, close_t) - 2 if low_t is None else low_t,
@@ -535,7 +570,7 @@ class EntryQualityTest(unittest.TestCase):
         mutadas = bars[:4] + [
             _bar(4, open_t=34016, close_t=30000, buy=0, sell=99999,
                  high_t=40000, low_t=29000),
-            _bar(5, open_t=1, close_t=1, buy=0, sell=99999, side=-1),
+            _bar(5, open_t=10, close_t=10, buy=0, sell=99999, side=-1),
             _bar(6, open_t=99999, close_t=99999, side=1),
         ]
         depois = evaluate_signal(mutadas, 3)
@@ -711,6 +746,61 @@ class EntryQualityTest(unittest.TestCase):
             rel3["diagnostico_descritivo_sem_ocupacao"]
             ["rejeitadas"]["operacoes"], 1)
         self.assertEqual(rel3["cobertura_comum"]["oportunidades"], 1)
+
+    def test_preco_positivo_fronteira(self):
+        # OHLC consistente mas zero/negativo nao e preco WIN valido.
+        for base in (0, -100):
+            with self.assertRaises(ValueError):
+                _bar(3, open_t=base, close_t=base, high_t=base,
+                     low_t=base)
+        with self.assertRaises(ValueError):
+            _bar(3, open_t=34000, close_t=34004, low_t=0)
+        for entrada, saida in ((0, 34010), (34000, 0), (-1, 34010)):
+            with self.assertRaises(ValueError):
+                net_brl(1, entrada, saida)
+        self.assertEqual(net_brl(1, 1, 2), Decimal("-1.51"))
+
+    def test_timestamp_sp_fronteira(self):
+        from datetime import timezone
+        def barra(at):
+            return Bar(at=at, open_ticks=34000, high_ticks=34006,
+                       low_ticks=33998, close_ticks=34004,
+                       agressao_compra=800.0, agressao_venda=200.0)
+        # SP aware aceito; offset fixo -03 (igual ao de SP em
+        # 2026) tambem, pois a hora de parede e a mesma.
+        barra(datetime(2026, 12, 11, 10, 0, tzinfo=SP_TZ))
+        barra(datetime(2026, 12, 11, 10, 0,
+                       tzinfo=timezone(timedelta(hours=-3))))
+        with self.assertRaises(ValueError):  # naive
+            barra(datetime(2026, 12, 11, 10, 0))
+        with self.assertRaises(ValueError):  # UTC nao converte
+            barra(datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc))
+        with self.assertRaises(ValueError):  # fora do minuto
+            barra(datetime(2026, 12, 11, 10, 0, 30, tzinfo=SP_TZ))
+
+    def test_config_dominio_pesos_soma_1(self):
+        # Pesos validos alternativos somando 1 sao aceitos (a
+        # hipotese congelada continua sendo o default).
+        EntryQualityConfig(peso_imb=0.4, peso_eficiencia=0.3,
+                           peso_continuidade=0.2, peso_deslocamento=0.1)
+        for kw in ({"peso_imb": 0.46},            # soma 1,01
+                   {"peso_imb": 0.44},            # soma 0,99
+                   {"peso_imb": -0.1, "peso_eficiencia": 0.8},
+                   {"peso_imb": 1.1, "peso_eficiencia": -0.1},
+                   {"limiar_score": 1.01}, {"limiar_score": -1.01},
+                   {"dir_imb_minimo": 1.01}, {"dir_imb_minimo": -1.01},
+                   {"absorcao_imb_minimo": 1.01},
+                   {"absorcao_imb_minimo": -0.01}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                EntryQualityConfig(**kw)
+        from datetime import timezone
+        with self.assertRaises(ValueError):
+            EntryQualityConfig(
+                entrada_inicio=time(9, 15, tzinfo=timezone.utc))
+        c = EntryQualityConfig()
+        self.assertAlmostEqual(
+            c.peso_imb + c.peso_eficiencia + c.peso_continuidade
+            + c.peso_deslocamento, 1.0)
 
     def test_short_aceito_e_cobertura(self):
         bars, preco = [], 34000
