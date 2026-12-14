@@ -1,0 +1,50 @@
+name: QF paper stop v2 audit
+on:
+  push:
+    branches: [audit/qf-paper-stop-v2]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: de296bb31a1f4b459744d50feb80297d667014dd
+          path: foundation
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify source, policy and synthetic suites
+        env:
+          PYTHONPATH: ${{ github.workspace }}/foundation:${{ github.workspace }}/scripts
+          QF_REQUIRE_ORIGINAL_BROKER: '1'
+        run: |
+          git -C foundation rev-parse HEAD
+          python -m compileall -q scripts/qf_paper_gate.py scripts/qf_paper_integration.py scripts/qf_paper_historical_driver.py
+          python - <<'PY'
+          import inspect
+          from pathlib import Path
+          from decimal import Decimal
+          import qf_paper_integration as i
+          import qf_paper_historical_driver as d
+          import qf_paper_gate as g
+          source = Path(inspect.getfile(i.PaperBroker)).resolve()
+          print("BROKER_SOURCE:", i.BROKER_SOURCE, source)
+          if i.BROKER_SOURCE != "futures_lab.paper" or source != Path("foundation/futures_lab/paper.py").resolve():
+              raise SystemExit("Incorrect original broker source")
+          if g.MIN_COST_BRL != {"WIN": Decimal("0.51"), "WDO": Decimal("2.40")} or d.FrozenConfig().cost_brl != Decimal("0.51"):
+              raise SystemExit("Incorrect fee policy")
+          d.self_test(require_original_broker=True)
+          i.self_test(require_original_broker=True)
+          PY
+          python scripts/qf_paper_gate.py --self-test
+      - name: Foundation regression
+        working-directory: foundation
+        run: |
+          python -m unittest discover -s tests -p 'test*.py' -v
