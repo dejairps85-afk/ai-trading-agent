@@ -1,0 +1,40 @@
+// QF Renko Temporal Research - SOMENTE PESQUISA/SIMULADOR, sem ordens reais
+// Etapa C 7684338550: Renko nativo Profit 10R/20R, blocos fechados,
+// relogio temporal em minutos de mercado (nao blocos), limites diario/janela.
+// Galego: compilar no Profit, validar convencao bloco e agressao por bloco,
+// Replay 3x simulador, registrar sinais/fills. Nao alterar QF019/v2/main.
+input
+  HorizonteMin(3);        // 3/5/10/15 pre-fixado
+  TetoDia(10);            // 3/5/10 pre-fixado
+  StopPontos(50);
+  AlvoPontos(100);
+  HoraInicio(915);
+  HoraFimEntrada(1345);
+  HoraFlat(1400);
+var
+  sinal, tradesHoje, emPosicao, lado, precoEntrada, minutoEntrada, diaAtual : integer;
+  horaAtual, minutoAtual : integer;
+begin
+  // TODO Galego: ligar sinal ao QF013 F0/F3 (Plot2) somente bloco fechado:
+  // sinal := QF013...; // +1 compra, -1 venda, 0 nada, apos fechamento bloco
+  sinal := 0;
+  horaAtual := Hour * 100 + Minute;
+  minutoAtual := Hour * 60 + Minute;
+  if Date <> diaAtual then begin diaAtual := Date; tradesHoje := 0; emPosicao := 0; end;
+  // Saida temporal/flat independente do bloco Renko
+  if emPosicao <> 0 then begin
+    if (minutoAtual - minutoEntrada >= HorizonteMin) or (horaAtual >= HoraFlat) then begin
+      // ClosePosition; // somente simulador, apos validar rota
+      emPosicao := 0;
+    end;
+  end;
+  // Entrada: bloco fechado, janela, teto, sem posicao
+  if (emPosicao = 0) and (sinal <> 0) and (tradesHoje < TetoDia)
+     and (horaAtual >= HoraInicio) and (horaAtual <= HoraFimEntrada) then begin
+    lado := sinal; precoEntrada := Close; minutoEntrada := minutoAtual;
+    tradesHoje := tradesHoje + 1; emPosicao := 1;
+    // if lado > 0 then BuyAtMarket else SellShortAtMarket; // simulador apenas
+  end;
+  Plot(sinal);
+  Plot2(tradesHoje);
+end;
