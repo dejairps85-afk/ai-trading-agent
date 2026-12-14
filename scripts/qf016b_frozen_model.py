@@ -24,21 +24,66 @@ decisao para modelo QF016B JA treinado e congelado. Este modulo:
     executavel) + cortes originais fixos >0 e >1 tick. Nenhum plano de
     gate e gerado a partir de markout proxy.
 """
+import ast
 import hashlib
 import json
 import math
+import os
+from types import MappingProxyType
 from dataclasses import dataclass
 from datetime import date
 
-MANIFEST_SCHEMA = "qf016b-frozen-model-v1"
+MANIFEST_SCHEMA = "qf016b-frozen-model-v2"
 FEATURE_SCHEMA_VERSION = "qf016-features-v1"
 SCOPE_SIZE = {"mini": 14, "paired": 27}
 TICK_BRL = {"WIN": 1.0, "WDO": 5.0}      # 1 tick: WIN 5pts*0.20; WDO 0.5*10
 RIDGE_ALPHA = 10.0                        # desenho congelado QF016B
 RF_MAX_DEPTH = 4                          # qf016_cost_aware_rf original
+RF_N_ESTIMATORS = 100                     # configuracao de pesquisa congelada
 MIN_TRAINING_SESSIONS = 5
 MIN_EMBARGO_SESSIONS = 1
 CUT_POLICIES = ("gt_0", "gt_1tick")
+
+
+def _adapter_feature_names():
+    """Ordem exata lida (AST, sem executar) do adaptador QF016 ao lado.
+
+    Importar o adaptador executaria os modulos originais de tape; ler as
+    constantes _BASE_NAMES/_HISTORY_NAMES da fonte mantem uma unica fonte
+    de verdade para a ordem sem efeito colateral. Ausente/divergente =
+    fail-closed na importacao deste modulo.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "qf016_feature_adapter.py")
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and \
+                isinstance(node.targets[0], ast.Name) and \
+                node.targets[0].id in ("_BASE_NAMES", "_HISTORY_NAMES",
+                                       "FEATURE_SCHEMA_VERSION"):
+            consts[node.targets[0].id] = ast.literal_eval(node.value)
+    if consts.get("FEATURE_SCHEMA_VERSION") != FEATURE_SCHEMA_VERSION:
+        raise ValueError("feature_schema_adapter_divergente")
+    base, hist = consts["_BASE_NAMES"], consts["_HISTORY_NAMES"]
+    mini = tuple([f"mini_{n}" for n in base] + ["side"]
+                 + [f"mini_{n}" for n in hist])
+    paired = mini + tuple([f"full_{n}" for n in base]
+                          + [f"full_{n}" for n in hist])
+    if len(mini) != 14 or len(paired) != 27 or mini[3] != "side":
+        raise ValueError("feature_schema_adapter_invalido")
+    return {"mini": mini, "paired": paired}
+
+
+FEATURE_NAMES = _adapter_feature_names()
+
+
+def _deep_freeze(obj):
+    if isinstance(obj, dict):
+        return MappingProxyType({k: _deep_freeze(v) for k, v in obj.items()})
+    if isinstance(obj, list):
+        return tuple(_deep_freeze(v) for v in obj)
+    return obj
 
 
 def _canonical(obj):
@@ -86,7 +131,9 @@ def _validate_tree(node, n_features, depth=0):
 
 @dataclass(frozen=True)
 class FrozenModel:
-    manifest: dict          # copia validada, imutavel por convencao
+    manifest: object        # MappingProxyType profundo (imutavel)
+    is_fixture: bool
+    trading_calendar: tuple
     model_id: str
     model_type: str         # "ridge" | "random_forest"
     asset: str
@@ -102,7 +149,7 @@ class FrozenModel:
         return SCOPE_SIZE[self.scope]
 
 
-def load_manifest(manifest_dict):
+def load_manifest(manifest_dict, expected_sha256, allow_fixture=False):
     """Valida manifesto de modelo congelado ou levanta ValueError.
 
     Nao treina nada: apenas confere schema/hash/proveniencia/embargo e
@@ -115,9 +162,18 @@ def load_manifest(manifest_dict):
         raise ValueError("manifest_schema_desconhecido")
     if m.get("feature_schema_version") != FEATURE_SCHEMA_VERSION:
         raise ValueError("feature_schema_divergente")
-    declared = m.get("manifest_sha256")
-    if not isinstance(declared, str) or declared != manifest_hash(m):
-        raise ValueError("manifest_hash_divergente")
+    # Identidade do artefato vem de fora: hash pinado pelo chamador
+    # (registro/CI), nunca apenas autodeclarado no manifesto.
+    if (not isinstance(expected_sha256, str)
+            or len(expected_sha256) != 64
+            or expected_sha256 != manifest_hash(m)):
+        raise ValueError("manifest_hash_externo_divergente")
+    declared = expected_sha256
+    profile = m.get("config_profile", "research_frozen")
+    if profile not in ("research_frozen", "fixture"):
+        raise ValueError("config_profile_desconhecido")
+    if profile == "fixture" and not allow_fixture:
+        raise ValueError("fixture_nao_autorizada")
     model_type, asset, scope = (m.get("model_type"), m.get("asset"),
                                 m.get("scope"))
     if model_type not in ("ridge", "random_forest"):
@@ -129,11 +185,8 @@ def load_manifest(manifest_dict):
     if m.get("cut_policy") not in CUT_POLICIES:
         raise ValueError("cut_policy_desconhecida")
     names = m.get("feature_names")
-    if (not isinstance(names, list) or len(names) != SCOPE_SIZE[scope]
-            or len(set(names)) != len(names)
-            or not all(isinstance(n, str) and n for n in names)
-            or names[3] != "side"):
-        raise ValueError("feature_names_invalidos")
+    if names != list(FEATURE_NAMES[scope]):
+        raise ValueError("feature_names_ordem_divergente")
     # proveniencia de treino + embargo (desenho congelado QF016B)
     sessions = m.get("training_sessions")
     if (not isinstance(sessions, list)
@@ -147,6 +200,22 @@ def load_manifest(manifest_dict):
     until = m.get("embargo_until_session")
     if not _session_ok(until) or until <= sessions[-1]:
         raise ValueError("embargo_until_invalido")
+    calendar = m.get("trading_calendar")
+    if (not isinstance(calendar, list) or not calendar
+            or calendar != sorted(set(calendar))
+            or not all(_session_ok(d) for d in calendar)
+            or not isinstance(m.get("calendar_id"), str)
+            or not m["calendar_id"]
+            or m.get("calendar_sha256") != hashlib.sha256(
+                _canonical(calendar)).hexdigest()):
+        raise ValueError("calendario_pregoes_invalido")
+    if any(d not in calendar for d in sessions) or until not in calendar:
+        raise ValueError("sessao_fora_do_calendario")
+    # Embargo exato em pregoes do calendario: sessoes estritamente entre
+    # a ultima de treino e a primeira elegivel.
+    gap = calendar.index(until) - calendar.index(sessions[-1]) - 1
+    if gap != embargo:
+        raise ValueError("embargo_contagem_divergente")
     for field in ("training_data_sha256", "code_version", "created_at"):
         if not isinstance(m.get(field), str) or not m[field]:
             raise ValueError(f"proveniencia_ausente:{field}")
@@ -169,7 +238,10 @@ def load_manifest(manifest_dict):
     else:
         hyper = m.get("hyperparameters") or {}
         trees = params.get("trees")
+        expected_trees = (hyper.get("n_estimators")
+                          if profile == "fixture" else RF_N_ESTIMATORS)
         if (type(hyper.get("n_estimators")) is not int
+                or hyper["n_estimators"] != expected_trees
                 or hyper["n_estimators"] < 1
                 or hyper.get("max_depth") != RF_MAX_DEPTH
                 or not isinstance(trees, list)
@@ -178,7 +250,9 @@ def load_manifest(manifest_dict):
         for tree in trees:
             _validate_tree(tree, n)
     return FrozenModel(
-        manifest=m, model_id=m["model_id"], model_type=model_type,
+        manifest=_deep_freeze(m), is_fixture=(profile == "fixture"),
+        trading_calendar=tuple(calendar),
+        model_id=m["model_id"], model_type=model_type,
         asset=asset, scope=scope, feature_names=tuple(names),
         training_sessions=tuple(sessions), embargo_until_session=until,
         cut_policy=m["cut_policy"], sha256=declared)
@@ -225,6 +299,8 @@ def predict(model, record):
     session = getattr(record, "session", None)
     if not _session_ok(session):
         return _abstain(model, record, "sessao_invalida")
+    if session not in model.trading_calendar:
+        return _abstain(model, record, "sessao_fora_do_calendario")
     if session in model.training_sessions:
         return _abstain(model, record, "sessao_de_treino")
     if session < model.embargo_until_session:
@@ -257,9 +333,15 @@ def predict(model, record):
 # --- self-test sintetico (sem fit, sem dados reais, sem PnL) -------------
 
 def _names(scope):
-    base = [f"f{i}" for i in range(SCOPE_SIZE[scope])]
-    base[3] = "side"
-    return base
+    return list(FEATURE_NAMES[scope])
+
+
+_CALENDAR = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05",
+             "2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11"]
+
+
+def _load(m, **kw):
+    return load_manifest(m, manifest_hash(m), **kw)
 
 
 def _manifest(model_type="ridge", scope="mini", asset="WIN", **over):
@@ -270,6 +352,11 @@ def _manifest(model_type="ridge", scope="mini", asset="WIN", **over):
         "model_id": f"qf016b-{model_type}-{scope}-fixture",
         "model_type": model_type, "asset": asset, "scope": scope,
         "feature_names": _names(scope),
+        "config_profile": "fixture",
+        "calendar_id": "fixture-weekdays-2026-11",
+        "trading_calendar": list(_CALENDAR),
+        "calendar_sha256": hashlib.sha256(
+            _canonical(_CALENDAR)).hexdigest(),
         "training_sessions": ["2026-11-02", "2026-11-03", "2026-11-04",
                               "2026-11-05", "2026-11-06"],
         "embargo_sessions": 1,
@@ -309,7 +396,7 @@ def _self_test():
 
     class T(unittest.TestCase):
         def test_ridge_exact_and_cuts(self):
-            model = load_manifest(_manifest())
+            model = _load(_manifest(), allow_fixture=True)
             p = predict(model, _record())
             self.assertEqual((p.decision, p.predicted_net_brl),
                              ("ACCEPT", 2.0))  # intercept, coef 0
@@ -321,16 +408,16 @@ def _self_test():
             m["parameters"]["scaler_mean"][0] = 0.5
             m["parameters"]["scaler_scale"][0] = 2.0
             m["manifest_sha256"] = manifest_hash(m)
-            p = predict(load_manifest(m), _record())
+            p = predict(_load(m, allow_fixture=True), _record())
             self.assertEqual(p.predicted_net_brl, 2.0 + 4.0 * 0.25)
 
         def test_rf_traversal_average(self):
-            model = load_manifest(_manifest("random_forest"))
+            model = _load(_manifest("random_forest"), allow_fixture=True)
             p = predict(model, _record())  # x0=1 > 0.5 -> (3+1)/2
             self.assertEqual(p.predicted_net_brl, 2.0)
 
         def test_embargo_and_training_abstain(self):
-            model = load_manifest(_manifest())
+            model = _load(_manifest(), allow_fixture=True)
             for session, reason in (("2026-11-06", "sessao_de_treino"),
                                     ("2026-11-09", "dentro_do_embargo")):
                 p = predict(model, _record(session=session))
@@ -339,7 +426,7 @@ def _self_test():
                 self.assertIsNone(p.predicted_net_brl)
 
         def test_incompatible_abstain(self):
-            model = load_manifest(_manifest())
+            model = _load(_manifest(), allow_fixture=True)
             self.assertEqual(predict(model, _record(asset="WDO")).reasons,
                              ("asset_divergente",))
             self.assertEqual(predict(model, _record(valid=False)).decision,
@@ -354,23 +441,64 @@ def _self_test():
                              ("lado_inconsistente",))
 
         def test_paired_scope(self):
-            model = load_manifest(_manifest(scope="paired"))
+            model = _load(_manifest(scope="paired"), allow_fixture=True)
             p = predict(model, _record(scope="paired"))
             self.assertEqual(p.decision, "ACCEPT")
             self.assertEqual(predict(model, _record()).decision, "ABSTAIN")
 
         def test_manifest_tamper_and_frozen_hyper(self):
             m = _manifest()
-            m["parameters"]["intercept"] = 99.0  # sem atualizar hash
+            pinned = manifest_hash(m)
+            m["parameters"]["intercept"] = 99.0  # re-hash interno nao basta
+            m["manifest_sha256"] = manifest_hash(m)
             with self.assertRaises(ValueError):
-                load_manifest(m)
+                load_manifest(m, pinned, allow_fixture=True)
             with self.assertRaises(ValueError):
-                load_manifest(_manifest(hyperparameters={"alpha": 1.0}))
+                _load(_manifest(hyperparameters={"alpha": 1.0}), allow_fixture=True)
             with self.assertRaises(ValueError):
-                load_manifest(_manifest(embargo_sessions=0))
+                _load(_manifest(embargo_sessions=0), allow_fixture=True)
             with self.assertRaises(ValueError):
-                load_manifest(_manifest(
-                    training_sessions=["2026-11-02"] * 5))
+                _load(_manifest(training_sessions=["2026-11-02"] * 5),
+                      allow_fixture=True)
+
+        def test_reordered_feature_names_rejected(self):
+            m = _manifest()
+            m["feature_names"] = list(reversed(m["feature_names"]))
+            with self.assertRaises(ValueError):
+                _load(m, allow_fixture=True)
+
+        def test_parameters_deeply_immutable(self):
+            model = _load(_manifest(), allow_fixture=True)
+            with self.assertRaises(TypeError):
+                model.manifest["parameters"]["intercept"] = -99.0
+            with self.assertRaises(TypeError):
+                model.manifest["parameters"]["coefficients"][0] = 9.0
+            self.assertEqual(predict(model, _record()).decision, "ACCEPT")
+
+        def test_embargo_counted_by_calendar(self):
+            # Declarar 5 sessoes de embargo com elegivel apos 1 pregao.
+            with self.assertRaises(ValueError):
+                _load(_manifest(embargo_sessions=5), allow_fixture=True)
+            model = _load(_manifest(), allow_fixture=True)
+            self.assertEqual(predict(model, _record(
+                session="2026-11-12")).reasons,
+                ("sessao_fora_do_calendario",))
+
+        def test_rf100_research_vs_fixture(self):
+            fixture = _manifest("random_forest")  # 2 arvores
+            with self.assertRaises(ValueError):
+                _load(fixture)  # fixture sem autorizacao explicita
+            research = _manifest("random_forest",
+                                 config_profile="research_frozen")
+            with self.assertRaises(ValueError):
+                _load(research)  # 2 != 100 congeladas
+            research["hyperparameters"] = {
+                "n_estimators": RF_N_ESTIMATORS, "max_depth": RF_MAX_DEPTH}
+            research["parameters"] = {"trees": [{"value": 2.0}]
+                                      * RF_N_ESTIMATORS}
+            model = _load(research)
+            self.assertFalse(model.is_fixture)
+            self.assertEqual(predict(model, _record()).predicted_net_brl, 2.0)
 
         def test_no_fit_surface(self):
             for name in ("fit", "train", "evaluate", "partial_fit"):
