@@ -1,0 +1,50 @@
+name: QF entry quality v2 audit
+on:
+  push:
+    branches: [audit/qf-entry-quality-v2]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Original regression tests
+        run: python scripts/qf_entry_quality.py
+      - name: Independent retest and boundary diagnostics
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python - <<'PY'
+          from dataclasses import replace
+          from datetime import timezone
+          import qf_entry_quality as q
+          rows=q._serie_boa()
+          try:
+              replace(rows[3],agressao_compra=float("nan"))
+          except ValueError:
+              print("FIX VERIFIED: NaN rejected")
+          else:
+              raise AssertionError("NaN accepted")
+          rows[3]=replace(rows[3],agressao_compra=None)
+          r=q.evaluate(rows)
+          assert r["base_sem_filtro"]["operacoes"]==r["filtrado"]["operacoes"]==0
+          print("FIX VERIFIED: missing aggression masks both arms")
+          rows=q._serie_boa()
+          rows[3]=replace(rows[3],elegivel=False)
+          r=q.evaluate(rows)
+          assert r["diagnostico_descritivo_sem_ocupacao"]["rejeitadas"]["operacoes"]==0
+          print("FIX VERIFIED: ineligible signal excluded")
+          b=rows[0]
+          replace(b,open_ticks=-4,low_ticks=-5,high_ticks=-1,close_ticks=-2)
+          print("REMAINING: nonpositive price accepted")
+          replace(b,at=b.at.replace(tzinfo=timezone.utc))
+          print("REMAINING: non-SP timestamp accepted")
+          q.EntryQualityConfig(peso_imb=-1,dir_imb_minimo=2)
+          print("REMAINING: out-of-domain config accepted")
+          PY
