@@ -51,7 +51,7 @@ def paired_intervals(control, candidate, *, seed=SEED, replicates=REPLICATES, bl
         y=sum(a[i] for i in idx)/n
         draws[0].append(x)
         draws[1].append(y)
-        draws[2].append(y-x)
+        draws[2].append(sum(a[i]-c[i] for i in idx)/n)
     return {name:[quantile(sorted(v),.025),quantile(sorted(v),.975)]
             for name,v in zip(("control_mean","candidate_mean","paired_delta_mean"),draws)}
 
