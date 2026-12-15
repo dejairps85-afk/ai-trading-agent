@@ -37,11 +37,34 @@ se sklearn disponivel senao baseline constante; horizontes
 skill Brier vs constante, liquido markout sem sobreposicao, 2 ticks
 totais principal, WDO R$2,40/WIN R$1,00. Challenger exploratorio so
 se CRITERIA passar; bootstrap MT5 segue exigindo 10 sessoes.
+
+Revisao seis sessoes recuperadas (Galego 7753602506): leitura direta
+dos 12 NPZ WDOF27/DOLF27 (04,07,08,09,10,11/12) com manifesto novo
+pinado por bytes, contagens/minutos conferidos contra o inventario
+publicado, conflitos/cruzadas/unknown contados sem remover registros.
+Contagem igual NAO prova identidade com os ticks originais nem
+completude/fuso/agressor. Com seis sessoes: cobertura/atraso apenas,
+fit bloqueado e bootstrap MT5 de 10 sessoes intacto.
 """
-import argparse, hashlib, json, math, os, sys
+import argparse, bisect, hashlib, io, json, math, os, re, sys, zipfile
 from collections import defaultdict
 
-VERSION = "qf-mini-only-experiment-v2"
+VERSION = "qf-mini-only-experiment-v3"
+RECOVERED_MANIFEST_SHA256 = (
+    "d0860be34cb1bd1cf251e1579c51ca0966b8bf86968c2856a4d3303e52daa171")
+RECOVERED_DATES = ("2026-12-04", "2026-12-07", "2026-12-08",
+                   "2026-12-09", "2026-12-10", "2026-12-11")
+# Inventario publicado 7753602506: (linhas, minutos ocupados) por perna.
+RECOVERED_EXPECTED = {
+    "2026-12-04": {"WDOF27": (154814, 285), "DOLF27": (7415, 285)},
+    "2026-12-07": {"WDOF27": (148173, 285), "DOLF27": (6943, 285)},
+    "2026-12-08": {"WDOF27": (171951, 285), "DOLF27": (7908, 284)},
+    "2026-12-09": {"WDOF27": (113902, 285), "DOLF27": (5365, 285)},
+    "2026-12-10": {"WDOF27": (149463, 285), "DOLF27": (6806, 285)},
+    "2026-12-11": {"WDOF27": (112261, 285), "DOLF27": (5067, 284)},
+}
+TICK_FIELDS = ("time", "bid", "ask", "last", "volume", "time_msc",
+               "flags", "volume_real")
 START, END = 9 * 3600 + 15 * 60, 14 * 3600
 HORIZONS = (10, 30, 60, 120, 300)
 SEEN = {"2026-12-14", "2026-12-15"}
@@ -152,13 +175,17 @@ def _features(mini, k, tick_size, full=None):
     return feats
 
 
-def _emission_sod(ticks, shift, k):
-    """Primeiro segundo de sessao >=k+10 com tick, dentro da janela;
-    None se nenhum ate END. Relogio virtual/sessao, nao latencia."""
-    secs = sorted({(int(t["time"]) + shift) % 86400 for t in ticks
+def _emission_secs(ticks, shift):
+    """Segundos de sessao distintos na janela, ordenados uma vez
+    (890k ticks recuperados: nao reordenar por candidato)."""
+    return sorted({(int(t["time"]) + shift) % 86400 for t in ticks
                    if START <= (int(t["time"]) + shift) % 86400 < END})
-    later = [x for x in secs if x >= k + 10]
-    return later[0] if later else None
+
+
+def _emission_sod(secs, k):
+    """Primeiro segundo >=k+10 com tick; relogio virtual/sessao."""
+    i = bisect.bisect_left(secs, k + 10)
+    return secs[i] if i < len(secs) else None
 
 
 def build_events(sessions, tick_size=0.5, large_mini=250,
@@ -176,6 +203,8 @@ def build_events(sessions, tick_size=0.5, large_mini=250,
         mini, vwap, _ = _bins(sess["mini"], shift, date, large_mini)
         full, _, _ = _bins(sess.get("full") or [], shift, date,
                            large_full)
+        mini_secs = _emission_secs(sess["mini"], shift)
+        full_secs = _emission_secs(sess.get("full") or [], shift)
         for k in sorted(mini):
             b = mini[k]
             tot = b["buy"] + b["sell"]
@@ -184,8 +213,8 @@ def build_events(sessions, tick_size=0.5, large_mini=250,
             if k + 21 >= END:
                 continue
             side = 1 if b["buy"] > b["sell"] else -1
-            mini_em = _emission_sod(sess["mini"], shift, k)
-            full_em = _emission_sod(sess.get("full") or [], shift, k)
+            mini_em = _emission_sod(mini_secs, k)
+            full_em = _emission_sod(full_secs, k)
             mini_delay = (mini_em - (k + 10)
                           if mini_em is not None else None)
             paired_delay = (full_em - (k + 10)
@@ -441,6 +470,173 @@ def evaluate(events, asset="WDO"):
     return report
 
 
+def load_npz_ticks(raw):
+    """NPZ sem pickle: bloco(s) estruturado(s) ou arrays por campo,
+    campos copy_ticks_* exatos, ordem/multiplicidades preservadas."""
+    import numpy as np
+    try:
+        names = zipfile.ZipFile(io.BytesIO(raw)).namelist()
+    except zipfile.BadZipFile:
+        raise ValueError("npz_invalido")
+    if not names or any(not n.endswith(".npy") for n in names):
+        raise ValueError("npz_entradas_invalidas")
+    rows = []
+    with np.load(io.BytesIO(raw), allow_pickle=False) as z:
+        structured = [n for n in z.files if z[n].dtype.names]
+        if structured:
+            if len(structured) != len(z.files):
+                raise ValueError("npz_misto_estruturado_e_campos")
+            for n in structured:  # blocos na ordem do arquivo
+                arr = z[n]
+                if arr.ndim != 1 or set(arr.dtype.names) != set(TICK_FIELDS):
+                    raise ValueError("npz_campos_divergentes:" + n)
+                for rec in arr:
+                    rows.append({f: rec[f].item() for f in TICK_FIELDS})
+        elif set(z.files) == set(TICK_FIELDS):
+            n = len(z["time"])
+            if any(z[f].ndim != 1 or len(z[f]) != n for f in TICK_FIELDS):
+                raise ValueError("npz_comprimentos_divergentes")
+            for i in range(n):
+                rows.append({f: z[f][i].item() for f in TICK_FIELDS})
+        else:
+            raise ValueError("npz_sem_campos_exatos")
+    for r in rows:
+        for f in TICK_FIELDS:
+            v = r[f]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(float(v)):
+                raise ValueError("npz_campo_invalido:" + f)
+        for f in ("time", "volume", "time_msc", "flags"):
+            if int(r[f]) != r[f]:
+                raise ValueError("npz_campo_nao_inteiro:" + f)
+            r[f] = int(r[f])
+    return rows
+
+
+def tick_quality(rows, shift=0):
+    """Qualidade sem remover nada: ocupacao nao prova completude;
+    conflito BUY+SELL/cruzada/unknown contados e preservados."""
+    minutes, conflicts, crossed, unknown, no_side = set(), 0, 0, 0, 0
+    regressions, prev = 0, None
+    for r in rows:
+        sod = (int(r["time"]) + shift) % 86400
+        if START <= sod < END:
+            minutes.add(sod // 60)
+        flags = int(r["flags"])
+        if flags & 32 and flags & 64:
+            conflicts += 1
+        elif not flags & 96:
+            no_side += 1
+        if float(r["bid"]) > float(r["ask"]):
+            crossed += 1
+        if flags & ~0x7E:
+            unknown += 1
+        if prev is not None and int(r["time_msc"]) < prev:
+            regressions += 1
+        prev = int(r["time_msc"])
+    return {"rows": len(rows), "occupied_minutes": len(minutes),
+            "side_conflicts_buy_sell": conflicts,
+            "crossed_bid_gt_ask": crossed,
+            "rows_unknown_flags": unknown, "rows_no_side": no_side,
+            "time_msc_regressions": regressions,
+            "distinct_time_msc": len({int(r["time_msc"]) for r in rows})}
+
+
+def _manifest_entries(obj, out=None):
+    out = {} if out is None else out
+    if isinstance(obj, dict):
+        name = next((obj[k] for k in ("file", "filename", "path", "name")
+                     if isinstance(obj.get(k), str)), None)
+        sha = next((obj[k] for k in ("sha256", "file_sha256",
+                                     "bytes_sha256")
+                    if isinstance(obj.get(k), str)), None)
+        if name and name.lower().endswith(".npz"):
+            out[os.path.basename(name)] = sha
+        for v in obj.values():
+            _manifest_entries(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _manifest_entries(v, out)
+    return out
+
+
+def load_recovered_sessions(manifest_path, base_dir,
+                            expected_manifest_sha256=
+                            RECOVERED_MANIFEST_SHA256,
+                            mini_symbol="WDOF27", full_symbol="DOLF27",
+                            shift_seconds=0):
+    """Seis sessoes recuperadas: pin do manifesto, 12 NPZ, SHA por
+    arquivo quando declarado e inventario 7753602506 conferido.
+    Identidade com originais NAO afirmada; so cobertura/atraso."""
+    raw_manifest = open(manifest_path, "rb").read()
+    manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+    if expected_manifest_sha256 and \
+            manifest_sha != expected_manifest_sha256:
+        raise ValueError("manifesto_recuperado_pin_divergente:"
+                         + manifest_sha)
+    declared = _manifest_entries(json.loads(raw_manifest.decode()))
+    pat = re.compile(r"(WDO|DOL|WIN|IND)([A-Z]\d\d).*?"
+                     r"(20\d\d)[-_]?(\d\d)[-_]?(\d\d)")
+    found = {}
+    for name, sha in declared.items():
+        m = pat.search(name)
+        if not m:
+            raise ValueError("npz_sem_simbolo_data:" + name)
+        key = ("%s-%s-%s" % m.groups()[2:], m.group(1) + m.group(2))
+        if key in found:
+            raise ValueError("npz_duplicado:" + name)
+        found[key] = (name, sha)
+    if sorted({d for d, _ in found}) != list(RECOVERED_DATES) or \
+            len(found) != 12:
+        raise ValueError("seis_sessoes_recuperadas_divergentes:%s"
+                         % sorted(found))
+    sessions, quality, total = [], {}, 0
+    for day in RECOVERED_DATES:
+        sess = {"session_date": day, "shift_seconds": shift_seconds}
+        quality[day] = {}
+        for role, symbol in (("mini", mini_symbol),
+                             ("full", full_symbol)):
+            name, sha = found[(day, symbol)]
+            raw = open(os.path.join(base_dir, name), "rb").read()
+            file_sha = hashlib.sha256(raw).hexdigest()
+            if sha and sha != file_sha:
+                raise ValueError("npz_sha_divergente:" + name)
+            rows = load_npz_ticks(raw)
+            q = tick_quality(rows, shift_seconds)
+            exp_rows, exp_min = RECOVERED_EXPECTED[day][symbol]
+            if (q["rows"], q["occupied_minutes"]) != (exp_rows, exp_min):
+                raise ValueError(
+                    "inventario_divergente:%s:%s:%d/%d!=%d/%d"
+                    % (day, symbol, q["rows"], q["occupied_minutes"],
+                       exp_rows, exp_min))
+            q.update({"file": name, "file_sha256": file_sha,
+                      "declared_sha256": sha})
+            quality[day][symbol] = q
+            sess[role] = rows
+            total += len(rows)
+        sessions.append(sess)
+    if total != 890068:
+        raise ValueError("total_recuperado_divergente:%d" % total)
+    provenance = {
+        "source": "MT5_Clear_Demo_recovered_2026-12-15",
+        "label": "replay_causal_rotulado_nao_prospectivo",
+        "manifest_sha256": manifest_sha, "npz_files": 12,
+        "total_trade_ticks": total, "quality": quality,
+        "side_conflicts_total": {
+            s: sum(quality[d][s]["side_conflicts_buy_sell"]
+                   for d in RECOVERED_DATES)
+            for s in (mini_symbol, full_symbol)},
+        "crossed_total": {
+            s: sum(quality[d][s]["crossed_bid_gt_ask"]
+                   for d in RECOVERED_DATES)
+            for s in (mini_symbol, full_symbol)},
+        "identity_with_original_ticks_proven": False,
+        "completeness_timezone_aggressor_proven": False,
+        "coverage_only_fit_blocked": True,
+        "bootstrap_mt5_min_sessions": 10}
+    return sessions, provenance
+
+
 def _tick(epoch, flags, last, qty):
     return {"time": epoch, "time_msc": epoch * 1000, "bid": last - 0.5,
             "ask": last + 0.5, "last": last, "volume": qty,
@@ -526,6 +722,27 @@ def self_test():
           and not late[0]["common_eligible"]
           and not late[0]["additional_mini_only"],
           "emissao tardia inelegivel sem VWAP anterior")
+    # NPZ recuperado: blocos estruturados, qualidade sem remover.
+    try:
+        import numpy as np
+        dt = [(f, "i8" if f in ("time", "volume", "time_msc", "flags")
+               else "f8") for f in TICK_FIELDS]
+        rec = [(base + START, 5599.5, 5600.5, 5600.0, 10,
+                (base + START) * 1000, 1280 + 96, 10.0),
+               (base + START + 60, 5602.0, 5601.0, 5601.0, 10,
+                (base + START + 60) * 1000, 1280 + 32, 10.0)]
+        buf = io.BytesIO()
+        np.savez_compressed(buf, block0=np.array(rec[:1], dtype=dt),
+                            block1=np.array(rec[1:], dtype=dt))
+        loaded = load_npz_ticks(buf.getvalue())
+        q = tick_quality(loaded)
+        check(len(loaded) == 2 and q["occupied_minutes"] == 2
+              and q["side_conflicts_buy_sell"] == 1
+              and q["crossed_bid_gt_ask"] == 1
+              and q["rows_unknown_flags"] == 2,
+              "npz blocos qualidade conflito cruzada unknown")
+    except ImportError:
+        check(True, "npz blocos qualidade (numpy ausente)")
     check(rep["criteria_preregistered"] is CRITERIA,
           "criterios pre-fixados")
     print("qf_mini_only_experiment self-test %d/%d OK"
@@ -542,16 +759,36 @@ def main():
                     help="lista [{session_date,shift_seconds,"
                          "mini,full}]")
     ap.add_argument("--asset", default="WDO")
+    ap.add_argument("--recovered-manifest",
+                    help="manifesto das seis sessoes recuperadas")
+    ap.add_argument("--recovered-dir",
+                    help="pasta dos 12 NPZ recuperados")
+    ap.add_argument("--recovered-manifest-sha256",
+                    default=RECOVERED_MANIFEST_SHA256)
+    ap.add_argument("--shift-seconds", type=int, default=0,
+                    help="shift rotulado (padrao 0 = rotulo bruto SDK)")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
-    if not a.sessions_json:
-        ap.error("--sessions-json obrigatorio")
-    sessions = json.load(open(a.sessions_json, "rb"))
+    provenance = None
+    if a.recovered_manifest:
+        if not a.recovered_dir:
+            ap.error("--recovered-dir obrigatorio com manifesto")
+        sessions, provenance = load_recovered_sessions(
+            a.recovered_manifest, a.recovered_dir,
+            a.recovered_manifest_sha256,
+            shift_seconds=a.shift_seconds)
+    elif a.sessions_json:
+        sessions = json.load(open(a.sessions_json, "rb"))
+    else:
+        ap.error("--sessions-json ou --recovered-manifest obrigatorio")
     events = build_events(
         sessions, tick_size=0.5 if a.asset == "WDO" else 5.0)
     report = evaluate(events, a.asset)
+    if provenance:
+        report["recovered_provenance"] = provenance
+        report["coverage_only"] = True
     text = json.dumps(report, indent=1, sort_keys=True)
     if a.out:
         open(a.out, "wb").write(text.encode("utf-8"))
