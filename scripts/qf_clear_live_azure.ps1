@@ -21,8 +21,11 @@ try {
     $raw='https://raw.githubusercontent.com/dejairps85-afk/ai-trading-agent/25b83f7a9fba93bf0ae2e4b6fe2f4bc7f6dc1f55/scripts/qf_clear_live_probe.py'
     Invoke-WebRequest -UseBasicParsing -Uri $raw -OutFile $probe
     if((Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -ne '5255fedc1effb999662988c6afe91c42e2ff0cd55b8082ac9c6e90e9f5abdd1d'){throw 'Probe SHA-256 mismatch'}
-    & $python $probe --self-test 2>&1
-    if($LASTEXITCODE -ne 0){throw 'Probe self-test failed'}
+    $testout=Join-Path $tmp 'self-test.txt'
+    $testerr=Join-Path $tmp 'self-test.err'
+    $test=Start-Process -FilePath $python -ArgumentList ('"'+$probe+'" --self-test') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $testout -RedirectStandardError $testerr
+    if($test.ExitCode -ne 0){Get-Content -LiteralPath $testerr -Tail 8;throw 'Probe self-test failed'}
+    'SELF_TEST_OK'
     $line='& "'+$python+'" "'+$probe+'" --output "'+$out+'" --samples 60 --interval 0.5 2> "'+$stderr+'"; exit $LASTEXITCODE'
     Set-Content -LiteralPath $shim -Value $line -Encoding UTF8
     $act=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -File "'+$shim+'"') -WorkingDirectory $tmp
