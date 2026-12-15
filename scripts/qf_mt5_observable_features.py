@@ -423,13 +423,17 @@ def run_ensaio(sessions, *, asset, authorize_fit=False,
     if min(len(ytr), len(yte)) < 50 or len(set(ytr)) != 2:
         out.update(status="insufficient", fit_executed=False)
         return out
+    # Correcao reproduzivel (Galego 7741972066): ler a versao ANTES de
+    # substituir a factory; antes sklearn_version saia sempre
+    # "fixture-sem-sklearn" mesmo com sklearn real (metadado errado,
+    # treino inalterado).
     if estimator_factory is None:
         from sklearn.ensemble import RandomForestClassifier
-        estimator_factory = lambda n: RandomForestClassifier(**RF_PARAMS)
-    sklearn_version = "fixture-sem-sklearn"
-    if estimator_factory is None:
         import sklearn
         sklearn_version = sklearn.__version__
+        estimator_factory = lambda n: RandomForestClassifier(**RF_PARAMS)
+    else:
+        sklearn_version = "fixture-sem-sklearn"
     model = estimator_factory(len(FEATURE_NAMES))
     model.fit(Xtr, ytr)  # so treino 04-10; embargo 11/teste 14 fora
     probs = [float(p[1]) for p in model.predict_proba(Xte)]
