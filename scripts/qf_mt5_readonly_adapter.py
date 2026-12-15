@@ -1,70 +1,178 @@
 #!/usr/bin/env python3
-"""Adaptador MT5 SOMENTE LEITURA para QuantumFlow (fail-closed).
+"""Adaptador MT5 SOMENTE LEITURA v2 para QuantumFlow (fail-closed).
 
-Contrato de eventos versionado a partir de ticks MT5 (copy_ticks_*):
-symbol, time_msc, bid, ask, last, volume, flags. Nenhuma superficie de
-ordem (order_send/buy/sell nao existem aqui) e nenhuma reconstrucao
-artificial: tick MT5 nao identifica agressor nem book, portanto OFI,
-imbalance e profundidade sao SEMPRE unavailable e a decisao e ABSTAIN
-para features QF016. Preco/volume agregados sao apenas diagnostico.
+Chat 7721636912: array estruturado NumPy real de copy_ticks_range/from
+por nomes de campo (simbolo externo, volume_real preservado, flags
+obrigatorias, sem zero silencioso); timestamps iguais aceitos em ordem
+de captura; cotacoes e negocios separados por flags (BUY/SELL so com
+lado inequivoco, senao desconhecido); coletor prospectivo de snapshots
+de book (add/get/release) sem inventar historico incremental/OFI;
+gate estrutural de integridade; fixture fixa independente.
+Nenhuma superficie de ordem. Sem features QF016 completas: ABSTAIN.
 """
-import hashlib, json, math, re
+import hashlib, json, math, re, time
 from dataclasses import dataclass
 
-SCHEMA_VERSION = "qf-mt5-events-v1"
-ADAPTER_VERSION = "qf-mt5-readonly-v1"
+SCHEMA_VERSION = "qf-mt5-events-v2"
+ADAPTER_VERSION = "qf-mt5-readonly-v2"
 _SYMBOL_RE = re.compile(r"^(WIN|WDO|IND|DOL)([A-Z]\d{2})$")
 _ASSET = {"WIN": "WIN", "IND": "WIN", "WDO": "WDO", "DOL": "WDO"}
+# Constantes TICK_FLAG_* da API MT5.
+FLAG_BID, FLAG_ASK, FLAG_LAST = 2, 4, 8
+FLAG_VOLUME, FLAG_BUY, FLAG_SELL = 16, 32, 64
+_KNOWN_FLAGS = FLAG_BID | FLAG_ASK | FLAG_LAST | FLAG_VOLUME | FLAG_BUY | FLAG_SELL
+_REQUIRED_FIELDS = ("time", "bid", "ask", "last", "volume",
+                    "time_msc", "flags", "volume_real")
 _READ_ONLY_CALLS = ("copy_ticks_from", "copy_ticks_range", "symbol_info",
-                    "symbol_info_tick", "copy_rates_from")
+                    "symbol_info_tick", "copy_rates_from",
+                    "market_book_add", "market_book_get", "market_book_release")
+
+def _scalar(v):
+    """Converte escalar NumPy/Python explicitamente (item/tolist)."""
+    if hasattr(v, "item"):
+        return v.item()
+    return v
 
 @dataclass(frozen=True)
 class MT5Tick:
-    symbol: str; time_msc: int; bid: float; ask: float
-    last: float; volume: float; flags: int
+    symbol: str; seq: int; time: int; time_msc: int
+    bid: float; ask: float; last: float
+    volume: int; volume_real: float; flags: int
 
     @property
     def asset(self): return _ASSET[_SYMBOL_RE.match(self.symbol).group(1)]
+    @property
+    def is_trade(self): return bool(self.flags & (FLAG_LAST | FLAG_VOLUME))
+    @property
+    def is_quote(self): return bool(self.flags & (FLAG_BID | FLAG_ASK))
+    @property
+    def aggressor(self):
+        """BUY/SELL so em negocio com exatamente um lado; senao None."""
+        if not self.is_trade:
+            return None
+        buy, sell = bool(self.flags & FLAG_BUY), bool(self.flags & FLAG_SELL)
+        if buy == sell:  # ausente ou conflito: desconhecido
+            return None
+        return "BUY" if buy else "SELL"
 
-def parse_tick(raw):
-    """Dict/tupla MT5 -> MT5Tick validado; invalido levanta ValueError."""
-    try:
-        if isinstance(raw, dict):
-            symbol, time_msc = raw["symbol"], raw["time_msc"]
-            bid, ask, last = raw["bid"], raw["ask"], raw["last"]
-            volume, flags = raw.get("volume", 0), raw.get("flags", 0)
-        else:
-            symbol, time_msc, bid, ask, last, volume, flags = raw[:7]
-    except Exception as e:
-        raise ValueError("tick_malformado") from e
+def _row_to_dict(row):
+    names = getattr(getattr(row, "dtype", None), "names", None)
+    if names:  # numpy.void de array estruturado: por nome de campo
+        return {n: _scalar(row[n]) for n in names}
+    if isinstance(row, dict):
+        return {k: _scalar(v) for k, v in row.items()}
+    raise ValueError("tick_malformado")
+
+def parse_tick(raw, *, symbol, seq):
+    """Linha copy_ticks_* + simbolo externo -> MT5Tick; sem zero silencioso."""
     if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol):
         raise ValueError("simbolo_invalido")
-    if type(time_msc) is not int or time_msc <= 0:
-        raise ValueError("time_msc_invalido")
-    for v in (bid, ask, last, volume):
+    d = _row_to_dict(raw)
+    missing = [f for f in _REQUIRED_FIELDS if f not in d]
+    if missing:
+        raise ValueError(f"campos_ausentes:{','.join(missing)}")
+    t, tmsc = d["time"], d["time_msc"]
+    if type(t) is not int or type(tmsc) is not int or t <= 0 or tmsc <= 0:
+        raise ValueError("timestamp_invalido")
+    if abs(tmsc // 1000 - t) > 1:
+        raise ValueError("time_time_msc_divergentes")
+    bid, ask, last = d["bid"], d["ask"], d["last"]
+    vol, vol_real, flags = d["volume"], d["volume_real"], d["flags"]
+    for v in (bid, ask, last, vol_real):
         if isinstance(v, bool) or not isinstance(v, (int, float)) \
                 or not math.isfinite(v):
             raise ValueError("valor_nao_finito")
-    if bid <= 0 or ask < bid or last < 0 or volume < 0:
-        raise ValueError("preco_volume_invalido")
-    if type(flags) is not int or flags < 0:
+    if type(vol) is not int or vol < 0 or vol_real < 0:
+        raise ValueError("volume_invalido")
+    if bid <= 0 or ask < bid or last < 0:
+        raise ValueError("preco_invalido")
+    if type(flags) is not int or flags <= 0 or flags & ~_KNOWN_FLAGS:
         raise ValueError("flags_invalidas")
-    return MT5Tick(symbol, time_msc, float(bid), float(ask),
-                   float(last), float(volume), flags)
+    if flags & FLAG_LAST and last <= 0:
+        raise ValueError("negocio_sem_preco")
+    return MT5Tick(symbol, seq, t, tmsc, float(bid), float(ask),
+                   float(last), vol, float(vol_real), flags)
 
-def parse_events(raw_events, *, expected_symbol=None):
-    """Sequencia monotonica mesmo simbolo; gap/duplicata = fail-closed."""
-    ticks = [parse_tick(r) for r in raw_events]
-    if not ticks:
+def parse_events(raw, *, symbol):
+    """Array estruturado NumPy ou lista de dicts; ordem de captura.
+
+    Timestamps iguais sao legitimos e preservados (seq). Tempo
+    decrescente = reordenacao: rejeitado, nunca reordenado em silencio.
+    """
+    names = getattr(getattr(raw, "dtype", None), "names", None)
+    if names is not None:
+        missing = [f for f in _REQUIRED_FIELDS if f not in names]
+        if missing:
+            raise ValueError(f"campos_ausentes:{','.join(missing)}")
+        rows = list(raw)
+    else:
+        rows = list(raw)
+    if not rows:
         raise ValueError("sem_eventos")
-    if len({t.symbol for t in ticks}) != 1:
-        raise ValueError("simbolos_misturados")
-    if expected_symbol and ticks[0].symbol != expected_symbol:
-        raise ValueError("simbolo_divergente")
+    ticks = tuple(parse_tick(r, symbol=symbol, seq=i)
+                  for i, r in enumerate(rows))
     times = [t.time_msc for t in ticks]
-    if times != sorted(times) or len(set(times)) != len(times):
-        raise ValueError("sequencia_nao_monotonica_ou_duplicada")
-    return tuple(ticks)
+    if any(b < a for a, b in zip(times, times[1:])):
+        raise ValueError("reordenacao_detectada")
+    return ticks
+
+def integrity_report(ticks, *, expected_from_msc=None, expected_to_msc=None,
+                     gap_threshold_ms=None, source_complete=False):
+    """Distingue repeticao, timestamps iguais, lacunas e cobertura.
+
+    Cobertura so e 'comprovada' com janela esperada declarada E fonte
+    atestada completa; sem isso e desconhecida. Lacuna comprovada so
+    com limiar declarado pelo chamador.
+    """
+    times = [t.time_msc for t in ticks]
+    keys = [(t.time_msc, t.bid, t.ask, t.last, t.volume_real, t.flags)
+            for t in ticks]
+    gaps = []
+    if gap_threshold_ms is not None:
+        gaps = [{"after_seq": i, "gap_ms": b - a}
+                for i, (a, b) in enumerate(zip(times, times[1:]))
+                if b - a > gap_threshold_ms]
+    coverage = "desconhecida"
+    if expected_from_msc is not None and expected_to_msc is not None \
+            and source_complete:
+        coverage = "comprovada" if times[0] <= expected_from_msc \
+            and times[-1] >= expected_to_msc else "incompleta"
+    trades = [t for t in ticks if t.is_trade]
+    sided = [t for t in trades if t.aggressor]
+    return {
+        "n_events": len(ticks), "n_trades": len(trades),
+        "n_quotes": sum(1 for t in ticks if t.is_quote and not t.is_trade),
+        "equal_timestamps": sum(1 for a, b in zip(times, times[1:]) if a == b),
+        "exact_repeats": len(keys) - len(set(keys)),
+        "reordering": any(b < a for a, b in zip(times, times[1:])),
+        "gaps": tuple(gaps), "coverage": coverage,
+        "aggressor_coverage": (len(sided) / len(trades)) if trades else None,
+        "aggressor_conflicts": sum(
+            1 for t in trades
+            if (t.flags & FLAG_BUY) and (t.flags & FLAG_SELL)),
+        "trade_volume_real": sum(t.volume_real for t in trades),
+        "buy_volume_real": sum(t.volume_real for t in sided
+                               if t.aggressor == "BUY"),
+        "sell_volume_real": sum(t.volume_real for t in sided
+                                if t.aggressor == "SELL"),
+    }
+
+def integrity_gate(report, *, min_aggressor_coverage=1.0):
+    """Gate estrutural: PASS/BLOCK com motivos; nao e gate de ordem."""
+    reasons = []
+    if report["reordering"]:
+        reasons.append("reordenacao")
+    if report["coverage"] != "comprovada":
+        reasons.append(f"cobertura_{report['coverage']}")
+    if report["gaps"]:
+        reasons.append("lacunas_comprovadas")
+    cov = report["aggressor_coverage"]
+    if cov is None or cov < min_aggressor_coverage:
+        reasons.append("agressor_incompleto")
+    if report["aggressor_conflicts"]:
+        reasons.append("agressor_conflitante")
+    return {"verdict": "BLOCK" if reasons else "PASS",
+            "reasons": tuple(reasons)}
 
 def canonical_events(ticks):
     return {"schema_version": SCHEMA_VERSION, "adapter_version": ADAPTER_VERSION,
@@ -76,86 +184,159 @@ def events_sha256(ticks):
                       separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
 
-def diagnostic_features(ticks):
-    """Agregados de preco/volume; agressor/book/OFI unavailable."""
-    lasts = [t.last for t in ticks if t.last > 0]
-    return {
-        "n_events": len(ticks),
-        "duration_ms": ticks[-1].time_msc - ticks[0].time_msc,
-        "last_first": lasts[0] if lasts else None,
-        "last_last": lasts[-1] if lasts else None,
-        "volume_total": sum(t.volume for t in ticks),
-        "spread_last": ticks[-1].ask - ticks[-1].bid,
-        "aggressor": None, "book": None, "ofi": None,
-        "imbalance": None, "large_lot": None,
-        "unavailable": ("aggressor", "book", "ofi", "imbalance", "large_lot"),
-    }
-
-def decide(ticks):
-    """Sem agressor/book nao ha feature QF016: ABSTAIN, ordem None."""
-    return {"decision": "ABSTAIN",
-            "reasons": ("mt5_sem_agressor", "mt5_sem_book_ofi"),
-            "features": diagnostic_features(ticks),
+def decide(ticks, *, book_snapshots=(), **integrity_kw):
+    """ABSTAIN enquanto features QF016 obrigatorias indisponiveis."""
+    report = integrity_report(ticks, **integrity_kw)
+    gate = integrity_gate(report)
+    reasons = []
+    if gate["verdict"] == "BLOCK":
+        reasons.append("gate_integridade_block")
+    if not book_snapshots:
+        reasons.append("mt5_sem_book_snapshots")
+    reasons.append("features_qf016_nao_completas")
+    return {"decision": "ABSTAIN", "reasons": tuple(reasons),
+            "integrity": report, "gate": gate,
             "order": None, "executable": False, "order_permission": False,
             "events_sha256": events_sha256(ticks)}
 
-def compare_golden(ticks, golden):
-    """Compara features/decisao/ordem com fixture dourada; diff explicito."""
-    actual = decide(ticks)
-    diffs = []
-    for key in ("decision", "order", "executable", "order_permission",
-                "events_sha256"):
-        if actual[key] != golden.get(key):
-            diffs.append(f"{key}:{golden.get(key)!r}!={actual[key]!r}")
-    for k, v in golden.get("features", {}).items():
-        if actual["features"].get(k) != v:
-            diffs.append(f"features.{k}:{v!r}!={actual['features'].get(k)!r}")
-    return {"match": not diffs, "diffs": tuple(diffs), "actual": actual}
+@dataclass(frozen=True)
+class BookSnapshot:
+    symbol: str; captured_at_msc: int; levels: tuple  # (type, price, volume)
 
-# Fixture dourada sintetica deterministica (nao e dado de mercado).
+def collect_book_snapshots(mt5, symbol, *, n_snapshots, clock_msc=None,
+                           sleep=lambda s: None, interval_s=0.0):
+    """Coletor prospectivo market_book_add/get/release (somente leitura).
+
+    Snapshot nao e historico incremental nem OFI. Release sempre.
+    """
+    if not _SYMBOL_RE.fullmatch(symbol or ""):
+        raise ValueError("simbolo_invalido")
+    clock = clock_msc or (lambda: int(time.time() * 1000))
+    if not mt5.market_book_add(symbol):
+        raise ValueError("market_book_add_falhou")
+    snaps, last_t = [], None
+    try:
+        for _ in range(n_snapshots):
+            raw = mt5.market_book_get(symbol)
+            if raw is None:
+                raise ValueError("market_book_get_falhou")
+            levels = []
+            for lv in raw:
+                d = _row_to_dict(lv) if not isinstance(lv, (tuple, list)) \
+                    else {"type": lv[0], "price": lv[1], "volume": lv[2]}
+                typ, price, vol = _scalar(d["type"]), _scalar(d["price"]), \
+                    _scalar(d["volume"])
+                if type(typ) is not int or not math.isfinite(price) \
+                        or price <= 0 or vol < 0:
+                    raise ValueError("nivel_book_invalido")
+                levels.append((typ, float(price), float(vol)))
+            t = clock()
+            if last_t is not None and t < last_t:
+                raise ValueError("relogio_book_reordenado")
+            last_t = t
+            snaps.append(BookSnapshot(symbol, t, tuple(levels)))
+            if interval_s:
+                sleep(interval_s)
+    finally:
+        mt5.market_book_release(symbol)
+    return tuple(snaps)
+
+# Fixture fixa INDEPENDENTE (esperado literal, nao derivado de decide()).
 GOLDEN_RAW = (
-    {"symbol": "WINZ26", "time_msc": 1765278000000, "bid": 170000.0,
-     "ask": 170005.0, "last": 170000.0, "volume": 10, "flags": 6},
-    {"symbol": "WINZ26", "time_msc": 1765278000500, "bid": 170005.0,
-     "ask": 170010.0, "last": 170005.0, "volume": 25, "flags": 6},
-    {"symbol": "WINZ26", "time_msc": 1765278001000, "bid": 170005.0,
-     "ask": 170010.0, "last": 170010.0, "volume": 5, "flags": 6},
+    {"time": 1765278000, "bid": 170000.0, "ask": 170005.0,
+     "last": 170000.0, "volume": 10, "time_msc": 1765278000000,
+     "flags": FLAG_BID | FLAG_ASK | FLAG_LAST | FLAG_VOLUME | FLAG_BUY,
+     "volume_real": 10.0},
+    {"time": 1765278000, "bid": 170005.0, "ask": 170010.0,
+     "last": 0.0, "volume": 0, "time_msc": 1765278000000,
+     "flags": FLAG_BID | FLAG_ASK, "volume_real": 0.0},
+    {"time": 1765278001, "bid": 170005.0, "ask": 170010.0,
+     "last": 170010.0, "volume": 5, "time_msc": 1765278001000,
+     "flags": FLAG_LAST | FLAG_VOLUME | FLAG_SELL, "volume_real": 5.0},
 )
-def golden_fixture():
-    ticks = parse_events(GOLDEN_RAW, expected_symbol="WINZ26")
-    d = decide(ticks)
-    return {"decision": d["decision"], "order": None, "executable": False,
-            "order_permission": False, "events_sha256": d["events_sha256"],
-            "features": {k: d["features"][k] for k in
-                         ("n_events", "duration_ms", "volume_total",
-                          "spread_last", "ofi", "imbalance")}}
+GOLDEN_EXPECTED = {
+    "decision": "ABSTAIN", "order": None,
+    "n_events": 3, "n_trades": 2, "n_quotes": 1,
+    "equal_timestamps": 1, "exact_repeats": 0,
+    "trade_volume_real": 15.0, "buy_volume_real": 10.0,
+    "sell_volume_real": 5.0, "aggressor_coverage": 1.0,
+    "coverage": "desconhecida", "gate_verdict": "BLOCK",
+}
 
 def _self_test():
     import unittest
     class T(unittest.TestCase):
-        def test_golden_match(self):
-            ticks = parse_events(GOLDEN_RAW, expected_symbol="WINZ26")
-            r = compare_golden(ticks, golden_fixture())
-            self.assertTrue(r["match"], r["diffs"])
-            self.assertEqual(r["actual"]["decision"], "ABSTAIN")
-            self.assertIsNone(r["actual"]["order"])
-        def test_no_ofi_book_artificial(self):
-            f = diagnostic_features(parse_events(GOLDEN_RAW))
-            self.assertIsNone(f["ofi"]); self.assertIsNone(f["book"])
-            self.assertIsNone(f["imbalance"])
-        def test_fail_closed(self):
-            for bad in ([], [dict(GOLDEN_RAW[0], bid=float("nan"))],
-                        [dict(GOLDEN_RAW[0], ask=1.0)],
-                        [GOLDEN_RAW[1], GOLDEN_RAW[0]],
-                        [GOLDEN_RAW[0], GOLDEN_RAW[0]],
-                        [dict(GOLDEN_RAW[0], symbol="PETR4")]):
+        def test_golden_independente(self):
+            ticks = parse_events(GOLDEN_RAW, symbol="WINZ26")
+            d = decide(ticks)
+            e = GOLDEN_EXPECTED
+            self.assertEqual(d["decision"], e["decision"])
+            self.assertIsNone(d["order"])
+            for k in ("n_events", "n_trades", "n_quotes", "equal_timestamps",
+                      "exact_repeats", "trade_volume_real", "buy_volume_real",
+                      "sell_volume_real", "aggressor_coverage", "coverage"):
+                self.assertEqual(d["integrity"][k], e[k], k)
+            self.assertEqual(d["gate"]["verdict"], e["gate_verdict"])
+        def test_numpy_structured_array(self):
+            import numpy as np
+            dt = np.dtype([("time", "i8"), ("bid", "f8"), ("ask", "f8"),
+                           ("last", "f8"), ("volume", "u8"),
+                           ("time_msc", "i8"), ("flags", "u4"),
+                           ("volume_real", "f8")])
+            arr = np.array([(r["time"], r["bid"], r["ask"], r["last"],
+                             r["volume"], r["time_msc"], r["flags"],
+                             r["volume_real"]) for r in GOLDEN_RAW], dtype=dt)
+            ticks = parse_events(arr, symbol="WINZ26")
+            self.assertEqual([t.seq for t in ticks], [0, 1, 2])
+            self.assertEqual(ticks[0].aggressor, "BUY")
+            self.assertIsNone(ticks[1].aggressor)  # cotacao
+            self.assertEqual(ticks[2].aggressor, "SELL")
+            dt2 = np.dtype([(n, dt.fields[n][0]) for n in dt.names
+                            if n != "flags"])
+            with self.assertRaises(ValueError):
+                parse_events(np.zeros(1, dtype=dt2), symbol="WINZ26")
+        def test_sem_zero_silencioso(self):
+            for drop in ("flags", "volume_real", "time_msc"):
+                row = {k: v for k, v in GOLDEN_RAW[0].items() if k != drop}
                 with self.assertRaises(ValueError):
-                    parse_events(bad)
-        def test_golden_diff_detecta_mudanca(self):
-            changed = [dict(r) for r in GOLDEN_RAW]
-            changed[1]["volume"] = 26
-            r = compare_golden(parse_events(changed), golden_fixture())
-            self.assertFalse(r["match"])
+                    parse_events([row], symbol="WINZ26")
+        def test_adversarial(self):
+            cases = [
+                [GOLDEN_RAW[2], GOLDEN_RAW[0]],               # reordenacao
+                [dict(GOLDEN_RAW[0], flags=0)],               # flags zero
+                [dict(GOLDEN_RAW[0], flags=FLAG_LAST, last=0.0)],
+                [dict(GOLDEN_RAW[0], ask=1.0)],               # crossed
+                [dict(GOLDEN_RAW[0], volume_real=float("inf"))],
+            ]
+            for bad in cases:
+                with self.assertRaises(ValueError):
+                    parse_events(bad, symbol="WINZ26")
+            # conflito BUY+SELL: agressor desconhecido, gate BLOCK
+            conf = [dict(GOLDEN_RAW[0],
+                         flags=FLAG_LAST | FLAG_VOLUME | FLAG_BUY | FLAG_SELL)]
+            d = decide(parse_events(conf, symbol="WINZ26"))
+            self.assertEqual(d["integrity"]["aggressor_conflicts"], 1)
+            self.assertEqual(d["gate"]["verdict"], "BLOCK")
+            # volume de cotacao nao soma como negocio
+            q = [dict(GOLDEN_RAW[1], volume=99, volume_real=99.0)]
+            r = integrity_report(parse_events(q, symbol="WINZ26"))
+            self.assertEqual(r["trade_volume_real"], 0.0)
+        def test_book_collector(self):
+            calls = []
+            class FakeMT5:
+                def market_book_add(self, s): calls.append(("add", s)); return True
+                def market_book_get(self, s):
+                    calls.append(("get", s)); return [(2, 170000.0, 10),
+                                                      (1, 170005.0, 7)]
+                def market_book_release(self, s):
+                    calls.append(("release", s)); return True
+            times = iter([1000, 1500])
+            snaps = collect_book_snapshots(
+                FakeMT5(), "INDZ26", n_snapshots=2,
+                clock_msc=lambda: next(times))
+            self.assertEqual(len(snaps), 2)
+            self.assertEqual(snaps[0].levels[0], (2, 170000.0, 10.0))
+            self.assertEqual(calls[-1][0], "release")
         def test_no_order_surface(self):
             for name in ("order_send", "buy", "sell", "submit", "execute"):
                 self.assertNotIn(name, globals())
