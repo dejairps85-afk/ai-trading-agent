@@ -49,7 +49,7 @@ from qf016_feature_adapter import feature_record
 SP = ZoneInfo("America/Sao_Paulo")
 START, END = 9 * 3600 + 15 * 60, 14 * 3600  # profit_rf_pilot.START/END
 LOT = {"mini": 250, "full": 100}
-RUNNER_VERSION = "qf-mt5-offline-runner-v2"
+RUNNER_VERSION = "qf-mt5-offline-runner-v3"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _EVIDENCE_FIELDS = ("source", "reference", "asset", "contract_mini",
                     "contract_full", "session", "window_from_msc",
@@ -177,10 +177,19 @@ def aggregate_bins(ticks, *, lot, session):
     return bins, diag
 
 
+def _session_epoch_ms(session):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    dt = datetime.fromisoformat(session).replace(
+        tzinfo=ZoneInfo("America/Sao_Paulo"))
+    return int(dt.timestamp() * 1000)
+
+
 def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
                 asset, session, manifest, expected_sha256,
                 expected_calendar_sha256, allow_fixture=False,
-                aggressor_evidence=None, reference_bins=None):
+                aggressor_evidence=None, reference_bins=None,
+                expected_evidence_sha256=None):
     """Executa ingestao->bins->feature_record->frozen.predict (1 carga).
 
     reference_bins=(full,mini) opcional: vetor de referencia
@@ -190,6 +199,8 @@ def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
     if not allow_fixture and (not expected_sha256
                               or not expected_calendar_sha256):
         raise ValueError("pins_externos_obrigatorios")
+    if not allow_fixture and not expected_evidence_sha256:
+        raise ValueError("pin_externo_evidencia_ausente")
     t0 = time.perf_counter_ns()
     model = frozen.load_manifest(manifest, expected_sha256,
                                  expected_calendar_sha256,
@@ -213,6 +224,12 @@ def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
         aggressor_evidence, asset=asset, contract_mini=contract_mini,
         contract_full=contract_full, session=session,
         mini_ticks=mini_ticks, full_ticks=full_ticks)
+    # Pin externo: hash autocontido comprova vinculo, nao autoridade.
+    # Uso nao-fixture exige pin independente da evidencia auditada.
+    if not allow_fixture:
+        if not isinstance(aggressor_evidence, dict) or \
+                aggressor_evidence.get("sha256") != expected_evidence_sha256:
+            ev_reasons = list(ev_reasons) + ["pin_externo_evidencia_divergente"]
     evidence_ok = not ev_reasons
     wf = aggressor_evidence.get("window_from_msc") if evidence_ok else None
     wt = aggressor_evidence.get("window_to_msc") if evidence_ok else None
@@ -240,6 +257,15 @@ def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
                               "reasons": tuple(global_reasons),
                               "vector": None, "probability": None})
             continue
+        if wf is not None:
+            # bin k e historico k-20..k+10 dentro da janela auditada
+            day0 = _session_epoch_ms(session)
+            if day0 + (k - 20) * 1000 < wf or day0 + k * 1000 > wt:
+                decisions.append({
+                    "bin_start": k, "decision": "ABSTAIN",
+                    "reasons": ("bin_ou_historico_fora_janela_auditada",),
+                    "vector": None, "probability": None})
+                continue
         if unknown_bins & {k - 20, k - 10, k}:
             decisions.append({
                 "bin_start": k, "decision": "ABSTAIN",
@@ -308,11 +334,31 @@ def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
                     a is not None and not math.isclose(
                         a, b, abs_tol=1e-12, rel_tol=1e-12)):
                 diffs.append(f"{k}:markout:{a}!={b}")
+        # Bins validos de referencia ausentes no caminho MT5 tambem
+        # sao divergencia, nao so vetores emitidos.
+        mt5_bins = {d["bin_start"] for d in decisions
+                    if d["vector"] is not None}
+        missing = []
+        for k in sorted(ref_mini):
+            if k in mt5_bins:
+                continue
+            try:
+                ref = feature_record(ref_full, ref_mini, k, asset=asset,
+                                     session=session,
+                                     contract_mini=contract_mini,
+                                     contract_full=contract_full)
+            except ValueError:
+                continue
+            if ref.valid and ref.paired_features is not None and \
+                    len(ref.paired_features) == 27:
+                missing.append(k)
+                diffs.append(f"{k}:bin_referencia_ausente_no_mt5")
         if not compared:
             diffs.append("sem_vetores_comparados")
         comparison = {"match": bool(compared) and not diffs,
                       "n_compared": len(compared),
                       "bins_compared": tuple(compared),
+                      "reference_bins_missing_in_mt5": tuple(missing),
                       "features_per_vector": 27,
                       "diffs": tuple(diffs),
                       "reference": "bins_independentes_feature_record"
@@ -402,7 +448,7 @@ def _self_test():
                 manifest["trading_calendar"]),
             allow_fixture=True,
             aggressor_evidence=evidence if ev is None else ev,
-            reference_bins=(ref_full, ref_mini), **kw)
+            reference_bins=kw.pop('reference_bins', (ref_full, ref_mini)), **kw)
 
     class T(unittest.TestCase):
         def test_ticks_bins_vetor_referencia_decisao(self):
@@ -498,6 +544,30 @@ def _self_test():
             self.assertEqual(r["mini_diag"]["unknown_bins"], (k,))
             self.assertFalse(r["comparison"]["match"])
             self.assertEqual(r["comparison"]["n_compared"], 0)
+
+        def test_pin_externo_evidencia_nao_fixture(self):
+            # allow_fixture=False sem pin externo: abstem mesmo com
+            # hash autocontido valido.
+            with self.assertRaisesRegex(
+                    ValueError, "pin_externo_evidencia_ausente"):
+                run_offline(
+                    mini_raw=_fixture_ticks(session, mini_spec),
+                    full_raw=_fixture_ticks(session, full_spec),
+                    contract_mini="WINZ26", contract_full="INDZ26",
+                    asset="WIN", session=session, manifest=manifest,
+                    expected_sha256=frozen.manifest_hash(manifest),
+                    expected_calendar_sha256=frozen.calendar_hash(
+                        manifest["trading_calendar"]),
+                    allow_fixture=False, aggressor_evidence=evidence)
+
+        def test_bin_referencia_ausente_no_mt5(self):
+            # Referencia valida em k+10 sem ticks MT5: divergencia.
+            ref_m2 = dict(ref_mini); ref_m2[k + 10] = [800, 200, 800, 0]
+            ref_f2 = dict(ref_full); ref_f2[k + 10] = [6000, 2000, 6000, 2000]
+            r = run(reference_bins=(ref_f2, ref_m2))
+            self.assertFalse(r["comparison"]["match"])
+            self.assertIn(k + 10,
+                          r["comparison"]["reference_bins_missing_in_mt5"])
 
         def test_no_order_surface(self):
             for name in ("order_send", "buy", "sell", "submit",
