@@ -26,7 +26,7 @@ import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v4"
+VERSION = "qf-mt5-calibration-shadow-v5"
 DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
@@ -47,6 +47,62 @@ def _vector_sha256(vec):
     if vec is None:
         return None
     return _canonical_sha256([float(v) for v in vec])
+
+
+def _attr(obj, name):
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def account_provenance(mt5):
+    """Proveniencia da conexao p/ coleta READ-ONLY (Chat 7742900625).
+
+    Dejair autorizou consultar dados em conta REAL ou DEMO: consulta
+    copy_ticks_range nao e ordem. Permitidos: trade_mode DEMO/REAL
+    com servidor identificado. Modo desconhecido/contest ou sem
+    servidor = proveniencia desconhecida, fail-closed (falha de
+    dados nao vira dado valido). Registra modo/servidor/fonte sem
+    credenciais nem numero de conta (login so entra no hash de
+    identidade). Sem superficie de ordem: este modulo nunca chama
+    order_send/order_check nem ativa execucao; DEMO continua
+    obrigatoria se um dia houver execucao em simulador (fora daqui).
+    """
+    account = mt5.account_info() if hasattr(mt5, "account_info") else None
+    terminal = mt5.terminal_info() \
+        if hasattr(mt5, "terminal_info") else None
+    modes = {getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0): "demo",
+             getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2): "real"}
+    trade_mode = _attr(account, "trade_mode")
+    server = _attr(account, "server")
+    mode = modes.get(trade_mode)
+    allowed = mode in ("demo", "real") and isinstance(server, str) \
+        and bool(server)
+    identity = _canonical_sha256({
+        "login": _attr(account, "login"), "server": server,
+        "trade_mode": trade_mode}) if allowed else None
+    return {
+        "read_only_allowed": bool(allowed),
+        "account_mode": mode if allowed else "unknown",
+        "account_trade_mode": trade_mode,
+        "account_server": server if isinstance(server, str) else None,
+        "source": "mt5_terminal",
+        "terminal_company": _attr(terminal, "company"),
+        "terminal_name": _attr(terminal, "name"),
+        "terminal_build": _attr(terminal, "build"),
+        "terminal_connected": _attr(terminal, "connected"),
+        "account_trade_allowed_observed": _attr(account,
+                                                "trade_allowed"),
+        "terminal_trade_allowed_observed": _attr(terminal,
+                                                 "trade_allowed"),
+        "execution_surface": "none_read_only",
+        "order_permission": False,
+        "credentials_recorded": False,
+        "account_number_recorded": False,
+        "connection_identity_sha256": identity,
+    }
 
 
 class ShadowJournal:
@@ -619,6 +675,24 @@ def journal_report(entries):
         models[name] = entry
     prospective = bool(header and header.get("prospective")
                        and unknown_total == 0)
+    segments = []
+    if header and header.get("account_mode"):
+        segments.append({
+            "segment": 1, "stage": "header",
+            "account_mode": header.get("account_mode"),
+            "account_server": header.get("account_server"),
+            "connection_identity_sha256": header.get(
+                "connection_identity_sha256")})
+    for e in entries:
+        if e.get("type") == "connection_provenance":
+            cur = e.get("current") or {}
+            segments.append({
+                "segment": e.get("segment"), "stage": e.get("stage"),
+                "at_epoch": e.get("at_epoch"),
+                "account_mode": cur.get("account_mode"),
+                "account_server": cur.get("account_server"),
+                "connection_identity_sha256": cur.get(
+                    "connection_identity_sha256")})
     return {"version": VERSION, "mode": "shadow_only",
             "source": "journal_sem_repredicao", "orders_sent": 0,
             "order_permission": False, "cut_selected": None,
@@ -628,6 +702,10 @@ def journal_report(entries):
                 "session_date", "mini", "full", "asset", "hypothesis",
                 "shift_seconds", "prospective", "model_pins")}
                 if header else None),
+            "connection_segments": segments,
+            "account_modes_observed": sorted(
+                {x["account_mode"] for x in segments
+                 if x.get("account_mode")}),
             "journal_entries": len(entries), "models": models}
 
 
@@ -705,9 +783,17 @@ def common_universe_experiment(tracks, *, target_definition):
 
 
 class Mt5ShadowRunner:
-    """Ligacao read-only MT5 -> shadow v4 (Chat 7742810843).
+    """Ligacao read-only MT5 -> shadow v5 (Chat 7742900625).
 
-    - Conta DEMO reconfirmada a CADA poll (fail-closed).
+    - Coleta de dados permitida em conta REAL ou DEMO (decisao do
+      titular): copy_ticks_range nao e ordem. Proveniencia
+      (modo/servidor/fonte/identidade em hash, sem credenciais nem
+      numero de conta) observada a cada poll/perna e apos
+      initialize; mudanca de conexao segmenta o journal
+      (connection_provenance) sem bloquear a leitura. Modo
+      desconhecido/sem servidor = fail-closed.
+    - Sem superficie de ordem em nenhum modo: nunca chama
+      order_send/order_check, nao ativa execucao, nao troca conta.
     - copy_ticks_range None (erro, com last_error + reconexao via
       initialize e 1 retry) distinto de lista vazia (sem ticks).
     - Tick de outra sessao (data deslocada != session_date) contado
@@ -715,10 +801,9 @@ class Mt5ShadowRunner:
     - Bins 10s emitidos uma vez apos AMBOS os watermarks >= k+10
       (fechamento causal [k,k+10); alvo comeca k+11, margem 1s;
       ticks do alvo nunca entram nas features do bin).
-    - Identidade DEMO autorizada (login/servidor/modo, hash sem
-      registrar login) reconfirmada a cada poll, antes de CADA perna
-      e apos initialize() antes de retry: identidade mudou = zero
-      consultas seguintes, poll descartado (Galego 7742828051).
+    - Reconexao (initialize) em REAL nao e falha: registra
+      proveniencia/segmento e segue a leitura; falha de dados
+      (None apos retry) continua nao sendo dado valido.
     - Journal com cabecalho seq0 (sessao/contrato/pins); timestamp
       de decisao apos inferencia+fsync (ack no journal).
     - Desfecho: VWAP de entrada = segundo k+11 [k+11,k+12), saida =
@@ -734,7 +819,7 @@ class Mt5ShadowRunner:
                  prospective=False, retention_s=900,
                  journal_path=None, clock=None,
                  poll_interval_s=DEFAULT_POLL_INTERVAL_S):
-        from qf_mt5_shadow_link import confirm_demo, validate_pair
+        from qf_mt5_shadow_link import validate_pair
         self.asset = validate_pair(mini, full)
         datetime.strptime(session_date, "%Y-%m-%d")
         self.mt5, self.models = mt5, models
@@ -747,10 +832,12 @@ class Mt5ShadowRunner:
         self.poll_interval_s = poll_interval_s
         if prospective and not 0 < poll_interval_s < 1.0:
             raise ValueError("polling_prospectivo_deve_caber_margem_1s")
-        self.demo = confirm_demo(mt5)
-        if not self.demo["demo_confirmed"]:
-            raise ValueError("conta_demo_nao_confirmada_fail_closed")
-        self.demo_identity = self._demo_identity()
+        self.provenance = account_provenance(mt5)
+        if not self.provenance["read_only_allowed"]:
+            raise ValueError(
+                "proveniencia_conta_desconhecida_fail_closed:"
+                + str(self.provenance["account_mode"]))
+        self.connection_segment = 1
         self.buffers = {mini: [], full: []}
         self.watermarks_msc = {mini: None, full: None}
         self.emitted_bins = set()
@@ -777,37 +864,58 @@ class Mt5ShadowRunner:
             "shift_seconds": shift_seconds,
             "prospective": bool(prospective),
             "poll_interval_s": poll_interval_s,
-            "demo_identity_sha256": self.demo_identity,
+            "connection_identity_sha256": self.provenance[
+                "connection_identity_sha256"],
+            "account_mode": self.provenance["account_mode"],
+            "account_server": self.provenance["account_server"],
+            "connection_source": self.provenance["source"],
+            "execution_surface": "none_read_only",
             "model_pins": {name: pin for name, (_m, pin)
                            in sorted(models.items())},
             "created_at_epoch": self.clock()})
         self._recover()
+        self._observe_connection("inicio")
 
-    def _demo_identity(self):
-        """Hash da identidade autorizada; login nunca registrado."""
-        from qf_mt5_shadow_link import confirm_demo
-        demo = confirm_demo(self.mt5)
-        account = self.mt5.account_info() \
-            if hasattr(self.mt5, "account_info") else None
-        login = getattr(account, "login", None)
-        if isinstance(account, dict):
-            login = account.get("login")
-        identity = _canonical_sha256({
-            "login": login, "server": demo["account_server"],
-            "trade_mode": demo["account_trade_mode"]})
-        return identity if demo["demo_confirmed"] else None
+    def _observe_connection(self, stage):
+        """Registra modo/servidor/fonte; mudanca segmenta (v5).
 
-    def _reconfirm_demo_identity(self, stage):
-        """Zero consultas se identidade DEMO mudou (Galego 7742828051)."""
-        from qf_mt5_shadow_link import confirm_demo
-        self.demo = confirm_demo(self.mt5)
-        identity = self._demo_identity()
-        if not self.demo["demo_confirmed"] or \
-                identity != self.demo_identity:
-            self.counters["demo_identity_lost_" + stage] += 1
+        REAL/DEMO permitem leitura; so proveniencia desconhecida
+        bloqueia. Sem credenciais/numero de conta no journal.
+        """
+        current = account_provenance(self.mt5)
+        if not current["read_only_allowed"]:
+            self.counters["provenance_unknown_" + stage] += 1
             raise ValueError(
-                "identidade_demo_alterada_fail_closed:" + stage)
-        return True
+                "proveniencia_conta_desconhecida_fail_closed:"
+                + stage)
+        previous = self.provenance
+        if current["connection_identity_sha256"] == \
+                previous["connection_identity_sha256"]:
+            self.provenance = current
+            return current
+        self.connection_segment += 1
+        self.counters["connection_changes"] += 1
+        self.counters["connection_change_to_"
+                      + current["account_mode"]] += 1
+        self.journal.append({
+            "type": "connection_provenance", "stage": stage,
+            "segment": self.connection_segment,
+            "at_epoch": self.clock(),
+            "at_utc": _iso_utc(self.clock()),
+            "previous": {k: previous.get(k) for k in (
+                "account_mode", "account_server", "source",
+                "connection_identity_sha256")},
+            "current": {k: current.get(k) for k in (
+                "account_mode", "account_server", "source",
+                "terminal_company", "terminal_build",
+                "connection_identity_sha256",
+                "execution_surface", "order_permission",
+                "credentials_recorded", "account_number_recorded")},
+            "note": "mudanca de conexao segmentada; verificar "
+                    "cobertura/latencia/paridade do novo feed; "
+                    "leitura read-only, sem ordens"})
+        self.provenance = current
+        return current
 
     def _recover(self):
         """Reinicio: bins/modelos do journal nao sao re-preditos."""
@@ -827,6 +935,20 @@ class Mt5ShadowRunner:
                         e["candidate_side"]
             elif e.get("type") == "outcome":
                 self.outcomes.setdefault(e["key"], {})[e["target"]] = e
+        for e in self.journal.entries:
+            if e.get("type") == "connection_provenance":
+                self.connection_segment = max(
+                    self.connection_segment, e.get("segment") or 1)
+                cur = e.get("current") or {}
+                if cur.get("connection_identity_sha256"):
+                    # identidade anterior conhecida sem login: se a
+                    # atual difere, _observe_connection segmenta
+                    self.provenance = dict(
+                        self.provenance,
+                        account_mode=cur.get("account_mode"),
+                        account_server=cur.get("account_server"),
+                        connection_identity_sha256=cur[
+                            "connection_identity_sha256"])
         for key in {e["key"] for e in self.prediction_log}:
             session, _, k = key.partition("|")
             if session == self.session_date and k.isdigit():
@@ -925,9 +1047,9 @@ class Mt5ShadowRunner:
                 except Exception:
                     ok = False
                 if ok:
-                    # ANTES do retry: initialize pode ter reconectado
-                    # em conta real; identidade mudou = zero consultas.
-                    self._reconfirm_demo_identity("apos_initialize")
+                    # Apos initialize: REAL/DEMO permitem leitura;
+                    # registra proveniencia/segmento antes do retry.
+                    self._observe_connection("apos_initialize")
                     self.counters["mt5_reconnected"] += 1
                     raw = self.mt5.copy_ticks_range(
                         symbol, from_epoch, to_epoch, flag_all)
@@ -940,11 +1062,11 @@ class Mt5ShadowRunner:
         return rows
 
     def poll(self, *, from_epoch, to_epoch):
-        self._reconfirm_demo_identity("inicio_poll")
+        self._observe_connection("inicio_poll")
         self.polls += 1
         self._beat("coletor")
         for symbol in (self.mini, self.full):
-            self._reconfirm_demo_identity("antes_perna_" + symbol)
+            self._observe_connection("antes_perna_" + symbol)
             self._ingest(symbol, self._copy(symbol, from_epoch,
                                             to_epoch))
         self._beat("ingestao")
@@ -967,6 +1089,9 @@ class Mt5ShadowRunner:
         self.journal.append({
             "type": "heartbeat", "poll": self.polls,
             "at_epoch": self.clock(),
+            "connection_segment": self.connection_segment,
+            "account_mode": self.provenance["account_mode"],
+            "account_server": self.provenance["account_server"],
             "watermarks_msc": dict(self.watermarks_msc),
             "counters": dict(self.counters),
             "pending_outcomes": {k: dict(v) for k, v in
@@ -980,6 +1105,9 @@ class Mt5ShadowRunner:
                                          self.outcomes.values()),
                 "pending_outcomes": {k: dict(v) for k, v in
                                      self.pending_outcomes.items()},
+                "connection_segment": self.connection_segment,
+                "account_mode": self.provenance["account_mode"],
+                "account_server": self.provenance["account_server"],
                 "orders_sent": 0}
 
     def _build(self):
@@ -1102,7 +1230,9 @@ class Mt5ShadowRunner:
         result["runner"] = {
             "mini": self.mini, "full": self.full,
             "session_date": self.session_date,
-            "hypothesis": self.hypothesis, "demo": self.demo,
+            "hypothesis": self.hypothesis,
+            "provenance": self.provenance,
+            "connection_segment": self.connection_segment,
             "polls": self.polls,
             "watermarks_msc": dict(self.watermarks_msc),
             "heartbeat": dict(self.heartbeat),
@@ -1357,13 +1487,27 @@ def _runner_self_test(check, models):
         runner2.poll(from_epoch=base, to_epoch=base + 120)
         check(len(runner2.prediction_log) == n2,
               "reinicio_sem_repredizer")
-        # demo perdida em poll posterior: fail-closed
+        # troca DEMO->REAL em poll posterior: leitura permitida,
+        # mudanca registrada/segmentada sem credenciais (v5)
         runner2.mt5.demo = False
-        try:
-            runner2.poll(from_epoch=base, to_epoch=base + 10)
-            check(False, "demo_reconfirmada_cada_poll")
-        except ValueError:
-            check(True, "demo_reconfirmada_cada_poll")
+        out_real = runner2.poll(from_epoch=base, to_epoch=base + 10)
+        check(out_real["account_mode"] == "real" and
+              out_real["connection_segment"] == 2 and
+              runner2.counters["connection_changes"] == 1,
+              "troca_demo_real_leitura_permitida_segmentada")
+        prov = [e for e in runner2.journal.entries
+                if e["type"] == "connection_provenance"]
+        check(len(prov) == 1 and
+              prov[0]["previous"]["account_mode"] == "demo" and
+              prov[0]["current"]["account_mode"] == "real" and
+              prov[0]["current"]["credentials_recorded"] is False and
+              prov[0]["current"]["account_number_recorded"] is False
+              and "999999" not in json.dumps(prov),
+              "proveniencia_sem_credenciais")
+        rep2 = runner2.report()
+        check(rep2["account_modes_observed"] == ["demo", "real"] and
+              len(rep2["connection_segments"]) == 2,
+              "report_segmentos_conexao")
         runner2.journal.close()
     # lote atrasado contendo o futuro: inelegivel, fora das metricas
     late_rec = {"key": "s|33300", "session": "s", "bin": 33300,
@@ -1475,7 +1619,8 @@ def _runner_self_test(check, models):
             check(False, "journal_header_divergente_recusado")
         except ValueError:
             check(True, "journal_header_divergente_recusado")
-        # Galego: None -> initialize reconecta REAL -> zero consultas
+        # Chat 7742900625: None -> initialize reconecta REAL ->
+        # leitura segue, proveniencia registrada, sem ordens
         fake_real = FakeMT5()
         fake_real.fail_once = True
         fake_real.reconnect_real = True
@@ -1485,14 +1630,48 @@ def _runner_self_test(check, models):
             hypothesis="rotulo_bruto_fixture", allow_fixture=True,
             journal_path=os.path.join(td, "real.jsonl"),
             clock=lambda: base + 10.5)
-        try:
-            r_real.poll(from_epoch=base, to_epoch=base + 60)
-            check(False, "reconexao_real_bloqueia")
-        except ValueError:
-            check(True, "reconexao_real_bloqueia")
-        check(fake_real.copy_calls == 1,
-              "zero_consultas_apos_reconectar_real")
+        out_rec = r_real.poll(from_epoch=base, to_epoch=base + 60)
+        check(out_rec["account_mode"] == "real" and
+              fake_real.copy_calls > 1 and
+              r_real.counters["mt5_reconnected"] == 1 and
+              r_real.counters["connection_change_to_real"] == 1,
+              "reconexao_real_leitura_segue_proveniencia")
+        check(not hasattr(r_real, "order_send") and
+              out_rec["orders_sent"] == 0,
+              "sem_superficie_ordem_real")
         r_real.journal.close()
+        # conta REAL desde o inicio tambem coleta; modo desconhecido
+        # (contest/sem servidor) fail-closed
+        fake_start_real = FakeMT5(); fake_start_real.demo = False
+        r_sr = Mt5ShadowRunner(
+            fake_start_real, models, mini="WDOF27", full="DOLF27",
+            session_date="2026-12-16", shift_seconds=0,
+            hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+            journal_path=os.path.join(td, "start_real.jsonl"),
+            clock=lambda: base + 10.5)
+        check(r_sr.poll(from_epoch=base, to_epoch=base + 30)[
+            "account_mode"] == "real", "real_desde_inicio_coleta")
+        r_sr.journal.close()
+
+        class UnknownMT5(FakeMT5):
+            def account_info(self):
+                return type("A", (), {"login": 1, "trade_mode": 1,
+                                      "server": None})()
+        try:
+            Mt5ShadowRunner(
+                UnknownMT5(), models, mini="WDOF27", full="DOLF27",
+                session_date="2026-12-16", shift_seconds=0,
+                hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+                journal_path=os.path.join(td, "unknown.jsonl"),
+                clock=lambda: base + 10.5)
+            check(False, "proveniencia_desconhecida_fail_closed")
+        except ValueError:
+            check(True, "proveniencia_desconhecida_fail_closed")
+        # nenhuma chamada de ordem no codigo do runner
+        src = open(__file__).read()
+        check(("order_" + "send(") not in src and
+              ("order_" + "check(") not in src,
+              "codigo_sem_chamada_ordem")
 
 
 def _load_models_manifest(path):
@@ -1521,7 +1700,7 @@ def main(argv=None):
     ap.add_argument("--report-journal",
                     help="report a partir do journal, sem re-predizer")
     ap.add_argument("--run-mt5", action="store_true",
-                    help="polling read-only MT5 (Demo) com journal")
+                    help="polling read-only MT5 (REAL ou DEMO, sem ordens) com journal")
     ap.add_argument("--models-manifest",
                     help="JSON {models:{nome:{manifest_path,pin}}}")
     ap.add_argument("--mini"); ap.add_argument("--full")
