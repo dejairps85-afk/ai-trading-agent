@@ -33,7 +33,7 @@ from qf_horizon_trainer import (ARM_DIMS, HORIZONS, MT5_CACHE_SCHEMA,
 from qf_mt5_calibration_shadow import (ShadowJournal, TARGET_OBSERVABLE,
                                        TARGET_QF008)
 
-VERSION = "qf-mt5-journal-adapter-v2"
+VERSION = "qf-mt5-journal-adapter-v3"
 OBSERVABLE_SCHEMA = "qf-mt5-observable-rf-v1"
 QF008_SCHEMA = "qf008-rf-classifier-v1"
 
@@ -221,8 +221,14 @@ def build_mt5_cache(experience_path, asset, out_path,
     for e in events:
         e.setdefault("source", "MT5")
     raw = "".join(json.dumps(e, sort_keys=True) + "\n" for e in events)
-    with open(out_path, "w") as fh:
-        fh.write(raw)
+    blob = raw.encode("utf-8")
+    with open(out_path, "wb") as fh:
+        fh.write(blob); fh.flush(); os.fsync(fh.fileno())
+    # pin sobre os bytes EFETIVAMENTE persistidos (Windows/CRLF:
+    # open "w" gravaria CRLF e o hash pre-gravacao divergiria do
+    # arquivo -- Galego 7753270990)
+    persisted = open(out_path, "rb").read()
+    assert persisted == blob, "cache_bytes_divergem_do_persistido"
     contract_by_session = {}
     for e in events:
         contract_by_session.setdefault(e["session_date"],
@@ -232,7 +238,8 @@ def build_mt5_cache(experience_path, asset, out_path,
                 "sessions": sorted({e["session_date"] for e in events}),
                 "contracts": sorted({e["contract"] for e in events}),
                 "contract_by_session": contract_by_session,
-                "cache_sha256": _sha_bytes(raw.encode()),
+                "cache_sha256": _sha_bytes(persisted),
+                "cache_bytes": len(persisted),
                 "dataset_sha256": built["dataset_sha256"],
                 "journal_head_sha256": journal.prev,
                 "groups": built["groups"], "rejected": built["rejected"],
@@ -247,8 +254,9 @@ def build_mt5_cache(experience_path, asset, out_path,
                 "orders_sent": 0, "promotion_approved": False,
                 "version": VERSION}
     if manifest_path:
-        with open(manifest_path, "w") as fh:
-            fh.write(json.dumps(manifest, indent=1, sort_keys=True))
+        with open(manifest_path, "wb") as fh:
+            fh.write(json.dumps(manifest, indent=1,
+                                sort_keys=True).encode("utf-8"))
     return manifest
 
 
@@ -357,8 +365,11 @@ def self_test():
         man = build_mt5_cache(ep, "WDO", cache_path, man_path)
         check(man["events"] == 3 and man["contracts"] == ["WDOF27"]
               and man["cache_sha256"]
-              == _sha_bytes(open(cache_path, "rb").read()),
-              "cache MT5 proprio deduplicado pinado")
+              == _sha_bytes(open(cache_path, "rb").read())
+              and b"\r" not in open(cache_path, "rb").read()
+              and man["cache_bytes"]
+              == len(open(cache_path, "rb").read()),
+              "cache MT5 proprio deduplicado pinado bytes LF")
         from qf_horizon_trainer import load_cache
         loaded = load_cache(cache_path, man["cache_sha256"],
                             manifest_path=man_path,

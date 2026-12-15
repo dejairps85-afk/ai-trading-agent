@@ -32,7 +32,7 @@ import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v8"
+VERSION = "qf-mt5-calibration-shadow-v9"
 DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
@@ -246,7 +246,7 @@ class ShadowJournal:
                 self._verify(entry)
                 self.entries.append(entry)
                 good_bytes += len(line) + 1
-        self._fh = open(path, "a") if path else None
+        self._fh = open(path, "ab") if path else None
 
     def _verify(self, entry):
         prev = self.entries[-1]["entry_hash"] if self.entries else None
@@ -263,8 +263,9 @@ class ShadowJournal:
                                 if self.entries else None))
         entry["entry_hash"] = _canonical_sha256(entry)
         if self._fh is not None:
-            self._fh.write(json.dumps(entry, ensure_ascii=False,
-                                      sort_keys=True) + "\n")
+            self._fh.write((json.dumps(entry, ensure_ascii=False,
+                                       sort_keys=True)
+                            + "\n").encode("utf-8"))
             self._fh.flush()
             os.fsync(self._fh.fileno())
         self.entries.append(entry)

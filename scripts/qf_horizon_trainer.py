@@ -56,7 +56,7 @@ Profit; adaptador do journal shadow em qf_mt5_journal_adapter.py."""
 import argparse, hashlib, json, math, os, pickle, random, sys, tempfile
 from datetime import date
 
-VERSION = "qf-horizon-trainer-v5"
+VERSION = "qf-horizon-trainer-v6"
 CACHE_SCHEMA = "qf008_profit_event_cache_v1"
 MT5_CACHE_SCHEMA = "qf_mt5_event_cache_v1"
 CACHE_SCHEMAS = {CACHE_SCHEMA: "Profit", MT5_CACHE_SCHEMA: "MT5"}
@@ -616,8 +616,9 @@ class ExperienceJournal:
         body["seq"] = len(self.records)
         body["prev_sha256"] = self.prev
         body["record_sha256"] = _sha_bytes(_canon(body))
-        with open(self.path, "a") as fh:
-            fh.write(json.dumps(body, sort_keys=True) + "\n")
+        with open(self.path, "ab") as fh:
+            fh.write((json.dumps(body, sort_keys=True)
+                      + "\n").encode("utf-8"))
             fh.flush(); os.fsync(fh.fileno())
         self._index(body); self.records.append(body)
         self.prev = body["record_sha256"]
@@ -1056,8 +1057,9 @@ def write_checkpoint_atomic(path, payload):
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ckpt-")
     replaced = False
     try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(payload, indent=1, sort_keys=True))
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(json.dumps(payload, indent=1,
+                                sort_keys=True).encode("utf-8"))
             fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp, path)
         replaced = True
@@ -1876,11 +1878,11 @@ def main(argv=None):
     report.pop("_challenger_estimator", None)
     if a.dataset_out and a.journal:
         ds = ExperienceJournal(a.journal).dataset()
-        open(a.dataset_out, "w").write(
-            json.dumps(ds, indent=1, sort_keys=True))
+        open(a.dataset_out, "wb").write(
+            json.dumps(ds, indent=1, sort_keys=True).encode("utf-8"))
     text = json.dumps(report, indent=1, sort_keys=True)
     if a.out:
-        open(a.out, "w").write(text)
+        open(a.out, "wb").write(text.encode("utf-8"))
     print(text[:4000])
     print("status:", report.get("status"),
           "fits_executed:", report.get("fits_executed"))
