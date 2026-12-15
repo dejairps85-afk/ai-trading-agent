@@ -25,7 +25,7 @@ from qf_mt5_data_profile import build_bins, candidates, feature_vectors
 from qf_mt5_observable_features import (FEATURE_NAMES, TICK, _features,
                                         build_observable_bins)
 
-VERSION = "qf-mt5-mql5-feature-parity-v2"
+VERSION = "qf-mt5-mql5-feature-parity-v3"
 TRACKS = ("observable", "mini_original", "paired_original",
           "mini_extended", "paired_extended")
 ARM_LEN = {"observable": 21, "mini_original": 4, "paired_original": 7,
@@ -123,7 +123,10 @@ def parse_mql5_csv(text):
     return rows
 
 
-def compare(expected, got, *, tol_abs=1e-12, tol_rel=1e-12):
+def compare(expected, got, *, tol_abs=1e-12, tol_rel=1e-12,
+            allow_extra=False):
+    # allow_extra: grade completa do leitor MQL5 (QF_EmitAllVectors);
+    # extras sao reportados, faltantes/divergentes seguem reprovando.
     for tol in (tol_abs, tol_rel):
         if isinstance(tol, bool) or not math.isfinite(tol) or tol <= 0:
             raise ValueError("tolerancia invalida")
@@ -162,9 +165,10 @@ def compare(expected, got, *, tol_abs=1e-12, tol_rel=1e-12):
                                       "exact_required": exact})
         per_track[track] = {"expected": len(keys), "max_abs_diff": max_abs,
                             "mismatches": mism}
-    ok = not missing and not extra and not divergent
+    ok = not missing and (allow_extra or not extra) and not divergent
     return {"version": VERSION, "ok": ok, "tol_abs": tol_abs,
             "tol_rel": tol_rel, "per_track": per_track,
+            "allow_extra": allow_extra,
             "missing": [list(m) for m in missing],
             "extra": [list(m) for m in extra],
             "divergent": divergent[:50],
@@ -222,7 +226,13 @@ def self_test():
             raise AssertionError("CSV invalido aceito: %r" % bad_text)
         except ValueError:
             pass
-    print("qf_mt5_mql5_feature_parity self-test 10/10 OK")
+    # Grade completa: extras reportados, faltante ainda reprova
+    grid = dict(got); grid[(33300, "observable")] = (0, 2, None)
+    assert compare(exp, grid, allow_extra=True)["ok"]
+    assert not compare(exp, grid)["ok"]
+    del grid[(36900, "observable")]
+    assert not compare(exp, grid, allow_extra=True)["ok"]
+    print("qf_mt5_mql5_feature_parity self-test 11/11 OK")
     return 0
 
 
@@ -240,6 +250,8 @@ def main(argv=None):
     ap.add_argument("--session-date")
     ap.add_argument("--tol-abs", type=float, default=1e-12)
     ap.add_argument("--tol-rel", type=float, default=1e-12)
+    ap.add_argument("--mql5-all-bins", action="store_true",
+                    help="CSV e a grade completa do leitor MQL5")
     ap.add_argument("--output")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -258,7 +270,8 @@ def main(argv=None):
         mini, full, asset=args.asset, mini_symbol=args.mini_symbol,
         full_symbol=args.full_symbol, shift_seconds=args.shift_seconds,
         hypothesis=args.hypothesis, session_date=args.session_date)
-    report = compare(exp, got, tol_abs=args.tol_abs, tol_rel=args.tol_rel)
+    report = compare(exp, got, tol_abs=args.tol_abs, tol_rel=args.tol_rel,
+                     allow_extra=args.mql5_all_bins)
     report["quality"] = quality
     report["endpoints_missing"] = sum(
         1 for v in endpoints.values() if not v["sided_endpoint"])
