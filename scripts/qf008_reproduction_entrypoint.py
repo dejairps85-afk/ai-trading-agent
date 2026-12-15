@@ -267,19 +267,50 @@ class ShadowPipeline:
             "feature_missing_by_name": {}, "inference_calls": 0,
             "votes": {"BUY": 0, "SELL": 0, "NEUTRAL": 0},
             "abstentions_by_reason": {},
+            "window_abstentions_by_reason": {},
             "risk_plans_approved": 0, "risk_plans_blocked": 0,
             "order_check_attempts": 0, "order_send_attempts": 0,
             "fills": 0, "exits": 0, "open_positions": 0,
         }
         self.stages = {name: {"status": "nao_executada",
                               "last_heartbeat_monotonic": None}
-                       for name in ("ingestao", "features", "inferencia",
-                                    "decisao", "risco", "execucao")}
+                       for name in ("coletor", "ingestao", "validacao",
+                                    "comparacao_profit", "features",
+                                    "inferencia", "decisao", "risco",
+                                    "execucao")}
         self.records = []
 
     def _beat(self, stage):
         self.stages[stage] = {"status": "executada",
                               "last_heartbeat_monotonic": time.monotonic()}
+
+    def heartbeat(self, stage):
+        """Heartbeat publico de estagio (coletor/validacao/etc.)."""
+        if stage not in self.stages:
+            raise ValueError("estagio_desconhecido")
+        self._beat(stage)
+
+    def record_abstention(self, reason, *, stage="validacao", side=None,
+                          scope="window"):
+        """Abstencao sem fabricar candidato (janela bloqueada a montante).
+
+        scope='window' nao conta como candidato nem voto; scope=
+        'candidate' conta na abstencao de candidato existente.
+        """
+        if stage not in self.stages:
+            raise ValueError("estagio_desconhecido")
+        if scope not in ("window", "candidate"):
+            raise ValueError("escopo_abstencao_desconhecido")
+        self._beat(stage)
+        key = ("window_abstentions_by_reason" if scope == "window"
+               else "abstentions_by_reason")
+        self.counters[key][reason] = self.counters[key].get(reason, 0) + 1
+        record = {"decision": "ABSTAIN", "reason": reason, "side": side,
+                  "probability": None, "asset": self.asset,
+                  "arm": self.arm, "scope": scope, "stage": stage,
+                  "order_permission": False}
+        self.records.append(record)
+        return record
 
     def _abstain(self, reason, side=None, probability=None):
         self.counters["abstentions_by_reason"][reason] = \
