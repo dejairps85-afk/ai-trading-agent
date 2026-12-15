@@ -459,7 +459,8 @@ int QF_CausalFeaturesSelfTest() {
    // cheio: BUY 150
    f.Ingest(QF_FULL, base + 1, 5639.5, 5640.5, 5640.0, 150, (base + 1) * 1000,
             1024 + 56, 150.0, 0, day);
-   // tick futuro do alvo (k+11) nao pode mudar feature do bin k
+   // tick futuro EXTREMO do alvo (k+11, duas pernas) nao pode mudar
+   // feature do bin k (causalidade por prefixo, Chat 7749973265)
    double before[], after[];
    int side = 0;
    if(f.Candidate(36900, side) != QF_ABSTAIN_BIN_NOT_CLOSED) fails++;
@@ -469,8 +470,12 @@ int QF_CausalFeaturesSelfTest() {
    if(f.ArmFeatures(QF_ARM_PAIRED_EXTENDED, 36900, side, before) != QF_OK ||
       ArraySize(before) != 27) fails++;
    if(MathAbs(before[0] - 0.5) > QF_FEATURE_TOL) fails++;  // (300-100)/400
-   f.Ingest(QF_MINI, base + 11, 6000.0, 6001.0, 6000.5, 999,
-            (base + 11) * 1000, 1024 + 56, 999.0, 0, day);
+   double obs_before[];
+   if(f.ObservableFeatures(36900, 0.5, obs_before) != QF_OK) fails++;
+   f.Ingest(QF_MINI, base + 11, 999999.5, 1000000.5, 1000000.0, 1000000,
+            (base + 11) * 1000, 1024 + 56, 1000000.0, 0, day);
+   f.Ingest(QF_FULL, base + 11, 999999.5, 1000000.5, 1000000.0, 1000000,
+            (base + 11) * 1000, 1024 + 88, 1000000.0, 0, day);
    if(f.ArmFeatures(QF_ARM_PAIRED_EXTENDED, 36900, side, after) != QF_OK)
       fails++;
    for(int i = 0; i < 27; i++)
@@ -478,6 +483,8 @@ int QF_CausalFeaturesSelfTest() {
    double obs[];
    if(f.ObservableFeatures(36900, 0.5, obs) != QF_OK || ArraySize(obs) != 21)
       fails++;
+   for(int i = 0; i < 21; i++)
+      if(MathAbs(obs_before[i] - obs[i]) > QF_FEATURE_TOL) fails++;
    if(MathAbs(obs[5] - 450.0 / 3.0) > 1e-9) fails++;  // ambiguo entra: 450/3
    int om, of, mask;
    f.Warmup(36900, om, of, mask);
