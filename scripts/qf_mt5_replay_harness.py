@@ -39,11 +39,11 @@ from qf_mt5_calibration_shadow import (
     _load_models_manifest,
 )
 
-VERSION = "qf-mt5-replay-harness-v1"
+VERSION = "qf-mt5-replay-harness-v2"
 
 
 def replay_mt5(mt5, models, *, mini, full, session_date, hypothesis,
-               from_epoch, to_epoch, shift_seconds=0, batch_s=10,
+               from_epoch, to_epoch, shift_seconds=0, batch_s=1,
                journal_path=None, allow_fixture=False,
                retention_s=900):
     """Replay retrospectivo em lotes causais com relógio virtual."""
@@ -65,9 +65,13 @@ def replay_mt5(mt5, models, *, mini, full, session_date, hypothesis,
     try:
         while cur < to_epoch:
             nxt = min(cur + batch_s, to_epoch)
-            # Relógio virtual = início do lote ingerido agora. Nenhum
-            # tick além de `nxt` foi consultado ainda (causal por lote).
-            virtual_now[0] = float(cur)
+            # Disponibilidade CONSERVADORA (Galego 7746869263): o lote
+            # [cur,nxt) só está disponível em `nxt`; creditar `cur`
+            # anteciparia a chegada do último dado do lote. Resolução
+            # temporal do replay = batch_s, rotulada no relatório;
+            # elegibilidade NÃO é equivalente à métrica intralote já
+            # publicada (primeiro negócio após k+10 até k+11).
+            virtual_now[0] = float(nxt)
             runner.poll(from_epoch=cur, to_epoch=nxt)
             batches += 1
             cur = nxt
@@ -85,9 +89,12 @@ def replay_mt5(mt5, models, *, mini, full, session_date, hypothesis,
             "from_utc": _iso_utc(float(from_epoch)),
             "to_utc": _iso_utc(float(to_epoch)),
             "batch_s": batch_s, "batches": batches,
+            "availability_clock": "conservative_batch_end_nxt",
+            "temporal_resolution_s": batch_s,
         },
         "note": "replay retrospectivo rotulado: elegibilidade pelo "
-                "relógio virtual de ingestão; não mede latência real "
+                "relógio virtual conservador (fim do lote, resolução=batch_s); "
+                "não mede latência real "
                 "fim-a-fim e não é coleta prospectiva",
         "orders_sent": 0,
         "order_permission": False,
@@ -170,14 +177,14 @@ def _self_test():
                 fake, models, mini="WDOF27", full="DOLF27",
                 session_date="2026-12-16",
                 hypothesis="rotulo_bruto_fixture",
-                from_epoch=base, to_epoch=base + 120, batch_s=10,
+                from_epoch=base, to_epoch=base + 120, batch_s=1,
                 journal_path=os.path.join(td, "j.jsonl"),
                 allow_fixture=True)
         check(rep["mode"] == "replay_retrospective_virtual_clock"
               and rep["prospective"] is False
               and rep["virtual_clock"] is True
               and rep["orders_sent"] == 0
-              and rep["window"]["batches"] == 12,
+              and rep["window"]["batches"] == 120,
               "replay_rotulado_" + label)
         check(rep["models"]["obs"]["inferences_eligible"] > 0,
               "replay_inferencias_" + label)
@@ -191,7 +198,11 @@ def _self_test():
             normal_rep = rep
     check(probs["normal"] == probs["alvo_extremo"],
           "tick_alvo_fora_das_features")
-    check(normal_rep["runner"]["polls"] == 12, "lotes_causais_12_polls")
+    check(normal_rep["runner"]["polls"] == 120, "lotes_causais_120_polls")
+    check(normal_rep["window"]["availability_clock"]
+          == "conservative_batch_end_nxt"
+          and normal_rep["window"]["temporal_resolution_s"] == 1,
+          "disponibilidade_conservadora_nxt_resolucao_rotulada")
     src = open(__file__).read()
     check(("order_" + "send(") not in src
           and ("order_" + "check(") not in src,
@@ -215,7 +226,7 @@ def main(argv=None):
     ap.add_argument("--from-epoch", type=int)
     ap.add_argument("--to-epoch", type=int)
     ap.add_argument("--shift-seconds", type=int, default=0)
-    ap.add_argument("--batch-s", type=int, default=10)
+    ap.add_argument("--batch-s", type=int, default=1)
     ap.add_argument("--retention-s", type=int, default=900)
     ap.add_argument("--journal")
     ap.add_argument("--allow-fixture", action="store_true")
