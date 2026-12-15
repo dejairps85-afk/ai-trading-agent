@@ -33,10 +33,13 @@ interface. Manifesto nao-fixture exige pins externos e
 allow_fixture=False; pin nunca recalculado do proprio conteudo como
 prova. Sem fit, sem PnL, sem superficie de ordem.
 """
+import argparse
+import csv
 import hashlib
 import json
 import math
 import re
+import pathlib
 import statistics
 import time
 from datetime import datetime, timedelta
@@ -381,6 +384,40 @@ def run_offline(*, mini_raw, full_raw, contract_mini, contract_full,
                            **{s: _percentiles(v) for s, v in lat.items()}},
             "order": None, "executable": False, "order_permission": False}
 
+def _read_ticks_csv(path):
+    with open(path,newline='',encoding='utf-8-sig') as f:
+        r=csv.DictReader(f,strict=True)
+        req={'time','time_msc','bid','ask','last','volume','volume_real','flags'}
+        if not r.fieldnames or len(r.fieldnames)!=len(set(r.fieldnames)) or not req<=set(r.fieldnames): raise ValueError('csv_cabecalho_invalido')
+        rows=[]
+        for row in r:
+            if None in row or any(row[k] in (None,'') for k in req): raise ValueError('csv_linha_invalida')
+            rows.append({k:(int(float(row[k])) if k in {'time','time_msc','flags'} else float(row[k])) for k in req})
+    if not rows: raise ValueError('csv_vazio')
+    return rows
+
+def _load_json(path):
+    with open(path,encoding='utf-8') as f: return json.load(f)
+
+def main(argv=None):
+    ap=argparse.ArgumentParser(description='Ingestao amostra real MT5 -> QF016 shadow, sem ordens')
+    ap.add_argument('--mini-csv',required=True); ap.add_argument('--full-csv',required=True)
+    ap.add_argument('--manifest',required=True); ap.add_argument('--evidence',required=True)
+    ap.add_argument('--asset',choices=('WIN','WDO'),required=True); ap.add_argument('--session',required=True)
+    ap.add_argument('--contract-mini',required=True); ap.add_argument('--contract-full',required=True)
+    ap.add_argument('--expected-model-sha256',required=True); ap.add_argument('--expected-calendar-sha256',required=True); ap.add_argument('--expected-evidence-sha256',required=True)
+    ap.add_argument('--output')
+    a=ap.parse_args(argv)
+    result=run_offline(mini_raw=_read_ticks_csv(a.mini_csv),full_raw=_read_ticks_csv(a.full_csv),contract_mini=a.contract_mini,contract_full=a.contract_full,asset=a.asset,session=a.session,manifest=_load_json(a.manifest),expected_sha256=a.expected_model_sha256,expected_calendar_sha256=a.expected_calendar_sha256,allow_fixture=False,aggressor_evidence=_load_json(a.evidence),expected_evidence_sha256=a.expected_evidence_sha256)
+    # Saida agregada: sem vetores/dados brutos.
+    out={k:v for k,v in result.items() if k not in {'decisions','integrity'}}
+    out['decisions']=[{k:v for k,v in d.items() if k!='vector'} for d in result['decisions']]
+    text=json.dumps(out,ensure_ascii=False,default=str,indent=2)
+    if a.output:
+        pathlib.Path(a.output).write_text(text+'\n',encoding='utf-8')
+    else: print(text)
+    return 0
+
 def _fixture_ticks(session, spec):
     """spec: [(clock_s, aggressor, qty)] -> linhas copy_ticks rotuladas."""
     day = datetime.fromisoformat(session).replace(tzinfo=SP)
@@ -580,4 +617,5 @@ def _self_test():
 
 
 if __name__ == "__main__":
-    raise SystemExit(_self_test())
+    import sys
+    raise SystemExit(_self_test() if len(sys.argv)==1 else main())
