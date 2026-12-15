@@ -65,7 +65,7 @@ struct QFQuality {
 class QFCausalFeatures {
 private:
    // Bins com lado [role][bin][buy,sell,large_buy,large_sell]
-   double m_sided[2][QF_NBINS][4];
+   long   m_sided[2][QF_NBINS][4];  // contagens/volumes inteiros
    bool   m_sided_present[2][QF_NBINS];
    // Bins observaveis (sem agressor) por role
    double m_obs_pv[2][QF_NBINS];
@@ -80,9 +80,9 @@ private:
    bool   m_obs_present[2][QF_NBINS];
    // Precos por segundo do mini: com lado (QF008) e observavel
    double m_price_sided_pv[QF_NSEC];
-   double m_price_sided_vol[QF_NSEC];
+   long   m_price_sided_vol[QF_NSEC];
    double m_price_obs_pv[QF_NSEC];
-   double m_price_obs_vol[QF_NSEC];
+   long   m_price_obs_vol[QF_NSEC];
    long   m_watermark_sec;        // maior segundo de sessao ingerido (-1)
    QFQuality m_q[2];
 
@@ -104,35 +104,35 @@ private:
    // base() original: 3 features
    void Base(const int role, const int idx, const int side, double &out[],
              const int off) const {
-      double buy = m_sided[role][idx][0], sell = m_sided[role][idx][1];
-      double total = buy + sell;
-      out[off + 0] = side * (buy - sell) / total;
-      out[off + 1] = MathLog(1.0 + total);
-      out[off + 2] = side * (m_sided[role][idx][2] - m_sided[role][idx][3]) / total;
+      long buy = m_sided[role][idx][0], sell = m_sided[role][idx][1];
+      long total = buy + sell;
+      out[off + 0] = side * (double)(buy - sell) / (double)total;
+      out[off + 1] = MathLog(1.0 + (double)total);
+      out[off + 2] = side * (double)(m_sided[role][idx][2] - m_sided[role][idx][3]) / (double)total;
    }
    // history() original: 10 features, mascaras explicitas, sem futuro
    void History(const int role, const int k, const int side, double &out[],
                 const int off) const {
       int idx = BinIndex(k);
-      double current = m_sided[role][idx][0] + m_sided[role][idx][1];
-      out[off + 0] = MathLog(1.0 + current / 10.0);
+      long current = m_sided[role][idx][0] + m_sided[role][idx][1];
+      out[off + 0] = MathLog(1.0 + (double)current / 10.0);
       int persistence = 0;
       bool contiguous = true;
       int o = off + 1;
       for(int j = 0; j < 3; j++) {
          int bi = BinIndex(k - 10 * j);
          bool present = (bi >= 0 && m_sided_present[role][bi]);
-         double total = present ? m_sided[role][bi][0] + m_sided[role][bi][1] : 0.0;
-         double imbalance = (total > 0.0)
-            ? side * (m_sided[role][bi][0] - m_sided[role][bi][1]) / total : 0.0;
+         long total = present ? m_sided[role][bi][0] + m_sided[role][bi][1] : 0;
+         double imbalance = (total > 0)
+            ? side * (double)(m_sided[role][bi][0] - m_sided[role][bi][1]) / (double)total : 0.0;
          if(contiguous && present && imbalance > 0.0) persistence++;
          else contiguous = false;
          if(j > 0) {
             out[o++] = present ? 1.0 : 0.0;
             out[o++] = imbalance;
-            out[o++] = MathLog(1.0 + total / 10.0);
+            out[o++] = MathLog(1.0 + (double)total / 10.0);
             out[o++] = present
-               ? MathLog(1.0 + current / 10.0) - MathLog(1.0 + total / 10.0) : 0.0;
+               ? MathLog(1.0 + (double)current / 10.0) - MathLog(1.0 + (double)total / 10.0) : 0.0;
          }
       }
       out[o] = (double)persistence;
@@ -142,7 +142,7 @@ public:
    QFCausalFeatures() { Reset(); }
 
    void Reset() {
-      ArrayInitialize(m_sided, 0.0);
+      ArrayInitialize(m_sided, 0);
       ArrayInitialize(m_obs_pv, 0.0);
       ArrayInitialize(m_obs_volume, 0);
       ArrayInitialize(m_obs_count, 0);
@@ -153,9 +153,9 @@ public:
       ArrayInitialize(m_obs_spread_sum, 0.0);
       ArrayInitialize(m_obs_spread_n, 0);
       ArrayInitialize(m_price_sided_pv, 0.0);
-      ArrayInitialize(m_price_sided_vol, 0.0);
+      ArrayInitialize(m_price_sided_vol, 0);
       ArrayInitialize(m_price_obs_pv, 0.0);
-      ArrayInitialize(m_price_obs_vol, 0.0);
+      ArrayInitialize(m_price_obs_vol, 0);
       for(int r = 0; r < 2; r++)
          for(int i = 0; i < QF_NBINS; i++) {
             m_sided_present[r][i] = false;
@@ -246,7 +246,7 @@ public:
 
       // Observavel: ambiguo/sem lado ENTRA (sem agressor).
       if(buy == sell) m_q[role].ambiguous_or_noside++;
-      m_obs_pv[role][idx] += last * qty;
+      m_obs_pv[role][idx] += last * (double)qty;
       m_obs_volume[role][idx] += qty;
       m_obs_count[role][idx]++;
       if(qty >= large_lot) m_obs_large[role][idx] += qty;
@@ -258,7 +258,7 @@ public:
       m_q[role].observable_trades_in_bins++;
       if(role == QF_MINI) {
          int s = (int)(sec - QF_START_SEC);
-         m_price_obs_pv[s] += last * qty;
+         m_price_obs_pv[s] += last * (double)qty;
          m_price_obs_vol[s] += qty;
       }
 
@@ -271,7 +271,7 @@ public:
       m_q[role].sided_trades_in_bins++;
       if(role == QF_MINI) {
          int s = (int)(sec - QF_START_SEC);
-         m_price_sided_pv[s] += last * qty;
+         m_price_sided_pv[s] += last * (double)qty;
          m_price_sided_vol[s] += qty;
       }
       return true;
@@ -306,10 +306,10 @@ public:
       if(k + 21 >= QF_END_SEC) return QF_ABSTAIN_END_OF_WINDOW;
       if(m_watermark_sec < k + 10) return QF_ABSTAIN_BIN_NOT_CLOSED;
       if(!m_sided_present[QF_MINI][idx]) return QF_ABSTAIN_NO_MINI_BIN;
-      double d = m_sided[QF_MINI][idx][0] - m_sided[QF_MINI][idx][1];
-      double v = m_sided[QF_MINI][idx][0] + m_sided[QF_MINI][idx][1];
-      if(v <= 0.0 || MathAbs(d) * 5.0 < v) return QF_ABSTAIN_NOT_CANDIDATE;
-      side = (d > 0.0) ? 1 : -1;
+      long d = m_sided[QF_MINI][idx][0] - m_sided[QF_MINI][idx][1];
+      long v = m_sided[QF_MINI][idx][0] + m_sided[QF_MINI][idx][1];
+      if(v <= 0 || MathAbs(d) * 5 < v) return QF_ABSTAIN_NOT_CANDIDATE;
+      side = (d > 0) ? 1 : -1;
       return QF_OK;
    }
 
@@ -422,12 +422,12 @@ public:
       int a = k + 11 - QF_START_SEC, b = k + 21 - QF_START_SEC;
       if(a < 0 || b >= QF_NSEC) return QF_ABSTAIN_MISSING_ENDPOINT;
       double pv_a = sided ? m_price_sided_pv[a] : m_price_obs_pv[a];
-      double v_a  = sided ? m_price_sided_vol[a] : m_price_obs_vol[a];
+      long v_a  = sided ? m_price_sided_vol[a] : m_price_obs_vol[a];
       double pv_b = sided ? m_price_sided_pv[b] : m_price_obs_pv[b];
-      double v_b  = sided ? m_price_sided_vol[b] : m_price_obs_vol[b];
-      if(v_a <= 0.0 || v_b <= 0.0) return QF_ABSTAIN_MISSING_ENDPOINT;
-      entry = pv_a / v_a;
-      exit_ = pv_b / v_b;
+      long v_b  = sided ? m_price_sided_vol[b] : m_price_obs_vol[b];
+      if(v_a <= 0 || v_b <= 0) return QF_ABSTAIN_MISSING_ENDPOINT;
+      entry = pv_a / (double)v_a;
+      exit_ = pv_b / (double)v_b;
       return QF_OK;
    }
 

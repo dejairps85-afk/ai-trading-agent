@@ -9,8 +9,10 @@ esperados com os modulos Python originais a partir dos MESMOS ticks
 (k,track,side,abstain,f0,...; track=observable|mini_original|
 paired_original|mini_extended|paired_extended), por bin/feature/lado.
 
-Tolerancias explicitas: contagens/volumes/lado/abstencao EXATOS;
-features |mql5-python| <= tol_abs (padrao 1e-12) OU rel <= tol_rel
+Tolerancias explicitas: lado/abstencao e posicoes discretas das
+features (lado, mascaras history, persistencia) EXATOS (==), sem
+tolerancia; demais features |mql5-python| <= tol_abs (padrao 1e-12)
+OU rel <= tol_rel
 (padrao 1e-12); probabilidades (fora daqui) tol 1e-12. Lote vazio,
 NaN/inf, duplicata, cobertura divergente (faltante/extra) reprovam.
 Sem fit, sem pesos, sem ordens; nao e backtest de fluxo.
@@ -23,12 +25,20 @@ from qf_mt5_data_profile import build_bins, candidates, feature_vectors
 from qf_mt5_observable_features import (FEATURE_NAMES, TICK, _features,
                                         build_observable_bins)
 
-VERSION = "qf-mt5-mql5-feature-parity-v1"
+VERSION = "qf-mt5-mql5-feature-parity-v2"
 TRACKS = ("observable", "mini_original", "paired_original",
           "mini_extended", "paired_extended")
 ARM_LEN = {"observable": 21, "mini_original": 4, "paired_original": 7,
            "mini_extended": 14, "paired_extended": 27}
 # Codigos ENUM_QF_ABSTAIN do .mqh
+# Posicoes discretas: igualdade exata, nunca tolerancia (Galego
+# 7749371926). Contagens/volumes brutos nao viajam no CSV de
+# features: sao inteiros no .mqh e conferidos via quality/funil.
+EXACT_INDICES = {"observable": frozenset(),
+                 "mini_original": frozenset({3}),
+                 "paired_original": frozenset({3}),
+                 "mini_extended": frozenset({3, 5, 9, 13}),
+                 "paired_extended": frozenset({3, 5, 9, 13, 18, 22, 26})}
 ABSTAIN = {"ok": 0, "bin_not_closed": 1, "no_mini_bin": 2,
            "not_candidate": 3, "missing_full": 4, "end_of_window": 5,
            "missing_endpoint": 6, "bad_k": 7}
@@ -142,11 +152,14 @@ def compare(expected, got, *, tol_abs=1e-12, tol_rel=1e-12):
             for i, (e, g) in enumerate(zip(e_x, g_x)):
                 diff = abs(e - g)
                 max_abs = max(max_abs, diff)
-                if diff > tol_abs and diff > tol_rel * max(abs(e), abs(g)):
+                exact = i in EXACT_INDICES[track]
+                if (exact and e != g) or (not exact and diff > tol_abs
+                        and diff > tol_rel * max(abs(e), abs(g))):
                     mism += 1
                     divergent.append({"k": key[0], "track": track,
                                       "feature_index": i, "expected": e,
-                                      "got": g, "abs_diff": diff})
+                                      "got": g, "abs_diff": diff,
+                                      "exact_required": exact})
         per_track[track] = {"expected": len(keys), "max_abs_diff": max_abs,
                             "mismatches": mism}
     ok = not missing and not extra and not divergent
@@ -195,6 +208,11 @@ def self_test():
     side, abstain, x = bad[(36900, "observable")]
     bad[(36900, "observable")] = (side, abstain, [x[0] + 1e-6] + x[1:])
     assert not compare(exp, bad)["ok"]
+    bad2 = dict(got)
+    side, abstain, x = bad2[(36900, "mini_original")]
+    bad2[(36900, "mini_original")] = (side, abstain,
+                                      x[:3] + [x[3] + 1e-13])
+    assert not compare(exp, bad2)["ok"]      # discreta: exata
     del bad[(36900, "observable")]
     assert not compare(exp, bad)["ok"]       # faltante
     for bad_text in ("", "36900,observable,0,0,nan",
@@ -204,7 +222,7 @@ def self_test():
             raise AssertionError("CSV invalido aceito: %r" % bad_text)
         except ValueError:
             pass
-    print("qf_mt5_mql5_feature_parity self-test 9/9 OK")
+    print("qf_mt5_mql5_feature_parity self-test 10/10 OK")
     return 0
 
 
