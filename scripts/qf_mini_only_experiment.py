@@ -11,10 +11,18 @@ Entrada: ticks MT5 mini/cheio (JSON lista de dicts copy_ticks_*:
 time,time_msc,bid,ask,last,volume,volume_real,flags) por sessao,
 com shift rotulado. Bins de 10s [09:15,14:00) segundo de sessao.
 Candidato mini: |buy-sell|*5>=buy+sell (bits do provedor, hipotese
-nao validada; ambigui/sem lado fora). Mini-only emite no fechamento
-do bin mini (watermark mini >= k+10); pareado exige tambem bin do
-cheio presente e watermark cheio >= k+10 -- atraso de emissao
-medido em segundos de sessao (cobertura temporal).
+nao validada; ambigui/sem lado fora). Prontidao (Chat 7753492485): mesma janela [09:15,14:00) e mesmo
+universo de bins candidatos do mini. Emissao observavel = primeiro
+tick da perna em segundo >= k+10; elegivel p/ entrada original
+VWAP k+11 somente se emissao == k+10 (nunca usar VWAP de segundo
+anterior/simultaneo a emissao tardia como resultado operacional).
+Head-to-head mini vs pareado SOMENTE nos bins comuns elegiveis nas
+duas pernas; cobertura adicional mini-only (pareado tardio/ausente)
+reportada separada. Atrasos sao segundos de sessao/relogio virtual
+de replay, NAO latencia real. Pareado exige tambem bin do cheio.
+Se validacao minima nao couber (treino 3 + embargo 1 + validacao
+>=3 sessoes = >=7), fit BLOQUEADO: publica so cobertura/atraso;
+bootstrap MT5 segue exigindo 10 sessoes, sem reduzir.
 
 Features mini (persistencia/delta/volatilidade, so bins <= k):
 imbalance, imbalance k-10/k-20, persistencia (fracao dos ultimos 6
@@ -33,7 +41,7 @@ se CRITERIA passar; bootstrap MT5 segue exigindo 10 sessoes.
 import argparse, hashlib, json, math, os, sys
 from collections import defaultdict
 
-VERSION = "qf-mini-only-experiment-v1"
+VERSION = "qf-mini-only-experiment-v2"
 START, END = 9 * 3600 + 15 * 60, 14 * 3600
 HORIZONS = (10, 30, 60, 120, 300)
 SEEN = {"2026-12-14", "2026-12-15"}
@@ -144,13 +152,21 @@ def _features(mini, k, tick_size, full=None):
     return feats
 
 
+def _emission_sod(ticks, shift, k):
+    """Primeiro segundo de sessao >=k+10 com tick, dentro da janela;
+    None se nenhum ate END. Relogio virtual/sessao, nao latencia."""
+    secs = sorted({(int(t["time"]) + shift) % 86400 for t in ticks
+                   if START <= (int(t["time"]) + shift) % 86400 < END})
+    later = [x for x in secs if x >= k + 10]
+    return later[0] if later else None
+
+
 def build_events(sessions, tick_size=0.5, large_mini=250,
                  large_full=100):
-    """sessions: [{session_date, shift_seconds, mini:[ticks],
-    full:[ticks]}]. Retorna eventos mini/paired com atraso de
-    emissao (segundo de sessao em que o fechamento e observavel:
-    mini k+10; pareado max(k+10, primeiro segundo >=k+10 com tick
-    do cheio) -- sem tick do cheio, pareado nao emite)."""
+    """Mesma janela/universo: candidatos dos bins mini [09:15,14:00).
+    mini_eligible/paired_eligible: emissao == k+10 (entrada VWAP
+    k+11 posterior a emissao). Tardio/ausente contado, nunca entra
+    no resultado operacional com VWAP anterior a emissao."""
     events = []
     for sess in sessions:
         date = sess["session_date"]
@@ -160,9 +176,6 @@ def build_events(sessions, tick_size=0.5, large_mini=250,
         mini, vwap, _ = _bins(sess["mini"], shift, date, large_mini)
         full, _, _ = _bins(sess.get("full") or [], shift, date,
                            large_full)
-        full_secs = sorted({int(t["time"]) + shift
-                            for t in (sess.get("full") or [])})
-        full_sod = sorted(s % 86400 for s in full_secs)
         for k in sorted(mini):
             b = mini[k]
             tot = b["buy"] + b["sell"]
@@ -171,26 +184,122 @@ def build_events(sessions, tick_size=0.5, large_mini=250,
             if k + 21 >= END:
                 continue
             side = 1 if b["buy"] > b["sell"] else -1
+            mini_em = _emission_sod(sess["mini"], shift, k)
+            full_em = _emission_sod(sess.get("full") or [], shift, k)
+            mini_delay = (mini_em - (k + 10)
+                          if mini_em is not None else None)
+            paired_delay = (full_em - (k + 10)
+                            if full_em is not None and k in full
+                            else None)
+            mini_elig = mini_delay == 0
+            paired_elig = paired_delay == 0
             outcomes = {}
             entry = vwap.get(k + 11)
             for h in HORIZONS:
                 exit_ = vwap.get(k + 11 + h)
                 outcomes[str(h)] = (
-                    {"entry": entry, "exit": exit_}
+                    {"entry": entry, "exit": exit_,
+                     "entry_sec": k + 11, "exit_sec": k + 11 + h}
                     if entry and exit_ else None)
-            paired_delay = None
-            later = [s for s in full_sod if s >= k + 10]
-            if k in full and later:
-                paired_delay = later[0] - (k + 10)
             events.append({
                 "session_date": date, "k": k, "side": side,
+                "window": [START, END],
                 "features_mini": _features(mini, k, tick_size),
                 "features_paired": _features(mini, k, tick_size,
                                              full),
-                "paired_available": paired_delay is not None,
+                "mini_emission_sec": mini_em,
+                "paired_emission_sec": (full_em if k in full
+                                        else None),
+                "mini_delay_s": mini_delay,
                 "paired_delay_s": paired_delay,
-                "mini_delay_s": 0, "outcomes": outcomes})
+                "mini_eligible": mini_elig,
+                "paired_eligible": paired_elig,
+                "paired_available": paired_elig,
+                "common_eligible": mini_elig and paired_elig,
+                "additional_mini_only": mini_elig and not paired_elig,
+                "paired_status": ("eligible" if paired_elig else
+                                  "late" if paired_delay is not None
+                                  else "missing_full_bin_or_tick"),
+                "mini_status": ("eligible" if mini_elig else
+                                "late" if mini_delay is not None
+                                else "missing_tick"),
+                "clock_semantics": "session_second_virtual_replay_"
+                                   "not_real_latency",
+                "outcomes": outcomes})
     return events
+
+
+def _delay_stats(events, key):
+    d = sorted(e[key] for e in events if e[key] is not None)
+    if not d:
+        return {"n": 0, "median_s": None, "p95_s": None,
+                "max_s": None}
+    return {"n": len(d), "median_s": d[len(d) // 2],
+            "p95_s": d[min(len(d) - 1, int(0.95 * len(d)))],
+            "max_s": d[-1]}
+
+
+def readiness(events):
+    """Cobertura mesma janela/bins + bloqueio de fit. Seis sessoes
+    nao suportam validacao minima (>=7); bootstrap MT5 = 10."""
+    dates = sorted({e["session_date"] for e in events})
+    mini_e = [e for e in events if e["mini_eligible"]]
+    common = [e for e in events if e["common_eligible"]]
+    additional = [e for e in events if e["additional_mini_only"]]
+    val_possible = max(0, len(dates) - 4)  # 3 treino + 1 embargo
+    reasons = []
+    if val_possible < CRITERIA["min_sessions"]:
+        reasons.append("insufficient_validation_sessions")
+    if len(dates) < 10:
+        reasons.append("bootstrap_mt5_requires_10_sessions")
+    per_session = {}
+    for d in dates:
+        ev = [e for e in events if e["session_date"] == d]
+        per_session[d] = {
+            "candidate_bins": len(ev),
+            "mini_eligible": sum(e["mini_eligible"] for e in ev),
+            "common_eligible": sum(e["common_eligible"]
+                                   for e in ev),
+            "additional_mini_only": sum(
+                e["additional_mini_only"] for e in ev),
+            "paired_late": sum(e["paired_status"] == "late"
+                               for e in ev),
+            "paired_missing": sum(
+                e["paired_status"] == "missing_full_bin_or_tick"
+                for e in ev)}
+    return {
+        "window_session_sec": [START, END],
+        "same_window_same_candidate_bins": True,
+        "clock_semantics": "session_second_virtual_replay_"
+                           "not_real_latency",
+        "entry_rule": "eligible_only_emission_eq_k_plus_10_"
+                      "entry_vwap_k_plus_11_after_emission",
+        "sessions": dates, "candidate_bins": len(events),
+        "mini_eligible": len(mini_e),
+        "mini_late": sum(e["mini_status"] == "late" for e in events),
+        "mini_missing": sum(e["mini_status"] == "missing_tick"
+                            for e in events),
+        "common_eligible_bins": len(common),
+        "additional_mini_only_bins": len(additional),
+        "additional_frac_of_mini_eligible": (
+            len(additional) / len(mini_e) if mini_e else None),
+        "coverage_gain_vs_paired_frac": (
+            len(additional) / len(common) if common else None),
+        "paired_late": sum(e["paired_status"] == "late"
+                           for e in events),
+        "paired_missing": sum(
+            e["paired_status"] == "missing_full_bin_or_tick"
+            for e in events),
+        "mini_delay_virtual_s": _delay_stats(events, "mini_delay_s"),
+        "paired_delay_virtual_s": _delay_stats(
+            events, "paired_delay_s"),
+        "per_session": per_session,
+        "validation_sessions_possible": val_possible,
+        "min_sessions_for_fit": 7,
+        "bootstrap_mt5_min_sessions": 10,
+        "fit_blocked": val_possible < CRITERIA["min_sessions"],
+        "fit_block_reasons": reasons,
+        "full_is_reference_not_replaced": True}
 
 
 def _brier(pairs):
@@ -210,28 +319,35 @@ def evaluate(events, asset="WDO"):
         have_sk = True
     except Exception:
         have_sk = False
+    ready = readiness(events)
     report = {"version": VERSION, "asset": asset,
               "criteria_preregistered": CRITERIA,
               "sessions": dates, "events": len(events),
-              "paired_available": sum(e["paired_available"]
-                                      for e in events),
-              "coverage_gain_frac": None, "tracks": {},
+              "readiness": ready,
+              "paired_available": ready["common_eligible_bins"],
+              "coverage_gain_frac":
+                  ready["additional_frac_of_mini_eligible"],
+              "paired_delay_s_median":
+                  ready["paired_delay_virtual_s"]["median_s"],
+              "fit_blocked": ready["fit_blocked"],
+              "tracks": {},
               "orders_sent": 0, "promotion_approved": False}
-    if events:
-        report["coverage_gain_frac"] = (
-            1 - report["paired_available"] / len(events))
-    delays = sorted(e["paired_delay_s"] for e in events
-                    if e["paired_delay_s"] is not None)
-    report["paired_delay_s_median"] = (
-        delays[len(delays) // 2] if delays else None)
-    for track, key in (("mini_only", "features_mini"),
-                       ("paired", "features_paired")):
-        pool = [e for e in events
-                if track == "mini_only" or e["paired_available"]]
+    # Head-to-head: MESMOS bins comuns elegiveis. mini_only_all =
+    # elegiveis mini (comuns+adicionais) p/ criterios; adicional
+    # separado abaixo, sem atribuir qualidade do comum a ele.
+    for track, key in (("mini_only_common", "features_mini"),
+                       ("paired_common", "features_paired"),
+                       ("mini_only", "features_mini")):
+        if track.endswith("_common"):
+            pool = [e for e in events if e["common_eligible"]]
+        else:
+            pool = [e for e in events if e["mini_eligible"]]
         report["tracks"][track] = {}
         for h in HORIZONS:
             pairs, nets, sess_used = [], [], set()
-            for i in range(3, len(dates) - 1):
+            folds = ([] if ready["fit_blocked"]
+                     else range(3, len(dates) - 1))
+            for i in folds:
                 train = [e for e in pool
                          if e["session_date"] in dates[:i]
                          and e["outcomes"][str(h)]]
@@ -279,10 +395,32 @@ def evaluate(events, asset="WDO"):
                 "selected_events": len(nets),
                 "net_mean_2ticks_brl": (sum(nets) / len(nets)
                                         if nets else None),
-                "model": "rf_original" if have_sk else "constant_only"}
+                "model": ("not_fitted_fit_blocked"
+                          if ready["fit_blocked"] else
+                          "rf_original" if have_sk
+                          else "constant_only"),
+                "pool_bins": len(pool),
+                "same_bins_as_paired_common":
+                    track.endswith("_common")}
+    add = [e for e in events if e["additional_mini_only"]]
+    report["additional_coverage_separate"] = {
+        "bins": len(add),
+        "paired_late": sum(e["paired_status"] == "late" for e in add),
+        "paired_missing": sum(
+            e["paired_status"] == "missing_full_bin_or_tick"
+            for e in add),
+        "outcome_present_by_horizon": {
+            str(h): sum(bool(e["outcomes"][str(h)]) for e in add)
+            for h in HORIZONS},
+        "note": "cobertura adicional separada; qualidade so no "
+                "head-to-head de bins comuns e no mini_only_all "
+                "quando fit nao bloqueado"}
     # veredito pelos criterios pre-fixados (mini-only, melhor h)
     verdict = {"challenger": None, "reasons": []}
     gain = report["coverage_gain_frac"] or 0.0
+    if ready["fit_blocked"]:
+        verdict["reasons"].append(
+            "fit_blocked_insufficient_validation_sessions")
     if gain < CRITERIA["min_coverage_gain_frac"]:
         verdict["reasons"].append("coverage_gain_below_preregistered")
     for h in HORIZONS:
@@ -329,6 +467,9 @@ def self_test():
                                   32 if up else 64, price, 300))
             if k % 30 == 0:  # cheio esparso: pareado atrasa/falta
                 full.append(_tick(base + k + 25, 32, price, 100))
+            if k == START + 20:  # um bin comum elegivel nas 2 pernas
+                full.append(_tick(base + k, 32, price, 100))
+                full.append(_tick(base + k + 10, 32, price, 100))
         # segundos de saida p/ outcomes
         for s in range(START + 600, START + 1000):
             mini.append(_tick(base + s, 32, price + 1.0, 10))
@@ -342,18 +483,49 @@ def self_test():
     check(events and all(e["session_date"] != "2026-12-15"
                          for e in events),
           "mini-only eventos sem sessao vista")
-    check(any(not e["paired_available"] for e in events)
-          and all(e["mini_delay_s"] == 0 for e in events),
-          "mini-only nao espera cheio cobertura maior")
+    check(any(e["additional_mini_only"] for e in events)
+          and sum(e["mini_eligible"] for e in events) >= 360
+          and any(e["common_eligible"] for e in events),
+          "mini-only nao espera cheio cobertura adicional")
+    ready = readiness(events)
+    check(ready["fit_blocked"] and len(ready["sessions"]) == 6
+          and ready["validation_sessions_possible"] == 2
+          and ready["bootstrap_mt5_min_sessions"] == 10,
+          "seis sessoes fit bloqueado bootstrap 10")
+    check(ready["common_eligible_bins"]
+          + ready["additional_mini_only_bins"]
+          == ready["mini_eligible"],
+          "comuns mais adicionais igual mini elegivel")
     check(all(len(e["features_mini"]) == len(FEATURES_MINI)
               and len(e["features_paired"]) == len(FEATURES_PAIRED)
               for e in events), "features persistencia delta vol")
     rep = evaluate(events)
     check(rep["coverage_gain_frac"] > 0
           and rep["paired_delay_s_median"] is not None
+          and rep["fit_blocked"]
+          and rep["tracks"]["mini_only_common"]["10"]["pool_bins"]
+          == rep["tracks"]["paired_common"]["10"]["pool_bins"]
+          == rep["readiness"]["common_eligible_bins"]
+          and rep["tracks"]["mini_only"]["10"]["model"]
+          == "not_fitted_fit_blocked"
+          and rep["verdict"]["challenger"] is None
           and rep["orders_sent"] == 0
           and rep["promotion_approved"] is False,
-          "avaliacao cobertura atraso sem promocao")
+          "mesmos bins comuns fit bloqueado sem promocao")
+    # tardio: emissao depois de k+10 nao usa VWAP k+11 operacional
+    late_sess = [{"session_date": "2026-12-04", "shift_seconds": 0,
+                  "mini": [_tick(base + START + s, 32, 5600.0, 300)
+                           for s in range(10)]
+                  + [_tick(base + START + 15, 32, 5601.0, 10),
+                     _tick(base + START + 21, 32, 5601.0, 10)],
+                  "full": [_tick(base + START + 5, 32, 5600.0, 100),
+                           _tick(base + START + 12, 32, 5600.0, 100)]}]
+    late = build_events(late_sess)
+    check(late and not late[0]["mini_eligible"]
+          and late[0]["mini_status"] == "late"
+          and not late[0]["common_eligible"]
+          and not late[0]["additional_mini_only"],
+          "emissao tardia inelegivel sem VWAP anterior")
     check(rep["criteria_preregistered"] is CRITERIA,
           "criterios pre-fixados")
     print("qf_mini_only_experiment self-test %d/%d OK"
