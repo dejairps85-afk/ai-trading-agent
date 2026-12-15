@@ -60,7 +60,7 @@ bool QfRoom(const int h,const ulong bytes)
 }
 int QfDecision(const int arm,const double p,const double cut)
 {
-   if(arm==0) return MathMax(p,1.0-p)<cut ? 0 : (p>=0.5 ? 1 : -1);
+   if(arm==0) return p>=cut ? 1 : (p<=1.0-cut ? -1 : 0);
    // Correctness probability of the supplied side; never invert the side.
    return p>=cut ? 1 : 0;
 }
