@@ -22,10 +22,11 @@ Tres pecas, nenhuma com superficie de ordem:
 Custos declarados WIN R$1 / WDO R$2,40 ida/volta quando markout dado.
 Sem promocao, sem ordens reais.
 """
-import argparse, hashlib, json, math, struct, time
+import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
+from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v2"
+VERSION = "qf-mt5-calibration-shadow-v3"
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
 SCHEMAS = ("qf-mt5-observable-rf-v1", "qf008-rf-classifier-v1")
@@ -35,6 +36,82 @@ def _canonical_sha256(obj):
     return hashlib.sha256(json.dumps(
         obj, sort_keys=True, separators=(",", ":"),
         ensure_ascii=False).encode()).hexdigest()
+
+
+def _iso_utc(epoch):
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _vector_sha256(vec):
+    if vec is None:
+        return None
+    return _canonical_sha256([float(v) for v in vec])
+
+
+class ShadowJournal:
+    """Journal append-only JSONL com hash-chain (Chat 7742674637).
+
+    Cada entrada: seq, prev_hash, entry_hash (canonico do restante),
+    type prediction|abstention|outcome|heartbeat, contrato, pin do
+    modelo, alvo/horizonte/lado, hash do vetor, timestamps reais.
+    Append com flush+fsync. Recuperacao: relê, verifica a cadeia;
+    ultima linha parcial (crash no meio do append) e truncada e
+    contada; corrupcao no meio = erro. Report le o journal, nunca
+    re-prediz; reinicio nao re-prediz bin/modelo ja registrado.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.entries = []
+        self.recovered_partial_lines = 0
+        if path and os.path.exists(path):
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            lines = raw.split(b"\n")
+            good_bytes = 0
+            for i, line in enumerate(lines):
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line.decode())
+                except (ValueError, UnicodeDecodeError):
+                    if any(l.strip() for l in lines[i + 1:]):
+                        raise ValueError("journal_corrompido_meio")
+                    self.recovered_partial_lines += 1
+                    with open(path, "r+b") as fh:
+                        fh.truncate(good_bytes)
+                    break
+                self._verify(entry)
+                self.entries.append(entry)
+                good_bytes += len(line) + 1
+        self._fh = open(path, "a") if path else None
+
+    def _verify(self, entry):
+        prev = self.entries[-1]["entry_hash"] if self.entries else None
+        if entry.get("seq") != len(self.entries) or \
+                entry.get("prev_hash") != prev:
+            raise ValueError("journal_cadeia_divergente")
+        body = {k: v for k, v in entry.items() if k != "entry_hash"}
+        if _canonical_sha256(body) != entry.get("entry_hash"):
+            raise ValueError("journal_hash_divergente")
+
+    def append(self, entry):
+        entry = dict(entry, seq=len(self.entries),
+                     prev_hash=(self.entries[-1]["entry_hash"]
+                                if self.entries else None))
+        entry["entry_hash"] = _canonical_sha256(entry)
+        if self._fh is not None:
+            self._fh.write(json.dumps(entry, ensure_ascii=False,
+                                      sort_keys=True) + "\n")
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+        self.entries.append(entry)
+        return entry
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
 
 
 def _check_pairs(y, p):
@@ -234,67 +311,114 @@ def _outcome_for(outcomes, key, target):
 
 
 def shadow_inference(models, records, *, outcomes=None,
-                     allow_fixture=False, prospective=False):
-    """Inferencia SHADOW; fixture recusada salvo allow_fixture=True.
+                     allow_fixture=False, prospective=False,
+                     clock=None, journal=None, already_logged=None):
+    """Inferencia SHADOW v3 (Chat 7742674637).
 
-    Semantica por schema (Chat 7742397313): observavel estima ALTA
-    (long p>=cut, short p<=1-cut); QF008 estima ACERTO DO LADO
-    CANDIDATO original (so p>=cut conta, direcao = lado candidato
-    registrado; p<=1-cut NAO e entrada contraria). Desfechos
-    vinculados por (key, alvo, horizonte, lado); markout por
-    modelo/corte/slippage, sem sobrepor, com custos; nao e fill.
-    Log de previsao por modelo/sessao/bin com horario de decisao,
-    anterior ao desfecho; outcomes retrospectivos nao sao prova
-    prospectiva (prospective so rotula coleta ao vivo declarada).
+    Timestamp REAL (UTC, clock injetavel p/ teste) registrado na
+    previsao/abstencao, com horario do evento, inicio/prazo do alvo
+    e atraso; decisao apos o inicio da janela alvo = atrasada e
+    INELEGIVEL (fora de candidatos/calibracao/markout). Semantica por
+    schema: observavel estima ALTA; QF008 estima ACERTO DO LADO
+    CANDIDATO (so p>=cut). Journal append-only opcional: previsao e
+    abstencao gravadas com contrato/pin/alvo/horizonte/lado/hash do
+    vetor; (modelo,key) em already_logged nao e re-predito.
+    outcomes retrospectivos => logged_before_outcome=False.
     """
+    clock = clock or time.time
+    already = set(already_logged or ())
     loaded = {name: load_pinned_model(m, pin,
                                       allow_fixture=allow_fixture)
               for name, (m, pin) in models.items()}
     per = {name: {"probabilities": [], "abstentions": Counter(),
                   "candidates_by_cut": {"%.2f" % c: 0 for c in CUTS},
-                  "latency_ms": [], "rows": []} for name in loaded}
+                  "latency_ms": [], "rows": [], "late": 0,
+                  "skipped_already_logged": 0} for name in loaded}
     prediction_log = []
+
+    def log_entry(entry):
+        prediction_log.append(entry)
+        if journal is not None:
+            journal.append(entry)
+
     for rec in records:
         for name, manifest in loaded.items():
+            if (name, rec["key"]) in already:
+                per[name]["skipped_already_logged"] += 1
+                continue
             target = model_target(manifest)
             vec = (rec.get("features") or {}).get(name)
-            if vec is None:
-                per[name]["abstentions"]["features_ausentes"] += 1
-                continue
+            predicted_at = clock()
+            target_start = rec.get("target_start_epoch")
+            target_deadline = rec.get("target_deadline_epoch")
+            delay = (predicted_at - target_start
+                     if target_start is not None else None)
+            eligible = (predicted_at <= target_start
+                        if target_start is not None else None)
+            base = {"model": name, "key": rec["key"],
+                    "session": rec.get("session"), "bin": rec.get("bin"),
+                    "asset": manifest.get("asset") or rec.get("asset"),
+                    "contract": rec.get("contract"),
+                    "mini": rec.get("mini"), "full": rec.get("full"),
+                    "schema": manifest["schema"],
+                    "model_pin": manifest["manifest_sha256"],
+                    "target": target, "horizon_s": HORIZON_S,
+                    "event_timestamp_epoch":
+                        rec.get("event_timestamp_epoch"),
+                    "target_start_epoch": target_start,
+                    "target_deadline_epoch": target_deadline,
+                    "predicted_at_epoch": predicted_at,
+                    "predicted_at_utc": _iso_utc(predicted_at),
+                    "delay_vs_target_start_s": delay,
+                    "eligible": eligible,
+                    "late": eligible is False,
+                    "vector_sha256": _vector_sha256(vec)
+                    if vec is not None else None,
+                    "quality": rec.get("quality"),
+                    "prospective": bool(prospective),
+                    "logged_before_outcome": outcomes is None and
+                    (target_deadline is None or
+                     predicted_at < target_deadline)}
             side = None
-            if target == TARGET_QF008:
+            reason = None
+            if vec is None:
+                reason = "features_ausentes"
+            elif target == TARGET_QF008:
                 side = (rec.get("candidate_sides") or {}).get(
                     name, rec.get("candidate_side"))
                 if side not in (1, -1):
-                    per[name]["abstentions"][
-                        "lado_candidato_ausente"] += 1
-                    continue
-            t0 = time.perf_counter()
-            try:
-                p = _predict(manifest, vec)
-            except ValueError as exc:
-                per[name]["abstentions"][str(exc)] += 1
+                    reason = "lado_candidato_ausente"
+            p = None
+            if reason is None:
+                t0 = time.perf_counter()
+                try:
+                    p = _predict(manifest, vec)
+                except ValueError as exc:
+                    reason = str(exc)
+                else:
+                    per[name]["latency_ms"].append(
+                        (time.perf_counter() - t0) * 1000)
+            if reason is not None:
+                per[name]["abstentions"][reason] += 1
+                log_entry(dict(base, type="abstention", reason=reason,
+                               candidate_side=side, probability=None))
                 continue
-            latency = (time.perf_counter() - t0) * 1000
-            per[name]["latency_ms"].append(latency)
-            per[name]["probabilities"].append(p)
-            row = {"key": rec["key"], "session": rec.get("session"),
-                   "bin": rec.get("bin"), "probability": p,
-                   "candidate_side": side,
-                   "decision_timestamp": rec.get("decision_timestamp"),
-                   "quality": rec.get("quality")}
-            per[name]["rows"].append(row)
-            prediction_log.append(dict(
-                row, model=name, target=target, horizon_s=HORIZON_S,
-                asset=manifest.get("asset") or rec.get("asset"),
-                logged_before_outcome=True,
-                prospective=bool(prospective)))
-            for c in CUTS:
-                if target == TARGET_OBSERVABLE:
-                    if p >= c or p <= 1 - c:
+            if eligible is False:
+                per[name]["late"] += 1
+            else:
+                per[name]["probabilities"].append(p)
+                for c in CUTS:
+                    if target == TARGET_OBSERVABLE:
+                        if p >= c or p <= 1 - c:
+                            per[name]["candidates_by_cut"][
+                                "%.2f" % c] += 1
+                    elif p >= c:
                         per[name]["candidates_by_cut"]["%.2f" % c] += 1
-                elif p >= c:
-                    per[name]["candidates_by_cut"]["%.2f" % c] += 1
+            row = dict(base, type="prediction", probability=p,
+                       candidate_side=side,
+                       decision_timestamp=predicted_at)
+            per[name]["rows"].append(row)
+            log_entry(row)
     out = {"version": VERSION, "mode": "shadow_only", "orders_sent": 0,
            "order_permission": False, "cut_selected": None,
            "prospective": bool(prospective),
@@ -309,6 +433,9 @@ def shadow_inference(models, records, *, outcomes=None,
                  "training_cutoff": manifest.get("training_cutoff")
                  or manifest.get("artifact_cutoff"),
                  "inferences": len(probs),
+                 "late_ineligible": d["late"],
+                 "skipped_already_logged":
+                     d["skipped_already_logged"],
                  "abstentions": dict(d["abstentions"]),
                  "candidates_by_cut_reported_only":
                      d["candidates_by_cut"],
@@ -329,6 +456,8 @@ def shadow_inference(models, records, *, outcomes=None,
         if outcomes:
             ys, ps, events = [], [], []
             for row in d["rows"]:
+                if row["eligible"] is False:
+                    continue
                 oc = _outcome_for(outcomes, row["key"], target)
                 if oc is None:
                     continue
@@ -348,10 +477,73 @@ def shadow_inference(models, records, *, outcomes=None,
                 entry["markout_by_cut"] = _markout_by_cut(
                     manifest, target, events)
                 entry["markout_note"] = (
-                    "posterior por alvo/lado; nao fill, nao antecipado; "
-                    "retrospectivo nao e prova prospectiva")
+                    "posterior por alvo/lado, so elegiveis; nao fill, "
+                    "nao antecipado; retrospectivo nao e prova "
+                    "prospectiva")
         out["models"][name] = entry
     return out
+
+
+def journal_report(entries):
+    """Report SOMENTE do journal (sem re-predizer, Chat 7742674637).
+
+    Agrega previsoes elegiveis/atrasadas, abstencoes, distribuicao,
+    candidatos por corte (so elegiveis), calibracao/markout com
+    desfechos anexados e pendencias por alvo.
+    """
+    preds = [e for e in entries if e.get("type") == "prediction"]
+    abst = [e for e in entries if e.get("type") == "abstention"]
+    outcomes = {}
+    for e in entries:
+        if e.get("type") == "outcome":
+            outcomes.setdefault(e["key"], {})[e["target"]] = e
+    models = {}
+    for name in sorted({e["model"] for e in preds + abst}):
+        rows = [e for e in preds if e["model"] == name]
+        elig = [e for e in rows if e.get("eligible") is not False]
+        probs = [e["probability"] for e in elig]
+        target = rows[0]["target"] if rows else None
+        cand = {"%.2f" % c: 0 for c in CUTS}
+        for e in elig:
+            for c in CUTS:
+                if target == TARGET_OBSERVABLE:
+                    if e["probability"] >= c or \
+                            e["probability"] <= 1 - c:
+                        cand["%.2f" % c] += 1
+                elif e["probability"] >= c:
+                    cand["%.2f" % c] += 1
+        entry = {"target": target, "asset": rows[0].get("asset")
+                 if rows else None,
+                 "inferences_eligible": len(elig),
+                 "late_ineligible": len(rows) - len(elig),
+                 "abstentions": dict(Counter(
+                     e["reason"] for e in abst if e["model"] == name)),
+                 "candidates_by_cut_reported_only": cand,
+                 "probability_distribution": (
+                     {"min": min(probs), "max": max(probs),
+                      "mean": sum(probs) / len(probs)} if probs else None)}
+        ys, ps, events, pending = [], [], [], Counter()
+        for e in elig:
+            oc = (outcomes.get(e["key"]) or {}).get(target)
+            if oc is None:
+                pending[target] += 1
+                continue
+            ys.append(outcome_y(target, oc["entry_vwap"],
+                                oc["exit_vwap"], e.get("candidate_side")))
+            ps.append(e["probability"])
+            events.append((e, oc))
+        entry["pending_outcomes_by_target"] = dict(pending)
+        if ys:
+            entry["posterior_calibration"] = calibration_report(ys, ps)
+            entry["posterior_outcomes"] = len(ys)
+            fake = {"asset": entry["asset"] or "WDO"}
+            entry["markout_by_cut"] = _markout_by_cut(fake, target,
+                                                      events)
+        models[name] = entry
+    return {"version": VERSION, "mode": "shadow_only",
+            "source": "journal_sem_repredicao", "orders_sent": 0,
+            "order_permission": False, "cut_selected": None,
+            "journal_entries": len(entries), "models": models}
 
 
 def _markout_by_cut(manifest, target, events):
@@ -426,29 +618,38 @@ def common_universe_experiment(tracks, *, target_definition):
 
 
 class Mt5ShadowRunner:
-    """Ligacao read-only MT5 -> shadow (Chat 7742397313).
+    """Ligacao read-only MT5 -> shadow v3 (Chat 7742674637).
 
-    Conta DEMO confirmada fail-closed; copy_ticks_range ALL do par
-    mini/cheio em janelas sobrepostas com dedupe por multiset,
-    watermarks por simbolo, tick tardio contado (nunca reescreve bin
-    fechado), bins 10s emitidos uma vez apos watermark de sessao
-    >= k+11 (janela fechada + decisao), aquecimento sinalizado,
-    heartbeat por estagio e log de previsao ANTES do desfecho
-    (desfecho anexado depois, com timestamp, por alvo/lado).
-    Replay historico rotulado prospective=False. Sem ordens.
+    - Conta DEMO reconfirmada a CADA poll (fail-closed).
+    - copy_ticks_range None (erro, com last_error + reconexao via
+      initialize e 1 retry) distinto de lista vazia (sem ticks).
+    - Tick de outra sessao (data deslocada != session_date) contado
+      e fora do buffer; contrato/modelo/asset/corte validados.
+    - Bins 10s emitidos uma vez apos AMBOS os watermarks >= k+11;
+      previsao com timestamp real, atraso e elegibilidade; journal
+      append-only persistente (recuperacao sem re-predizer).
+    - Desfecho: VWAP de entrada = segundo k+11 [k+11,k+12), saida =
+      segundo k+21 [k+21,k+22) (treinador original prices[sec]);
+      so congela com AMBOS os watermarks >= k+22 e precos presentes;
+      bin de saida parcial fica PENDENTE por alvo, nunca parcial.
+    - report() le o journal; nunca re-executa inferencia.
+    Replay rotulado prospective=False. Sem ordens.
     """
 
     def __init__(self, mt5, models, *, mini, full, session_date,
                  shift_seconds, hypothesis, allow_fixture=False,
-                 prospective=False, retention_s=900):
+                 prospective=False, retention_s=900,
+                 journal_path=None, clock=None):
         from qf_mt5_shadow_link import confirm_demo, validate_pair
         self.asset = validate_pair(mini, full)
+        datetime.strptime(session_date, "%Y-%m-%d")
         self.mt5, self.models = mt5, models
         self.mini, self.full = mini, full
         self.session_date = session_date
         self.shift_seconds, self.hypothesis = shift_seconds, hypothesis
         self.allow_fixture, self.prospective = allow_fixture, prospective
         self.retention_s = retention_s
+        self.clock = clock or time.time
         self.demo = confirm_demo(mt5)
         self.buffers = {mini: [], full: []}
         self.watermarks_msc = {mini: None, full: None}
@@ -458,17 +659,56 @@ class Mt5ShadowRunner:
         self.heartbeat = {}
         self.counters = Counter()
         self.polls = 0
-        # valida pins/fixture ja na construcao (fail-closed)
-        for manifest, pin in models.values():
+        self.pending_outcomes = {}
+        for name, (manifest, pin) in models.items():
             load_pinned_model(manifest, pin, allow_fixture=allow_fixture)
+            if manifest.get("asset") not in (None, self.asset):
+                raise ValueError("modelo_asset_divergente:" + name)
+            cutoff = manifest.get("training_cutoff") or \
+                manifest.get("artifact_cutoff")
+            if cutoff and str(cutoff)[:10] >= session_date:
+                raise ValueError("corte_treino_nao_anterior_sessao:"
+                                 + name)
+        self.journal = ShadowJournal(journal_path) if journal_path \
+            else ShadowJournal(None)
+        self._recover()
+
+    def _recover(self):
+        """Reinicio: bins/modelos do journal nao sao re-preditos."""
+        self.counters["journal_recovered_entries"] = \
+            len(self.journal.entries)
+        self.counters["journal_recovered_partial_lines"] = \
+            self.journal.recovered_partial_lines
+        sides = {}
+        for e in self.journal.entries:
+            if e.get("type") in ("prediction", "abstention"):
+                self.prediction_log.append(e)
+                if e.get("session") == self.session_date and \
+                        e.get("bin") is not None:
+                    self.emitted_bins.add(e["bin"])
+                if e.get("candidate_side") in (1, -1):
+                    sides.setdefault(e["key"], {})[e["model"]] = \
+                        e["candidate_side"]
+            elif e.get("type") == "outcome":
+                self.outcomes.setdefault(e["key"], {})[e["target"]] = e
+        for key in {e["key"] for e in self.prediction_log}:
+            session, _, k = key.partition("|")
+            if session == self.session_date and k.isdigit():
+                self.records.append({
+                    "key": key, "session": session, "bin": int(k),
+                    "candidate_sides": sides.get(key, {}),
+                    "recovered_from_journal": True})
+
+    def _already_logged(self):
+        return {(e["model"], e["key"]) for e in self.prediction_log}
 
     def _beat(self, stage):
-        self.heartbeat[stage] = time.time()
+        self.heartbeat[stage] = self.clock()
 
     @staticmethod
     def _rows(raw):
         rows = []
-        for r in (raw if raw is not None else []):
+        for r in raw:
             if isinstance(r, dict):
                 rows.append(r)
             else:
@@ -478,10 +718,21 @@ class Mt5ShadowRunner:
                               "time_msc", "flags", "volume_real")})
         return rows
 
+    def _session_epoch(self, sec):
+        """Epoch real do segundo de sessao (shift declarado)."""
+        base = datetime.strptime(self.session_date, "%Y-%m-%d") \
+            .replace(tzinfo=timezone.utc).timestamp()
+        return base + sec - self.shift_seconds
+
     def _ingest(self, symbol, rows):
         seen = Counter(self._key(r) for r in self.buffers[symbol])
         batch = Counter()
         for r in rows:
+            dt = datetime.fromtimestamp(r["time"] + self.shift_seconds,
+                                        tz=timezone.utc)
+            if dt.date().isoformat() != self.session_date:
+                self.counters["wrong_session_ticks"] += 1
+                continue
             key = self._key(r)
             batch[key] += 1
             if batch[key] <= seen[key]:
@@ -512,40 +763,87 @@ class Mt5ShadowRunner:
         wm = self.watermarks_msc[symbol]
         if wm is None:
             return None
-        from datetime import datetime, timezone
         dt = datetime.fromtimestamp(wm // 1000 + self.shift_seconds,
                                     tz=timezone.utc)
+        if dt.date().isoformat() != self.session_date:
+            return None
         return dt.hour * 3600 + dt.minute * 60 + dt.second
 
+    def _copy(self, symbol, from_epoch, to_epoch):
+        flag_all = getattr(self.mt5, "COPY_TICKS_ALL", 0)
+        raw = self.mt5.copy_ticks_range(symbol, from_epoch, to_epoch,
+                                        flag_all)
+        if raw is None:
+            self.counters["mt5_none_errors"] += 1
+            err = None
+            if hasattr(self.mt5, "last_error"):
+                try:
+                    err = self.mt5.last_error()
+                except Exception:
+                    err = "last_error_indisponivel"
+            self.counters["mt5_last_error_" + str(err)] += 1
+            if hasattr(self.mt5, "initialize"):
+                self.counters["mt5_reconnect_attempts"] += 1
+                try:
+                    ok = self.mt5.initialize()
+                except Exception:
+                    ok = False
+                if ok:
+                    self.counters["mt5_reconnected"] += 1
+                    raw = self.mt5.copy_ticks_range(
+                        symbol, from_epoch, to_epoch, flag_all)
+            if raw is None:
+                self.counters["mt5_none_after_reconnect"] += 1
+                return []
+        rows = self._rows(raw)
+        if not rows:
+            self.counters["mt5_empty_" + symbol] += 1
+        return rows
+
     def poll(self, *, from_epoch, to_epoch):
+        from qf_mt5_shadow_link import confirm_demo
+        self.demo = confirm_demo(self.mt5)
         if not self.demo["demo_confirmed"]:
+            self.counters["demo_lost_polls"] += 1
             raise ValueError("conta_demo_nao_confirmada_fail_closed")
         self.polls += 1
         self._beat("coletor")
-        flag_all = getattr(self.mt5, "COPY_TICKS_ALL", 0)
         for symbol in (self.mini, self.full):
-            raw = self.mt5.copy_ticks_range(symbol, from_epoch,
-                                            to_epoch, flag_all)
-            self._ingest(symbol, self._rows(raw))
+            self._ingest(symbol, self._copy(symbol, from_epoch,
+                                            to_epoch))
         self._beat("ingestao")
         records = self._closed_bin_records()
         self._beat("features")
         if records:
             result = shadow_inference(
                 self.models, records, allow_fixture=self.allow_fixture,
-                prospective=self.prospective)
+                prospective=self.prospective, clock=self.clock,
+                journal=self.journal,
+                already_logged=self._already_logged())
             self.prediction_log.extend(result["prediction_log"])
             self.records.extend(records)
             self.counters["bins_emitted"] += len(records)
+            self.counters["late_predictions"] += sum(
+                m["late_ineligible"] for m in result["models"].values())
         self._beat("inferencia")
         self._attach_outcomes()
         self._beat("desfecho")
+        self.journal.append({
+            "type": "heartbeat", "poll": self.polls,
+            "at_epoch": self.clock(),
+            "watermarks_msc": dict(self.watermarks_msc),
+            "counters": dict(self.counters),
+            "pending_outcomes": {k: dict(v) for k, v in
+                                 self.pending_outcomes.items()}})
         return {"poll": self.polls, "watermarks_msc":
                 dict(self.watermarks_msc),
                 "heartbeat": dict(self.heartbeat),
                 "counters": dict(self.counters),
                 "prediction_log_entries": len(self.prediction_log),
-                "outcomes_attached": len(self.outcomes),
+                "outcomes_attached": sum(len(v) for v in
+                                         self.outcomes.values()),
+                "pending_outcomes": {k: dict(v) for k, v in
+                                     self.pending_outcomes.items()},
                 "orders_sent": 0}
 
     def _build(self):
@@ -595,50 +893,75 @@ class Mt5ShadowRunner:
                     features[name] = vecs.get(arm)
                     if k in cand:
                         sides[name] = cand[k]
+            warm = [d for d in (10, 20, 30, 60)
+                    if k - d in obs_mini["bins"]]
             records.append({
                 "key": "%s|%d" % (self.session_date, k),
                 "session": self.session_date, "bin": k,
-                "asset": self.asset, "features": features,
-                "candidate_sides": sides,
-                "decision_timestamp": k + 11,
-                "quality": {"warmup_complete": k - 60 in
-                            obs_mini["bins"],
-                            "hypothesis": self.hypothesis,
-                            "unknown_flags_mini":
-                                obs_mini["unknown_flags_histogram"]}})
+                "asset": self.asset, "contract": self.mini,
+                "mini": self.mini, "full": self.full,
+                "features": features, "candidate_sides": sides,
+                "event_timestamp_epoch": self._session_epoch(k + 10),
+                "target_start_epoch": self._session_epoch(k + 11),
+                "target_deadline_epoch": self._session_epoch(k + 22),
+                "quality": {
+                    "warmup_bins_present": warm,
+                    "warmup_complete": all(
+                        d in warm for d in (10, 20, 30)),
+                    "hypothesis": self.hypothesis,
+                    "unknown_flags_mini":
+                        obs_mini["unknown_flags_histogram"],
+                    "quality_mini": obs_mini["quality"],
+                    "quality_full": obs_full["quality"]}})
         return records
 
     def _attach_outcomes(self):
-        sec = self._session_second(self.mini)
-        if sec is None:
+        sec_mini = self._session_second(self.mini)
+        sec_full = self._session_second(self.full)
+        self.pending_outcomes = {}
+        if sec_mini is None or sec_full is None:
             return
         obs_mini, _of, prof_mini, _pf = self._build()
         for rec in self.records:
             k = rec["bin"]
-            if rec["key"] in self.outcomes or sec < k + 21:
-                continue
-            per_target = {}
             for target, prices in (
                     (TARGET_OBSERVABLE, obs_mini["prices"]),
                     (TARGET_QF008, prof_mini["prices"])):
-                if k + 11 in prices and k + 21 in prices:
-                    entry = prices[k + 11][0] / prices[k + 11][1]
-                    exit_ = prices[k + 21][0] / prices[k + 21][1]
-                    oc = {"entry_vwap": entry, "exit_vwap": exit_,
-                          "horizon_s": HORIZON_S,
-                          "outcome_timestamp": time.time()}
-                    sides = rec.get("candidate_sides") or {}
-                    if sides:
-                        oc["candidate_side"] = next(iter(sides.values()))
-                    per_target[target] = oc
-            if per_target:
-                self.outcomes[rec["key"]] = per_target
+                if target in self.outcomes.get(rec["key"], {}):
+                    continue
+                # VWAP saida = segundo k+21 [k+21,k+22): so fecha
+                # com ambos os watermarks >= k+22 (nunca parcial).
+                if sec_mini < k + 22 or sec_full < k + 22:
+                    reason = ("bin_saida_parcial_watermark_mini"
+                              if sec_mini < k + 22 else
+                              "bin_saida_parcial_watermark_full")
+                    self.pending_outcomes.setdefault(
+                        rec["key"], {})[target] = reason
+                    continue
+                if k + 11 not in prices or k + 21 not in prices:
+                    self.pending_outcomes.setdefault(
+                        rec["key"], {})[target] = (
+                        "preco_entrada_ausente" if k + 11 not in prices
+                        else "preco_saida_ausente")
+                    continue
+                entry = prices[k + 11][0] / prices[k + 11][1]
+                exit_ = prices[k + 21][0] / prices[k + 21][1]
+                sides = rec.get("candidate_sides") or {}
+                oc = {"type": "outcome", "key": rec["key"],
+                      "session": self.session_date, "bin": k,
+                      "target": target, "horizon_s": HORIZON_S,
+                      "entry_vwap": entry, "exit_vwap": exit_,
+                      "entry_second": k + 11, "exit_second": k + 21,
+                      "candidate_side": (next(iter(sides.values()))
+                                         if sides else None),
+                      "attached_at_epoch": self.clock(),
+                      "attached_at_utc": _iso_utc(self.clock())}
+                self.journal.append(oc)
+                self.outcomes.setdefault(rec["key"], {})[target] = oc
 
     def report(self):
-        result = shadow_inference(
-            self.models, self.records, outcomes=self.outcomes or None,
-            allow_fixture=self.allow_fixture,
-            prospective=self.prospective)
+        """Report do journal, SEM re-predizer (Chat 7742674637)."""
+        result = journal_report(self.journal.entries)
         result["runner"] = {
             "mini": self.mini, "full": self.full,
             "session_date": self.session_date,
@@ -647,8 +970,11 @@ class Mt5ShadowRunner:
             "watermarks_msc": dict(self.watermarks_msc),
             "heartbeat": dict(self.heartbeat),
             "counters": dict(self.counters),
-            "prediction_log_before_outcome": True,
+            "pending_outcomes": {k: dict(v) for k, v in
+                                 self.pending_outcomes.items()},
+            "journal_path": self.journal.path,
             "prospective": self.prospective}
+        result["prospective"] = self.prospective
         return result
 
 
@@ -730,7 +1056,7 @@ def self_test():
           ["positive_rate"] == 0.0, "bits_y0_lado_venda_errou")
     check(shadow["models"]["bits"]["candidates_by_cut_reported_only"]
           ["0.75"] == 1, "bits_so_p_ge_cut")
-    check(shadow["prediction_log"][0]["logged_before_outcome"] is True
+    check(shadow["prediction_log"][0]["logged_before_outcome"] is False
           and shadow["orders_sent"] == 0, "log_antes_desfecho_sem_ordem")
     # p baixo QF008 nao vira entrada contraria
     rec_low = dict(rec, key="s|33310", bin=33310,
@@ -779,57 +1105,152 @@ def self_test():
 
 
 def _runner_self_test(check, models):
-    """Runner com MT5 falso: janela fechada, dedupe, log antes."""
-    from datetime import datetime, timezone
+    """Runner MT5 falso v3: journal, reinicio, parcial, erros."""
+    import tempfile
     base = int(datetime(2026, 12, 16, 9, 15,
                         tzinfo=timezone.utc).timestamp())
+    now = [base + 5]  # relogio real injetado: antes dos alvos
 
-    def tick(sec, last, qty, flags):
-        return {"time": base + sec, "bid": last - 0.5, "ask": last + 0.5,
-                "last": last, "volume": qty, "time_msc":
-                (base + sec) * 1000, "flags": flags,
-                "volume_real": float(qty)}
-    # flags: LAST|VOLUME|BUY=8|16|32=56 (+0x500 unknown historico)
+    def tick(sec, last, qty, flags, day=0):
+        t = base + day * 86400 + sec
+        return {"time": t, "bid": last - 0.5, "ask": last + 0.5,
+                "last": last, "volume": qty, "time_msc": t * 1000,
+                "flags": flags, "volume_real": float(qty)}
     buy = 56 | 0x500
-    mini_ticks = [tick(s, 5640.0 + s * 0.0, 300, buy)
-                  for s in range(0, 200)]
+    mini_ticks = [tick(s, 5640.0, 300, buy) for s in range(0, 200)]
     full_ticks = [tick(s, 5640.0, 100, buy) for s in range(0, 200)]
+    wrong = [tick(s, 5640.0, 300, buy, day=1) for s in range(0, 50)]
 
     class FakeMT5:
         COPY_TICKS_ALL = 0
         ACCOUNT_TRADE_MODE_DEMO = 0
+        demo = True
+        fail_once = False
 
         def account_info(self):
-            return type("A", (), {"trade_mode": 0,
-                                  "server": "ClearInvestimentos-DEMO",
-                                  "trade_allowed": True,
-                                  "trade_expert": True})()
+            return type("A", (), {
+                "trade_mode": 0 if self.demo else 2,
+                "server": "ClearInvestimentos-DEMO" if self.demo
+                else "ClearInvestimentos-REAL",
+                "trade_allowed": True, "trade_expert": True})()
 
         def terminal_info(self):
             return type("T", (), {"trade_allowed": True,
                                   "tradeapi_disabled": False})()
 
+        def last_error(self):
+            return (-1, "fixture_erro")
+
+        def initialize(self):
+            return True
+
         def copy_ticks_range(self, symbol, frm, to, flags):
+            if self.fail_once:
+                self.fail_once = False
+                return None
             src = mini_ticks if symbol == "WDOF27" else full_ticks
-            return [t for t in src if frm <= t["time"] < to]
-    runner = Mt5ShadowRunner(
-        FakeMT5(), models, mini="WDOF27", full="DOLF27",
-        session_date="2026-12-16", shift_seconds=0,
-        hypothesis="rotulo_bruto_fixture", allow_fixture=True)
-    out1 = runner.poll(from_epoch=base, to_epoch=base + 120)
-    check(out1["prediction_log_entries"] > 0, "runner_log_previsao")
-    check(runner.outcomes == {} or all(
-        runner.prediction_log[i]["logged_before_outcome"]
-        for i in range(len(runner.prediction_log))),
-        "runner_log_antes_desfecho")
-    n_log = len(runner.prediction_log)
-    runner.poll(from_epoch=base, to_epoch=base + 120)  # sobreposto
-    check(len(runner.prediction_log) == n_log, "runner_dedupe_bin")
-    runner.poll(from_epoch=base + 120, to_epoch=base + 200)
-    rep = runner.report()
-    check(rep["orders_sent"] == 0 and rep["runner"]["polls"] == 3
-          and rep["runner"]["heartbeat"], "runner_heartbeat_sem_ordem")
-    check(len(runner.outcomes) > 0, "runner_desfecho_anexado_depois")
+            rows = [t for t in src if frm <= t["time"] < to]
+            if symbol == "WDOF27":
+                rows += [t for t in wrong if frm <= t["time"] < to]
+            return rows
+
+    with tempfile.TemporaryDirectory() as td:
+        jpath = os.path.join(td, "journal.jsonl")
+        fake = FakeMT5()
+        runner = Mt5ShadowRunner(
+            fake, models, mini="WDOF27", full="DOLF27",
+            session_date="2026-12-16", shift_seconds=0,
+            hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+            journal_path=jpath, clock=lambda: now[0])
+        # bin parcial: watermark 9:15:35, bin 33300 saida k+21=33321
+        # fecha so com watermark >=33322 -> pendente, nao congela
+        out1 = runner.poll(from_epoch=base, to_epoch=base + 21)
+        check(out1["prediction_log_entries"] > 0, "runner_log_previsao")
+        check(all(e["predicted_at_epoch"] == base + 5 and
+                  e["eligible"] for e in runner.prediction_log),
+              "runner_timestamp_real_elegivel")
+        check(runner.pending_outcomes and
+              all("parcial" in r for v in
+                  runner.pending_outcomes.values() for r in v.values()),
+              "runner_bin_saida_parcial_pendente")
+        check(not runner.outcomes, "runner_sem_desfecho_parcial")
+        n_log = len(runner.prediction_log)
+        runner.poll(from_epoch=base, to_epoch=base + 21)
+        check(len(runner.prediction_log) == n_log, "runner_dedupe_bin")
+        # sessao incorreta contada e fora
+        runner.poll(from_epoch=base + 86400, to_epoch=base + 86450)
+        check(runner.counters["wrong_session_ticks"] > 0,
+              "runner_sessao_incorreta_contada")
+        # MT5 None != vazio: erro + reconexao + retry
+        fake.fail_once = True
+        runner.poll(from_epoch=base + 21, to_epoch=base + 120)
+        check(runner.counters["mt5_none_errors"] == 1 and
+              runner.counters["mt5_reconnected"] == 1,
+              "runner_none_reconexao")
+        check(len(runner.outcomes) > 0, "runner_desfecho_apos_k22")
+        rep = runner.report()
+        check(rep["source"] == "journal_sem_repredicao" and
+              rep["orders_sent"] == 0, "runner_report_journal")
+        runner.journal.close()
+        # reinicio: recupera journal, nao re-prediz; linha parcial
+        with open(jpath, "a") as fh:
+            fh.write('{"type":"prediction","seq":999')
+        runner2 = Mt5ShadowRunner(
+            FakeMT5(), models, mini="WDOF27", full="DOLF27",
+            session_date="2026-12-16", shift_seconds=0,
+            hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+            journal_path=jpath, clock=lambda: now[0])
+        check(runner2.counters["journal_recovered_partial_lines"] == 1,
+              "journal_linha_parcial_recuperada")
+        n2 = len(runner2.prediction_log)
+        runner2.poll(from_epoch=base, to_epoch=base + 120)
+        check(len(runner2.prediction_log) == n2,
+              "reinicio_sem_repredizer")
+        # demo perdida em poll posterior: fail-closed
+        runner2.mt5.demo = False
+        try:
+            runner2.poll(from_epoch=base, to_epoch=base + 10)
+            check(False, "demo_reconfirmada_cada_poll")
+        except ValueError:
+            check(True, "demo_reconfirmada_cada_poll")
+        runner2.journal.close()
+    # lote atrasado contendo o futuro: inelegivel, fora das metricas
+    late_rec = {"key": "s|33300", "session": "s", "bin": 33300,
+                "event_timestamp_epoch": base + 10,
+                "target_start_epoch": base + 11,
+                "target_deadline_epoch": base + 22,
+                "features": {"obs": [0.0] * 21,
+                             "bits": [0.0, 0, 0, -1]},
+                "candidate_sides": {"bits": -1}}
+    late = shadow_inference(
+        models, [late_rec], allow_fixture=True,
+        clock=lambda: base + 500,
+        outcomes={"s|33300": {
+            TARGET_OBSERVABLE: {"entry_vwap": 5640.0,
+                                "exit_vwap": 5642.0, "horizon_s": 10},
+            TARGET_QF008: {"entry_vwap": 5640.0, "exit_vwap": 5642.0,
+                           "horizon_s": 10, "candidate_side": -1}}})
+    check(late["models"]["obs"]["late_ineligible"] == 1 and
+          late["models"]["obs"]["inferences"] == 0 and
+          "posterior_calibration" not in late["models"]["obs"],
+          "lote_futuro_atrasado_inelegivel")
+    check(late["prediction_log"][0]["delay_vs_target_start_s"] == 489
+          and late["prediction_log"][0]["logged_before_outcome"]
+          is False, "atraso_e_log_retrospectivo")
+
+
+def _load_models_manifest(path):
+    """Manifesto de modelos: {models:{nome:{manifest|manifest_path,pin}}}."""
+    with open(path) as fh:
+        payload = json.load(fh)
+    models = {}
+    for name, v in payload["models"].items():
+        manifest = v.get("manifest")
+        if manifest is None:
+            with open(v["manifest_path"]) as fh:
+                manifest = json.load(fh)
+        models[name] = (manifest, v["pin"])
+    return models
 
 
 def main(argv=None):
@@ -841,10 +1262,55 @@ def main(argv=None):
     ap.add_argument("--allow-fixture", action="store_true",
                     help="somente teste explicito; padrao recusa fixture")
     ap.add_argument("--output")
+    ap.add_argument("--report-journal",
+                    help="report a partir do journal, sem re-predizer")
+    ap.add_argument("--run-mt5", action="store_true",
+                    help="polling read-only MT5 (Demo) com journal")
+    ap.add_argument("--models-manifest",
+                    help="JSON {models:{nome:{manifest_path,pin}}}")
+    ap.add_argument("--mini"); ap.add_argument("--full")
+    ap.add_argument("--session-date")
+    ap.add_argument("--shift-seconds", type=int, default=0)
+    ap.add_argument("--hypothesis")
+    ap.add_argument("--journal")
+    ap.add_argument("--polls", type=int, default=1)
+    ap.add_argument("--poll-interval-s", type=float, default=5.0)
+    ap.add_argument("--window-s", type=int, default=900)
+    ap.add_argument("--prospective", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
-    if args.shadow_json:
+    if args.report_journal:
+        journal = ShadowJournal(args.report_journal)
+        out = journal_report(journal.entries)
+        journal.close()
+    elif args.run_mt5:
+        if not (args.models_manifest and args.mini and args.full and
+                args.session_date and args.hypothesis and args.journal):
+            ap.error("--run-mt5 exige --models-manifest --mini --full "
+                     "--session-date --hypothesis --journal")
+        import MetaTrader5 as mt5
+        if not mt5.initialize():
+            raise SystemExit("mt5_initialize_falhou:%s"
+                             % (mt5.last_error(),))
+        runner = Mt5ShadowRunner(
+            mt5, _load_models_manifest(args.models_manifest),
+            mini=args.mini, full=args.full,
+            session_date=args.session_date,
+            shift_seconds=args.shift_seconds,
+            hypothesis=args.hypothesis,
+            allow_fixture=args.allow_fixture,
+            prospective=args.prospective, journal_path=args.journal)
+        for i in range(args.polls):
+            now_raw = int(time.time()) - args.shift_seconds
+            print(json.dumps(runner.poll(
+                from_epoch=now_raw - args.window_s,
+                to_epoch=now_raw + 60), ensure_ascii=False))
+            if i + 1 < args.polls:
+                time.sleep(args.poll_interval_s)
+        out = runner.report()
+        runner.journal.close()
+    elif args.shadow_json:
         with open(args.shadow_json) as fh:
             payload = json.load(fh)
         models = {n: (v["manifest"], v["pin"])
@@ -852,13 +1318,15 @@ def main(argv=None):
         out = shadow_inference(models, payload["records"],
                                outcomes=payload.get("outcomes"),
                                allow_fixture=args.allow_fixture)
-        text = json.dumps(out, indent=2, ensure_ascii=False)
-        if args.output:
-            with open(args.output, "w") as fh:
-                fh.write(text)
-        print(text)
-        return 0
-    ap.error("use --self-test ou --shadow-json")
+    else:
+        ap.error("use --self-test, --shadow-json, --report-journal "
+                 "ou --run-mt5")
+    text = json.dumps(out, indent=2, ensure_ascii=False)
+    if args.output:
+        with open(args.output, "w") as fh:
+            fh.write(text)
+    print(text)
+    return 0
 
 
 if __name__ == "__main__":
