@@ -13,8 +13,8 @@ Nenhuma superficie de ordem. Sem features QF016 completas: ABSTAIN.
 import hashlib, json, math, re, time
 from dataclasses import dataclass
 
-SCHEMA_VERSION = "qf-mt5-events-v2"
-ADAPTER_VERSION = "qf-mt5-readonly-v2"
+SCHEMA_VERSION = "qf-mt5-events-v3"
+ADAPTER_VERSION = "qf-mt5-readonly-v3"
 _SYMBOL_RE = re.compile(r"^(WIN|WDO|IND|DOL)([A-Z]\d{2})$")
 _ASSET = {"WIN": "WIN", "IND": "WIN", "WDO": "WDO", "DOL": "WDO"}
 # Constantes TICK_FLAG_* da API MT5.
@@ -117,26 +117,38 @@ def parse_events(raw, *, symbol):
     return ticks
 
 def integrity_report(ticks, *, expected_from_msc=None, expected_to_msc=None,
-                     gap_threshold_ms=None, source_complete=False):
-    """Distingue repeticao, timestamps iguais, lacunas e cobertura.
+                     silence_threshold_ms=None, completeness_evidence=None):
+    """Silencio observado != perda; cobertura exige evidencia independente.
 
-    Cobertura so e 'comprovada' com janela esperada declarada E fonte
-    atestada completa; sem isso e desconhecida. Lacuna comprovada so
-    com limiar declarado pelo chamador.
+    completeness_evidence: dict com source/reference/sha256 de fonte
+    independente (ex.: auditoria B3/Profit ou COPY_TICKS_TRADE vs ALL)
+    atestando completude na janela valida. Booleano nao basta.
     """
     times = [t.time_msc for t in ticks]
     keys = [(t.time_msc, t.bid, t.ask, t.last, t.volume_real, t.flags)
             for t in ticks]
-    gaps = []
-    if gap_threshold_ms is not None:
-        gaps = [{"after_seq": i, "gap_ms": b - a}
+    silences = []
+    if silence_threshold_ms is not None:
+        if not isinstance(silence_threshold_ms,(int,float)) or silence_threshold_ms<=0:
+            raise ValueError("limiar_silencio_invalido")
+        silences = [{"after_seq": i, "silence_ms": b - a,
+                     "interpretacao": "silencio_observado_nao_prova_perda"}
                 for i, (a, b) in enumerate(zip(times, times[1:]))
-                if b - a > gap_threshold_ms]
+                if b - a > silence_threshold_ms]
     coverage = "desconhecida"
-    if expected_from_msc is not None and expected_to_msc is not None \
-            and source_complete:
+    window_valid = (isinstance(expected_from_msc,int)
+        and isinstance(expected_to_msc,int)
+        and 0 < expected_from_msc < expected_to_msc)
+    ev = completeness_evidence
+    ev_ok = isinstance(ev,dict) and all(
+        isinstance(ev.get(k),str) and ev.get(k)
+        for k in ("source","reference","sha256")) \
+        and len(ev.get("sha256",""))==64
+    if window_valid and ev_ok:
         coverage = "comprovada" if times[0] <= expected_from_msc \
             and times[-1] >= expected_to_msc else "incompleta"
+    elif expected_from_msc is not None or expected_to_msc is not None:
+        coverage = "janela_ou_evidencia_invalida"
     trades = [t for t in ticks if t.is_trade]
     sided = [t for t in trades if t.aggressor]
     return {
@@ -145,7 +157,7 @@ def integrity_report(ticks, *, expected_from_msc=None, expected_to_msc=None,
         "equal_timestamps": sum(1 for a, b in zip(times, times[1:]) if a == b),
         "exact_repeats": len(keys) - len(set(keys)),
         "reordering": any(b < a for a, b in zip(times, times[1:])),
-        "gaps": tuple(gaps), "coverage": coverage,
+        "observed_silences": tuple(silences), "coverage": coverage,
         "aggressor_coverage": (len(sided) / len(trades)) if trades else None,
         "aggressor_conflicts": sum(
             1 for t in trades
@@ -155,6 +167,15 @@ def integrity_report(ticks, *, expected_from_msc=None, expected_to_msc=None,
                                if t.aggressor == "BUY"),
         "sell_volume_real": sum(t.volume_real for t in sided
                                 if t.aggressor == "SELL"),
+        "flag_diagnostics": {
+            "side_without_trade": sum(1 for t in ticks
+                if (t.flags & (FLAG_BUY|FLAG_SELL)) and not t.is_trade),
+            "trade_zero_volume": sum(1 for t in trades
+                if t.volume==0 or t.volume_real==0),
+            "volume_inconsistent": sum(1 for t in trades
+                if (t.volume==0) != (t.volume_real==0)),
+            "aggressor_semantics": "indicacao_provedor_nao_validada",
+        },
     }
 
 def integrity_gate(report, *, min_aggressor_coverage=1.0):
@@ -164,8 +185,8 @@ def integrity_gate(report, *, min_aggressor_coverage=1.0):
         reasons.append("reordenacao")
     if report["coverage"] != "comprovada":
         reasons.append(f"cobertura_{report['coverage']}")
-    if report["gaps"]:
-        reasons.append("lacunas_comprovadas")
+    if report.get("observed_silences"):
+        reasons.append("silencio_observado_requer_investigacao")
     cov = report["aggressor_coverage"]
     if cov is None or cov < min_aggressor_coverage:
         reasons.append("agressor_incompleto")
@@ -201,45 +222,122 @@ def decide(ticks, *, book_snapshots=(), **integrity_kw):
 
 @dataclass(frozen=True)
 class BookSnapshot:
-    symbol: str; captured_at_msc: int; levels: tuple  # (type, price, volume)
+    symbol: str; captured_at_msc: int; levels: tuple
+    empty: bool = False; latency_ms: float = 0.0
+    release_ok: bool = True
 
 def collect_book_snapshots(mt5, symbol, *, n_snapshots, clock_msc=None,
-                           sleep=lambda s: None, interval_s=0.0):
+                           sleep=time.sleep, interval_s=0.0, max_depth=200):
     """Coletor prospectivo market_book_add/get/release (somente leitura).
 
     Snapshot nao e historico incremental nem OFI. Release sempre.
     """
     if not _SYMBOL_RE.fullmatch(symbol or ""):
         raise ValueError("simbolo_invalido")
+    if type(n_snapshots) is not int or not (1 <= n_snapshots <= 10000):
+        raise ValueError("n_snapshots_invalido")
+    if not isinstance(interval_s,(int,float)) or isinstance(interval_s,bool) \
+            or not math.isfinite(interval_s) or not (0 <= interval_s <= 60):
+        raise ValueError("intervalo_invalido")
+    if type(max_depth) is not int or not (1 <= max_depth <= 1000):
+        raise ValueError("profundidade_invalida")
     clock = clock_msc or (lambda: int(time.time() * 1000))
     if not mt5.market_book_add(symbol):
         raise ValueError("market_book_add_falhou")
     snaps, last_t = [], None
+    release_ok = True
     try:
         for _ in range(n_snapshots):
+            t0 = time.monotonic()
             raw = mt5.market_book_get(symbol)
             if raw is None:
                 raise ValueError("market_book_get_falhou")
             levels = []
             for lv in raw:
-                d = _row_to_dict(lv) if not isinstance(lv, (tuple, list)) \
-                    else {"type": lv[0], "price": lv[1], "volume": lv[2]}
-                typ, price, vol = _scalar(d["type"]), _scalar(d["price"]), \
-                    _scalar(d["volume"])
-                if type(typ) is not int or not math.isfinite(price) \
-                        or price <= 0 or vol < 0:
+                if isinstance(lv,(tuple,list)):
+                    if len(lv) < 3: raise ValueError("nivel_book_invalido")
+                    d={"type":lv[0],"price":lv[1],"volume":lv[2],
+                       "volume_dbl":lv[3] if len(lv)>3 else None}
+                else:
+                    d=_row_to_dict(lv)
+                typ, price, vol = _scalar(d.get("type")), _scalar(d.get("price")), _scalar(d.get("volume"))
+                vol_dbl=_scalar(d.get("volume_dbl", d.get("volume_real")))
+                if type(typ) is not int or typ not in (1,2) \
+                        or isinstance(price,bool) or not isinstance(price,(int,float)) \
+                        or not math.isfinite(price) or price<=0 \
+                        or isinstance(vol,bool) or not isinstance(vol,(int,float)) \
+                        or not math.isfinite(vol) or vol<0 \
+                        or (vol_dbl is not None and (isinstance(vol_dbl,bool)
+                            or not isinstance(vol_dbl,(int,float))
+                            or not math.isfinite(vol_dbl) or vol_dbl<0)):
                     raise ValueError("nivel_book_invalido")
-                levels.append((typ, float(price), float(vol)))
+                levels.append((typ,float(price),float(vol),
+                               None if vol_dbl is None else float(vol_dbl)))
             t = clock()
             if last_t is not None and t < last_t:
                 raise ValueError("relogio_book_reordenado")
             last_t = t
-            snaps.append(BookSnapshot(symbol, t, tuple(levels)))
+            if len(levels) > max_depth:
+                raise ValueError("profundidade_excedida")
+            bids=[x[1] for x in levels if x[0]==2]
+            asks=[x[1] for x in levels if x[0]==1]
+            if bids and asks and max(bids) > min(asks):
+                raise ValueError("book_cruzado")
+            latency=(time.monotonic()-t0)*1000.0
+            snaps.append(BookSnapshot(symbol,t,tuple(levels),
+                empty=not levels, latency_ms=latency))
             if interval_s:
                 sleep(interval_s)
     finally:
-        mt5.market_book_release(symbol)
+        try:
+            release_ok = bool(mt5.market_book_release(symbol))
+        except Exception:
+            release_ok = False
+    if not release_ok:
+        raise ValueError("market_book_release_falhou")
     return tuple(snaps)
+
+QF016_FEATURE_MAP = tuple(
+    {"feature": f, "available_from_mt5": False,
+     "source": "tape_original_cheio_mini", "unit": "feature_qf016",
+     "window": "janela_scan_original"}
+    for f in ("mini_imbalance_aligned","mini_log_total",
+      "mini_large_lot_imbalance_aligned","side",
+      "mini_hist_log_speed_current","mini_hist_present_1",
+      "mini_hist_imbalance_1","mini_hist_log_speed_1",
+      "mini_hist_speed_delta_1","mini_hist_present_2",
+      "mini_hist_imbalance_2","mini_hist_log_speed_2",
+      "mini_hist_speed_delta_2","mini_hist_persistence",
+      "full_imbalance_aligned","full_log_total",
+      "full_large_lot_imbalance_aligned","full_hist_log_speed_current",
+      "full_hist_present_1","full_hist_imbalance_1",
+      "full_hist_log_speed_1","full_hist_speed_delta_1",
+      "full_hist_present_2","full_hist_imbalance_2",
+      "full_hist_log_speed_2","full_hist_speed_delta_2",
+      "full_hist_persistence"))
+
+def parity_harness(reference_records, original_engine):
+    """Chama motor original em registros de referencia; sem reconstruir.
+
+    original_engine(record)->dict com decision/features; compara
+    literalmente e reporta diffs. Nao treina, nao promove sinal.
+    """
+    if not callable(original_engine):
+        raise ValueError("motor_original_nao_chamavel")
+    rows=[]
+    for rec in reference_records:
+        out=original_engine(rec)
+        if not isinstance(out,dict) or "decision" not in out:
+            raise ValueError("saida_motor_invalida")
+        expected=rec.get("expected") if isinstance(rec,dict) else None
+        diffs=[]
+        if isinstance(expected,dict):
+            for k,v in expected.items():
+                if out.get(k)!=v: diffs.append(k)
+        rows.append({"decision":out["decision"],"diffs":tuple(diffs),
+                     "match":not diffs})
+    return {"n":len(rows),"matches":sum(r["match"] for r in rows),
+            "rows":tuple(rows),"order":None,"executable":False}
 
 # Fixture fixa INDEPENDENTE (esperado literal, nao derivado de decide()).
 GOLDEN_RAW = (
@@ -335,8 +433,21 @@ def _self_test():
                 FakeMT5(), "INDZ26", n_snapshots=2,
                 clock_msc=lambda: next(times))
             self.assertEqual(len(snaps), 2)
-            self.assertEqual(snaps[0].levels[0], (2, 170000.0, 10.0))
+            self.assertEqual(snaps[0].levels[0], (2, 170000.0, 10.0, None))
             self.assertEqual(calls[-1][0], "release")
+        def test_silencio_e_cobertura(self):
+            ticks=parse_events(GOLDEN_RAW,symbol="WINZ26")
+            r=integrity_report(ticks,silence_threshold_ms=1)
+            self.assertEqual(len(r["observed_silences"]),1)
+            self.assertEqual(r["coverage"],"desconhecida")
+            r2=integrity_report(ticks,expected_from_msc=1765278000000,
+                expected_to_msc=1765278001000,completeness_evidence={
+                "source":"B3","reference":"audit","sha256":"a"*64})
+            self.assertEqual(r2["coverage"],"comprovada")
+            self.assertEqual(len(QF016_FEATURE_MAP),27)
+            h=parity_harness([{"expected":{"decision":"ABSTAIN"}}],
+                lambda rec: {"decision":"ABSTAIN"})
+            self.assertEqual(h["matches"],1)
         def test_no_order_surface(self):
             for name in ("order_send", "buy", "sell", "submit", "execute"):
                 self.assertNotIn(name, globals())
