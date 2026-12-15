@@ -1,4 +1,4 @@
-# Perfil de dados MT5 — `qf-mt5-data-profile-v1` (Chat 7738729120)
+# Perfil de dados MT5 — `qf-mt5-data-profile-v2` (Chat 7738729120)
 
 Branch MT5 separada; Profit congelado em `QF_PROFIT_CHECKPOINT.md`.
 Implementação: `scripts/qf_mt5_data_profile.py` (somente leitura).
@@ -10,12 +10,18 @@ Implementação: `scripts/qf_mt5_data_profile.py` (somente leitura).
 - **BUY+SELL simultâneo = ambíguo**: sem lado atribuído, fora dos bins
   com lado, contado à parte. Negócio sem BUY/SELL idem.
 - **Cotações não são negócios**: BID/ASK sem LAST/VOLUME fora dos bins.
-- **Negócio**: bit LAST ou VOLUME, `last>0`, quantidade `volume_real>0`
-  (divergência `volume`×`volume_real` contada).
-- **Relógio por evidência declarada**: segundo de sessão =
-  `(epoch_bruto + shift_declarado) % 86400`; shift é parâmetro
-  obrigatório com rótulo de hipótese. Nenhum deslocamento assumido;
-  melhor hipótese comparativa não valida relógio nem agressor.
+- **Negócio**: bit LAST ou VOLUME, `last>0`, quantidade **inteira**
+  exigida (`volume == volume_real > 0`); fracionária/divergente fora.
+- **Estrutural (Chat 7738918795)**: só `structural_accepted` do
+  diagnóstico acumula; inválidas e preço cruzado excluídas e contadas
+  (`structural_rejected_by_reason`, `crossed_price_rejected`);
+  `time`/`time_msc` validados e reconferidos.
+- **Símbolo/role**: mini=WIN/WDO, full=IND/DOL, contrato `[A-Z]\d\d`.
+- **Relógio/data por evidência declarada**: `epoch_bruto + shift`
+  interpretado em UTC; a data deve igualar `session_date` explícita
+  obrigatória — linha de outra data é excluída/contada, nunca juntada
+  via `mod 86400`. Shift obrigatório com rótulo de hipótese; nenhum
+  deslocamento assumido; melhor hipótese não valida relógio/agressor.
 - **Bins 10s** alinhados ao relógio de sessão, janela QF008
   [09:15,14:00): `[buy, sell, large_buy, large_sell]`, lote grande
   mini ≥250 / cheio ≥100 (original). Preços/segundo: VWAP acumulada
@@ -45,10 +51,28 @@ Correspondência **não** valida agressor/relógio/0x400 nem libera gate
 cd scripts
 python3 qf_mt5_data_profile.py --self-test
 # build_bins(rows_copy_ticks, symbol="WDOF27", role="mini",
-#            shift_seconds=<declarado>, hypothesis="<rotulo>")
+#            shift_seconds=<declarado>, hypothesis="<rotulo>",
+#            session_date="2026-12-15")
 # compare_feature_level(mt5_mini_bins, mt5_full_bins,
 #                       profit_mini_bins_scan, profit_full_bins_scan)
 ```
 Publicar por sessão/ativo/hipótese: qualidade, distribuições,
 viés/MAE/sinal/candidatos e hashes das entradas. Sem fit sem
 autorização específica confirmada, sem ordem real, `main` intacta.
+
+## Pipeline de treinamento temporal (`qf_mt5_training_pipeline.py`)
+Chat 7738918795, **sem fit executado nesta entrega**: reutiliza
+alvo/features originais QF008 (`examples`: candidato, decisão k+11,
+alvo VWAP k+11→k+21, 4 braços), splits expansivos por sessão com
+embargo de 1 sessão (treino estritamente anterior, sem leakage),
+baseline constante, RF original (100/depth4/leaf30/seed42), cortes
+seletivos 0.60–0.75 sem inverter direção, líquido/drawdown de
+markout VWAP 10s menos custo ida/volta e slippage declarados
+(WDO ponto R$10/tick R$5/custo R$2.40; WIN R$0.20/R$1/R$0.51) —
+markout não é fill. Fit só com `authorize_fit=True` explícito;
+padrão retorna `blocked` sem importar sklearn. Trilha
+0x400/lado do provedor é hipótese experimental: shadow/replay,
+sem ordens nem promoção, pesos Profit intactos.
+```bash
+python3 qf_mt5_training_pipeline.py --self-test  # 8/8, sem fit
+```

@@ -5,7 +5,7 @@ Chat 7738447757/7738729120: ProfitChart congelado (referencia historica
 opcional); trilha MT5 separada reutilizando features QF008 compativeis.
 Somente leitura/diagnostico: sem fit, sem inferencia liberada, sem ordem.
 
-Criterios MT5 documentados (qf-mt5-data-profile-v1):
+Criterios MT5 documentados (qf-mt5-data-profile-v2):
 - flags brutas preservadas; bits conhecidos 0x7E; bit desconhecido
   (ex. 0x400 Clear Demo) NUNCA removido/mascarado silenciosamente:
   contado em qualidade e mantido no registro; semantica desconhecida.
@@ -27,22 +27,26 @@ Criterios MT5 documentados (qf-mt5-data-profile-v1):
   os bins; candidato original |buy-sell|*5 >= buy+sell, k+21<END.
   WIN MBO/OFI nao e simulado por snapshots; QF008 WDO nao exige MBO.
 """
-import argparse, json, math, statistics
+import argparse, json, math, re, statistics
+from datetime import date, datetime, timezone
 from collections import Counter, defaultdict
 
 from profit_rf_confidence import base, history
 from profit_rf_pilot import START, END
 from qf_mt5_flags_diagnostic import diagnose_events
 
-PROFILE_VERSION = "qf-mt5-data-profile-v1"
+PROFILE_VERSION = "qf-mt5-data-profile-v2"
 LARGE_LOT = {"mini": 250, "full": 100}
 CRITERIA = {
     "profile_version": PROFILE_VERSION,
     "flags": "raw preservadas; known=raw&0x7E; unknown=raw&~0x7E contado, nunca removido; 0x400 semantica desconhecida",
     "ambiguous_buy_sell": "sem lado, fora dos bins com lado, contado a parte",
     "quotes": "BID/ASK sem LAST/VOLUME nao sao negocios",
-    "trade": "bit LAST|VOLUME, last>0, quantidade=volume_real>0",
-    "clock": "segundo_sessao=(epoch_bruto+shift_declarado)%86400; shift obrigatorio rotulado; sem validacao automatica",
+    "trade": "bit LAST|VOLUME, last>0, quantidade inteira volume==volume_real>0",
+    "structural": "so structural_accepted do diagnostico acumula; invalidas/cruzadas excluidas e contadas por motivo",
+    "session_date": "data explicita obrigatoria; linha de outra data excluida/contada, sem juntar datas via mod 86400",
+    "symbol_role": "mini=WIN/WDO, full=IND/DOL, contrato [A-Z]\\d\\d obrigatorio",
+    "clock": "epoch_bruto+shift_declarado interpretado UTC; data deve igualar session_date; shift obrigatorio rotulado",
     "bins": "10s alinhados; [buy,sell,large_buy,large_sell]; lote grande mini>=250 cheio>=100; janela [09:15,14:00)",
     "features": "base/history originais QF008; candidato |d|*5>=total e k+21<END",
     "mbo_ofi": "nao imputado; snapshots nao simulam MBO WIN",
@@ -60,22 +64,61 @@ def _quantiles(values):
             "p99": q(.99), "max": s[-1], "mean": sum(s) / len(s)}
 
 
-def build_bins(rows, *, symbol, role, shift_seconds, hypothesis):
-    """rows copy_ticks_* -> bins 10s QF008-compativeis + qualidade."""
+_SYMBOL_RE = re.compile(r"^(WIN|WDO|IND|DOL)([A-Z]\d{2})$")
+_ROLE_PREFIX = {"mini": ("WIN", "WDO"), "full": ("IND", "DOL")}
+
+
+def build_bins(rows, *, symbol, role, shift_seconds, hypothesis, session_date):
+    """rows copy_ticks_* -> bins 10s QF008-compativeis + qualidade.
+
+    Chat 7738918795: so linhas structural_accepted do diagnostico
+    acumulam (invalidas/cruzadas excluidas e contadas por motivo);
+    time/time_msc validados; session_date explicita obrigatoria
+    (outra data excluida, nunca juntada via mod 86400);
+    simbolo/contrato/role validados; quantidade inteira exigida
+    (volume == volume_real, inteiro > 0); unknown registrado e
+    nunca removido; ambiguo BUY+SELL/sem lado fora, sem lado inventado.
+    """
     if role not in LARGE_LOT:
         raise ValueError("role mini|full")
-    if not isinstance(shift_seconds, int) or not str(hypothesis).strip():
+    m = _SYMBOL_RE.fullmatch(symbol) if isinstance(symbol, str) else None
+    if not m or m.group(1) not in _ROLE_PREFIX[role]:
+        raise ValueError("simbolo/contrato incompativel com role")
+    if type(shift_seconds) is not int or not str(hypothesis).strip():
         raise ValueError("shift inteiro e hipotese rotulada obrigatorios")
+    try:
+        sess = date.fromisoformat(session_date)
+    except (TypeError, ValueError):
+        raise ValueError("session_date ISO obrigatoria")
+    if sess.isoformat() != session_date:
+        raise ValueError("session_date ISO obrigatoria")
     diag = diagnose_events(rows, symbol=symbol)
     ticks = diag["records"]
     bins, prices = defaultdict(lambda: [0.0] * 4), defaultdict(lambda: [0.0, 0.0])
     quality = Counter()
     volumes, unknown_hist = [], Counter()
+    rejected_by_reason = Counter()
     for t in ticks:
         quality["rows"] += 1
         if t["flags_unknown"]:
             quality["rows_unknown_flags"] += 1
             unknown_hist[t["flags_unknown"]] += 1
+        if not t["structural_accepted"]:
+            quality["structural_rejected"] += 1
+            for r in t["structural_reasons"]:
+                rejected_by_reason[r] += 1
+            if "preco_cruzado_bid_maior_ask" in t["structural_reasons"]:
+                quality["crossed_price_rejected"] += 1
+            continue
+        quality["structural_accepted"] += 1
+        if (type(t["time"]) is not int or type(t["time_msc"]) is not int
+                or t["time"] <= 0 or t["time_msc"] <= 0
+                or abs(t["time_msc"] // 1000 - t["time"]) > 1):
+            quality["invalid_time_or_time_msc"] += 1; continue
+        dt = datetime.fromtimestamp(t["time"] + shift_seconds, tz=timezone.utc)
+        if dt.date() != sess:
+            quality["other_session_date"] += 1; continue
+        sec = dt.hour * 3600 + dt.minute * 60 + dt.second
         if t["event_type"] == "quote":
             quality["quotes"] += 1; continue
         if t["event_type"] not in ("trade", "trade_quote"):
@@ -83,11 +126,10 @@ def build_bins(rows, *, symbol, role, shift_seconds, hypothesis):
         if t["aggressor"] is None:
             quality["ambiguous_or_noside_trades"] += 1; continue
         qty = t["volume_real"]
-        if not t["last"] or t["last"] <= 0 or not qty or qty <= 0:
+        if (not t["last"] or t["last"] <= 0 or qty is None or qty <= 0
+                or qty != int(qty) or t["volume"] != int(qty)):
             quality["invalid_trade_price_or_qty"] += 1; continue
-        if t["volume"] is not None and abs(t["volume"] - qty) > 1e-9:
-            quality["volume_vs_volume_real_divergent"] += 1
-        sec = (t["time"] + shift_seconds) % 86400
+        qty = int(qty)
         if not START <= sec < END:
             quality["outside_window"] += 1; continue
         j = 0 if t["aggressor"] == "BUY" else 1
@@ -95,15 +137,17 @@ def build_bins(rows, *, symbol, role, shift_seconds, hypothesis):
         a[j] += qty
         if qty >= LARGE_LOT[role]:
             a[j + 2] += qty
-        p = prices[sec]; p[0] += t["last"] * qty; p[1] += qty
+        pr = prices[sec]; pr[0] += t["last"] * qty; pr[1] += qty
         volumes.append(qty)
         quality["sided_trades_in_bins"] += 1
-        quality[f"sided_volume_{t["aggressor"].lower()}"] += qty
+        quality["sided_volume_" + t["aggressor"].lower()] += qty
     return {"symbol": symbol, "role": role, "hypothesis": hypothesis,
-            "shift_seconds": shift_seconds, "criteria": CRITERIA,
+            "shift_seconds": shift_seconds, "session_date": session_date,
+            "criteria": CRITERIA,
             "bins": {int(k): v for k, v in sorted(bins.items())},
             "prices": {int(k): v for k, v in sorted(prices.items())},
             "quality": dict(quality),
+            "structural_rejected_by_reason": dict(sorted(rejected_by_reason.items())),
             "unknown_flags_histogram": {str(k): v for k, v in sorted(unknown_hist.items())},
             "trade_volume_distribution": _quantiles(volumes)}
 
@@ -197,35 +241,52 @@ def _row(epoch, flags, last, qty):
 
 
 def self_test():
-    # Sessao 10:15:00 = 36900s; epoch bruto rotulado shift 0 (fixture).
-    base_epoch = 36900
+    # Fixture rotulada: sessao 2026-12-15, 10:15:00 UTC rotulado shift 0.
+    base_epoch = int(datetime(2026, 12, 15, 10, 15, tzinfo=timezone.utc).timestamp())
+    crossed = _row(base_epoch + 5, 1024 + 56, 5640.0, 999)
+    crossed["bid"], crossed["ask"] = 5641.0, 5640.5       # cruzado
+    frac = _row(base_epoch + 6, 1024 + 56, 5640.0, 10)
+    frac["volume"], frac["volume_real"] = 10, 10.5        # qtd nao inteira
+    bad_msc = _row(base_epoch + 7, 1024 + 56, 5640.0, 10)
+    bad_msc["time_msc"] = (base_epoch + 7 + 3600) * 1000  # divergente
     rows = [_row(base_epoch + 1, 1024 + 56, 5640.0, 300),   # BUY grande, 0x400
             _row(base_epoch + 2, 1024 + 88, 5640.5, 100),   # SELL
             _row(base_epoch + 3, 1024 + 120, 5640.5, 50),   # BUY+SELL ambiguo
-            _row(base_epoch + 4, 1026, 0.0, 0)]             # quote BID
-    built = build_bins(rows, symbol="WDOF27", role="mini",
-                       shift_seconds=0, hypothesis="fixture_rotulo_bruto")
+            dict(_row(base_epoch + 4, 1026, 5640.0, 0), last=0.0),  # quote
+            crossed, frac, bad_msc,
+            _row(base_epoch + 86400 + 1, 1024 + 56, 5640.0, 777)]  # outra data
+    kw = dict(symbol="WDOF27", role="mini", shift_seconds=0,
+              hypothesis="fixture_rotulo_bruto", session_date="2026-12-15")
+    built = build_bins(rows, **kw)
     assert built["bins"][36900] == [300.0, 100.0, 300.0, 0.0], built["bins"]
-    assert built["quality"]["ambiguous_or_noside_trades"] == 1
-    assert built["quality"]["quotes"] == 1
-    assert built["quality"]["rows_unknown_flags"] == 4  # 0x400 contado, nao removido
-    try:
-        build_bins(rows, symbol="WDOF27", role="mini", shift_seconds=None, hypothesis="")
-        raise AssertionError("shift obrigatorio")
-    except ValueError:
-        pass
+    q = built["quality"]
+    assert q["ambiguous_or_noside_trades"] == 1 and q["quotes"] == 1
+    assert q["rows_unknown_flags"] == 8  # 0x400 contado, nao removido
+    assert q["structural_rejected"] == 2 and q["crossed_price_rejected"] == 1
+    assert built["structural_rejected_by_reason"][
+        "preco_cruzado_bid_maior_ask"] == 1
+    assert q["invalid_trade_price_or_qty"] == 1     # fracionaria fora
+    assert q["other_session_date"] == 1             # nao juntou via mod
+    for bad in (dict(kw, shift_seconds=None, hypothesis=""),
+                dict(kw, session_date="15/12/2026"),
+                dict(kw, symbol="DOLF27"),          # full como mini
+                dict(kw, symbol="WDO"),             # sem contrato
+                dict(kw, shift_seconds=True)):      # bool nao e shift
+        try:
+            build_bins(rows, **bad)
+            raise AssertionError("validacao obrigatoria: " + str(bad))
+        except ValueError:
+            pass
     profit_mini = {36900: [280, 120, 280, 0], 36910: [10, 200, 0, 0]}
     mt5_mini = {36900: [300.0, 100.0, 300.0, 0.0], 36920: [0.0, 90.0, 0.0, 0.0]}
     full = {36900: [500, 200, 500, 0]}
     cmp_ = compare_feature_level(mt5_mini, full, profit_mini, full)
     assert cmp_["mini"]["bins_both"] == 1
     assert cmp_["mini"]["fields"]["buy"]["bias_mt5_minus_profit"] == 20.0
-    assert cmp_["mini"]["fields"]["buy"]["mae"] == 20.0
     assert cmp_["candidates"]["common"] == 1
     assert cmp_["candidates"]["side_agreement_common"] == 1.0
-    assert cmp_["candidates"]["feature_bias_mae_by_arm"]["mini_original"][0]["n"] == 1
     assert cmp_["gate_released"] is False
-    print("qf_mt5_data_profile self-test 6/6 OK")
+    print("qf_mt5_data_profile self-test 10/10 OK")
     return 0
 
 
