@@ -30,7 +30,7 @@ import sys
 
 from qf_mt5_calibration_shadow import _predict, load_pinned_model
 
-VERSION = "qf-mt5-mql5-exporter-v1"
+VERSION = "qf-mt5-mql5-exporter-v2"
 DEFAULT_TOLERANCE = 1e-12
 FROZEN_CUTS = (0.60, 0.65, 0.70, 0.75)
 GENERATED_TICK_MARKERS = (
@@ -183,9 +183,34 @@ def export_mqh(manifest, model_name):
             "node_count": len(node_rows)}
 
 
+def _validate_probs(probs, label):
+    if not isinstance(probs, (list, tuple)) or not probs:
+        raise ValueError("lote_vazio_" + label)
+    for p in probs:
+        if isinstance(p, bool) or not isinstance(p, (int, float)) \
+                or not math.isfinite(p) or not 0.0 <= p <= 1.0:
+            raise ValueError("probabilidade_invalida_" + label)
+    return [float(p) for p in probs]
+
+
+def _validate_vectors(vectors):
+    if not isinstance(vectors, (list, tuple)) or not vectors:
+        raise ValueError("lote_vazio_vetores")
+    for v in vectors:
+        if not isinstance(v, (list, tuple)) or not v:
+            raise ValueError("vetor_vazio")
+        for x in v:
+            if isinstance(x, bool) or not isinstance(x, (int, float)) \
+                    or not math.isfinite(x):
+                raise ValueError("vetor_nao_finito")
+    return [list(v) for v in vectors]
+
+
 def parity_expected(manifest, vectors):
     """Probabilidades esperadas pelo loader Python original."""
-    return [_predict(manifest, list(v)) for v in vectors]
+    vectors = _validate_vectors(vectors)
+    return _validate_probs(
+        [_predict(manifest, list(v)) for v in vectors], "esperadas")
 
 
 def _decisions(schema, probs):
@@ -199,24 +224,73 @@ def _decisions(schema, probs):
     return out
 
 
+def _decision_label(schema, p, cut, side=None):
+    """Decisao/lado de UM vetor (nunca total agregado)."""
+    if schema == "qf-mt5-observable-rf-v1":
+        if p >= cut:
+            return "long"
+        if p <= 1.0 - cut:
+            return "short"
+        return "none"
+    # QF008: p = acerto do lado candidato; so p>=corte aceita,
+    # direcao = lado candidato (p baixo NAO e entrada contraria)
+    if p < cut:
+        return "abstain"
+    norm = {1: "buy", -1: "sell", "buy": "buy", "sell": "sell",
+            "compra": "buy", "venda": "sell"}.get(side)
+    return "accept_" + norm if norm else "accept_unknown_side"
+
+
 def compare_parity(manifest, vectors, mql5_probs,
-                   tolerance=DEFAULT_TOLERANCE):
-    """Compara p/decisoes MQL5 x Python com tolerancia explicita."""
-    if tolerance <= 0:
-        raise ValueError("tolerancia_deve_ser_positiva")
+                   tolerance=DEFAULT_TOLERANCE, candidate_sides=None):
+    """Compara p/decisoes MQL5 x Python com tolerancia explicita.
+
+    Decisoes comparadas POR VETOR e lado (totais iguais com
+    divergencias opostas NAO passam). Lote vazio, tolerancia nao
+    finita e p nao finito/fora de [0,1] sao recusados antes de
+    qualquer diferenca.
+    """
+    if isinstance(tolerance, bool) \
+            or not isinstance(tolerance, (int, float)) \
+            or not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("tolerancia_invalida")
+    vectors = _validate_vectors(vectors)
+    mql5_probs = _validate_probs(mql5_probs, "mql5")
     expected = parity_expected(manifest, vectors)
     if len(mql5_probs) != len(expected):
         raise ValueError("quantidade_vetores_divergente")
+    if candidate_sides is not None \
+            and len(candidate_sides) != len(expected):
+        raise ValueError("quantidade_lados_divergente")
+    sides = list(candidate_sides) if candidate_sides is not None \
+        else [None] * len(expected)
     diffs = [abs(a - b) for a, b in zip(expected, mql5_probs)]
-    max_diff = max(diffs) if diffs else 0.0
+    max_diff = max(diffs)
     dec_py = _decisions(manifest["schema"], expected)
-    dec_mq = _decisions(manifest["schema"], list(mql5_probs))
+    dec_mq = _decisions(manifest["schema"], mql5_probs)
+    per_cut = {}
+    decisions_equal = True
+    for cut in FROZEN_CUTS:
+        mism = []
+        for i, (a, b) in enumerate(zip(expected, mql5_probs)):
+            la = _decision_label(manifest["schema"], a, cut, sides[i])
+            lb = _decision_label(manifest["schema"], b, cut, sides[i])
+            if la != lb:
+                mism.append({"index": i, "python": la, "mql5": lb,
+                             "side": sides[i]})
+        per_cut["%.2f" % cut] = {
+            "mismatch_count": len(mism), "mismatches": mism}
+        if mism:
+            decisions_equal = False
     return {"vectors": len(expected), "tolerance": tolerance,
             "max_abs_diff": max_diff,
             "within_tolerance": max_diff <= tolerance,
             "divergent_vectors": sum(1 for d in diffs if d > tolerance),
+            "divergent_indices": [i for i, d in enumerate(diffs)
+                                  if d > tolerance],
             "decisions_python": dec_py, "decisions_mql5": dec_mq,
-            "decisions_equal": dec_py == dec_mq,
+            "decisions_per_vector": per_cut,
+            "decisions_equal": decisions_equal,
             "manifest_sha256": manifest["manifest_sha256"],
             "schema": manifest["schema"]}
 
@@ -225,12 +299,21 @@ def check_tester_diary(text):
     """Rejeita janela do Testador com substituicao de ticks reais."""
     low = (text or "").lower()
     hits = [m for m in GENERATED_TICK_MARKERS if m in low]
-    return {"verdict": "rejected_generated_ticks" if hits else "no_marker",
-            "markers_found": hits,
-            "usable_for_flow_fills_profitability": not hits,
-            "note": ("ticks gerados nao validam tape/fills/rentabilidade"
-                     if hits else
-                     "sem marcador; cobertura ainda exige verificacao")}
+    if hits:
+        return {"verdict": "rejected_generated_ticks",
+                "markers_found": hits,
+                "usable_for_flow_fills_profitability": False,
+                "coverage_verified": False,
+                "note": "ticks gerados nao validam tape/fills/"
+                        "rentabilidade"}
+    # Ausencia de marcador (inclusive diario vazio) NAO autoriza
+    # fluxo/fills/P&L: inconclusivo ate cobertura verificada.
+    return {"verdict": "inconclusive_no_marker",
+            "markers_found": [],
+            "usable_for_flow_fills_profitability": False,
+            "coverage_verified": False,
+            "note": "sem marcador nao prova cobertura; verificar "
+                    "cobertura/historico antes de usar"}
 
 
 def _fixture(schema, arm=None):
@@ -295,7 +378,48 @@ def self_test():
           and not diary["usable_for_flow_fills_profitability"],
           "ticks_gerados_rejeitados")
     clean = check_tester_diary("Cada tick e baseado em um tick real")
-    check(clean["verdict"] == "no_marker", "diario_limpo_sem_marcador")
+    check(clean["verdict"] == "inconclusive_no_marker"
+          and not clean["usable_for_flow_fills_profitability"],
+          "diario_sem_marcador_inconclusivo")
+    empty_diary = check_tester_diary("")
+    check(empty_diary["verdict"] == "inconclusive_no_marker"
+          and not empty_diary["usable_for_flow_fills_profitability"],
+          "diario_vazio_inconclusivo")
+    # decisoes por vetor: totais iguais, divergencias opostas
+    swap = compare_parity(obs, vecs[:2], [expected[1], expected[0]])
+    check(swap["decisions_python"] == swap["decisions_mql5"]
+          and not swap["decisions_equal"]
+          and swap["decisions_per_vector"]["0.60"]["mismatch_count"] == 2,
+          "decisoes_por_vetor_nao_totais")
+    bits_vecs = [[0.0] * 27, [0.0] * 27]
+    bits_exp = parity_expected(bits, bits_vecs)
+    sided = compare_parity(bits, bits_vecs, list(bits_exp),
+                           candidate_sides=["buy", "sell"])
+    check(sided["decisions_equal"], "qf008_lado_por_vetor_ok")
+    for bad_call, label in (
+            (lambda: compare_parity(obs, [], []), "lote_vazio_recusado"),
+            (lambda: compare_parity(obs, vecs, []),
+             "lote_mql5_vazio_recusado"),
+            (lambda: compare_parity(obs, vecs, list(expected),
+                                    tolerance=float("nan")),
+             "tolerancia_nan_recusada"),
+            (lambda: compare_parity(obs, vecs, list(expected),
+                                    tolerance=float("inf")),
+             "tolerancia_inf_recusada"),
+            (lambda: compare_parity(
+                obs, vecs, [float("nan")] + expected[1:]),
+             "p_nan_recusada"),
+            (lambda: compare_parity(
+                obs, vecs, [1.5] + expected[1:]),
+             "p_fora_intervalo_recusada"),
+            (lambda: compare_parity(
+                obs, vecs, [-0.1] + expected[1:]),
+             "p_negativa_recusada")):
+        try:
+            bad_call()
+            check(False, label)
+        except ValueError:
+            check(True, label)
     # float32: valor logo acima do threshold em float64 que arredonda
     # para o threshold em float32 segue o ramo <= (loader original)
     v = struct.unpack("f", struct.pack("f", 0.5))[0]
@@ -318,6 +442,8 @@ def main(argv=None):
     ap.add_argument("--parity-out")
     ap.add_argument("--mql5-probs-json",
                     help="lista JSON de p vindos do MQL5 p/ comparar")
+    ap.add_argument("--sides-json",
+                    help="lista JSON de lados candidatos por vetor")
     ap.add_argument("--tolerance", type=float,
                     default=DEFAULT_TOLERANCE)
     ap.add_argument("--check-diary",
@@ -332,7 +458,7 @@ def main(argv=None):
                   errors="replace") as fh:
             verdict = check_tester_diary(fh.read())
         print(json.dumps(verdict, ensure_ascii=False, indent=2))
-        return 2 if verdict["verdict"] != "no_marker" else 0
+        return 0 if verdict["usable_for_flow_fills_profitability"] else 2
     if not args.model_json or not args.pin:
         ap.error("--model-json e --pin obrigatorios")
     with open(args.model_json, encoding="utf-8") as fh:
@@ -357,9 +483,13 @@ def main(argv=None):
                   "classes": [0, 1]}
         if args.mql5_probs_json:
             with open(args.mql5_probs_json, encoding="utf-8") as fh:
+                sides = None
+                if args.sides_json:
+                    with open(args.sides_json, encoding="utf-8") as sf:
+                        sides = json.load(sf)
                 parity["comparison"] = compare_parity(
                     manifest, vectors, json.load(fh),
-                    tolerance=args.tolerance)
+                    tolerance=args.tolerance, candidate_sides=sides)
         if args.parity_out:
             with open(args.parity_out, "w", encoding="utf-8") as fh:
                 json.dump(parity, fh, ensure_ascii=False)
