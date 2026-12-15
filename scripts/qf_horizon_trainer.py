@@ -41,12 +41,25 @@ evento/label incorporado ao cache cumulativo, checkpoint
 last_refit_seq atomico so apos sucesso, estimador real persistido
 com pin de bytes e predict identico apos recarregar; previsoes
 tardias/precoces registradas e rotuladas inelegiveis (elegivel:
-fechamento causal k+10 <= t <= k+11)."""
+fechamento causal k+10 <= t <= k+11).
+
+v4 (Chat 7752930826): merge indexado por contrato/sessao/k (sem
+colisao de vencimentos), contrato do cache inequivoco via evento
+ou manifesto, conflitos lado/outcome/features contados e fora do
+fit, gatilho conta so exemplos realmente incorporados (duplicata
+do cache nao conta), checkpoint com pin proprio + verificacao do
+prefixo do journal e do pin do cache, escrita atomica compativel
+com Windows (fsync de diretorio best-effort, falha apos replace
+nao torna o ciclo ambiguo). Dataset MT5 proprio
+(qf_mt5_event_cache_v1, observavel 21 + 4 bracos) separado do
+Profit; adaptador do journal shadow em qf_mt5_journal_adapter.py."""
 import argparse, hashlib, json, math, os, pickle, random, sys, tempfile
 from datetime import date
 
-VERSION = "qf-horizon-trainer-v3"
+VERSION = "qf-horizon-trainer-v4"
 CACHE_SCHEMA = "qf008_profit_event_cache_v1"
+MT5_CACHE_SCHEMA = "qf_mt5_event_cache_v1"
+CACHE_SCHEMAS = {CACHE_SCHEMA: "Profit", MT5_CACHE_SCHEMA: "MT5"}
 SEEN = {"2026-12-14", "2026-12-15"}
 SEEN_MANIFEST = {
     "2026-12-01": "selection", "2026-12-02": "selection",
@@ -57,7 +70,8 @@ SEEN_MANIFEST = {
 HORIZONS = (10, 30, 60, 120, 300)
 ARMS = ("mini_original", "paired_original", "mini_extended",
         "paired_extended")
-ARM_DIMS = {"mini_original": 4, "paired_original": 7,
+MT5_ARMS = ("observable",) + ARMS
+ARM_DIMS = {"observable": 21, "mini_original": 4, "paired_original": 7,
             "mini_extended": 14, "paired_extended": 27}
 CUTS = (0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
 REG_THRESHOLDS_BRL = (0.0, 2.5, 5.0, 10.0)  # retorno liquido previsto >
@@ -83,64 +97,171 @@ def _finite(x):
 
 
 # ------------------------------------------------------------- cache
-def load_cache(path, expected_sha256=None):
+def _event_contract(ev, contract=None, contracts_by_session=None):
+    """Contrato inequivoco do evento: campo do evento, manifesto
+    por sessao ou contrato unico declarado; senao None (ambiguo)."""
+    if ev.get("contract"):
+        return ev["contract"]
+    if contracts_by_session and contracts_by_session.get(
+            ev.get("session_date")):
+        return contracts_by_session[ev["session_date"]]
+    return contract
+
+
+def load_cache(path, expected_sha256=None, manifest_path=None,
+               contract=None, contracts_by_session=None,
+               schema=CACHE_SCHEMA):
+    """Cache Profit (qf008) ou MT5 proprio (qf_mt5_event_cache_v1).
+
+    Contrato inequivoco (Chat 7752930826): por evento, por manifesto
+    (contract/contract_by_session + sha256 do cache conferido) ou
+    declarado; cache sem contrato resolvivel carrega para fit
+    estatico, mas merge de experiencias e recusado/contado.
+    """
+    if schema not in CACHE_SCHEMAS:
+        raise ValueError("cache_schema_nao_suportado:" + str(schema))
     raw = open(path, "rb").read()
     digest = _sha_bytes(raw)
     if expected_sha256 and digest != expected_sha256:
         raise ValueError("cache_pin_divergente")
+    manifest = None
+    if manifest_path:
+        manifest = json.load(open(manifest_path))
+        if manifest.get("schema") not in (schema, None):
+            raise ValueError("cache_manifesto_schema_divergente")
+        if manifest.get("cache_sha256") not in (None, digest):
+            raise ValueError("cache_manifesto_pin_divergente")
+        contract = contract or manifest.get("contract")
+        contracts_by_session = contracts_by_session or \
+            manifest.get("contract_by_session")
     events = []
     for i, line in enumerate(raw.decode().splitlines()):
         if not line.strip():
             continue
         ev = json.loads(line)
-        for f in ("asset", "session_date", "k", "candidate_side",
-                  "features", "outcomes"):
+        for f in ("asset", "session_date", "k", "features", "outcomes"):
             if f not in ev:
                 raise ValueError(f"cache_campo_ausente:{f}:linha{i}")
         if ev["session_date"] in SEEN:
             raise ValueError(f"sessao_vista_no_cache:{ev['session_date']}")
-        if ev["candidate_side"] not in (1, -1):
-            raise ValueError("candidate_side_invalido")
-        for arm, dim in ARM_DIMS.items():
-            v = ev["features"].get(arm)
-            if not isinstance(v, list) or len(v) != dim \
-                    or not all(_finite(x) for x in v):
-                raise ValueError(f"features_invalidas:{arm}:linha{i}")
+        if schema == CACHE_SCHEMA:
+            if ev.get("candidate_side") not in (1, -1):
+                raise ValueError("candidate_side_invalido")
+            for arm in ARMS:
+                v = ev["features"].get(arm)
+                if not isinstance(v, list) or len(v) != ARM_DIMS[arm] \
+                        or not all(_finite(x) for x in v):
+                    raise ValueError(f"features_invalidas:{arm}:linha{i}")
+        else:  # MT5: bracos parciais, contrato obrigatorio por evento
+            if ev.get("candidate_side") not in (1, -1, None):
+                raise ValueError("candidate_side_invalido")
+            if not ev.get("contract"):
+                raise ValueError(f"cache_mt5_sem_contrato:linha{i}")
+            if ev.get("source") not in (None, "MT5"):
+                raise ValueError("cache_mt5_fonte_divergente")
+            present = [a for a in MT5_ARMS if a in ev["features"]]
+            if not present:
+                raise ValueError(f"cache_mt5_sem_braco:linha{i}")
+            for arm in present:
+                v = ev["features"][arm]
+                if not isinstance(v, list) or len(v) != ARM_DIMS[arm] \
+                        or not all(_finite(x) for x in v):
+                    raise ValueError(f"features_invalidas:{arm}:linha{i}")
+        for h, oc in ev["outcomes"].items():
+            for f in ("entry_vwap", "exit_vwap",
+                      "obs_entry_vwap", "obs_exit_vwap"):
+                if f in oc and not (_finite(oc[f]) and oc[f] > 0):
+                    raise ValueError(f"outcome_precos_invalidos:linha{i}")
+        ev_contract = _event_contract(ev, contract,
+                                      contracts_by_session)
+        if ev_contract:
+            ev["contract"] = ev_contract
         events.append(ev)
     if not events:
         raise ValueError("cache_vazio")
     assets = {e["asset"] for e in events}
     if len(assets) != 1:
         raise ValueError("cache_mistura_ativos_separar_WIN_WDO")
+    asset = assets.pop()
+    if manifest and manifest.get("asset") not in (None, asset):
+        raise ValueError("cache_manifesto_asset_divergente")
     sessions = sorted({e["session_date"] for e in events})
+    contract_by_session = {}
+    for e in events:
+        c = e.get("contract")
+        if c:
+            if contract_by_session.get(e["session_date"], c) != c:
+                contract_by_session[e["session_date"]] = None
+            else:
+                contract_by_session[e["session_date"]] = c
     coverage = {str(h): sum(1 for e in events
                              if str(h) in e["outcomes"])
                 for h in HORIZONS}
-    return {"events": events, "sha256": digest, "asset": assets.pop(),
+    return {"events": events, "sha256": digest, "asset": asset,
             "sessions": sessions, "coverage": coverage,
-            "schema": CACHE_SCHEMA}
+            "schema": schema, "source": CACHE_SCHEMAS[schema],
+            "contract": contract,
+            "contract_by_session": contract_by_session,
+            "contracts": sorted({e["contract"] for e in events
+                                 if e.get("contract")}),
+            "contract_unambiguous": all(
+                e.get("contract") for e in events),
+            "manifest": manifest}
 
 
-def net_markout(ev, h, slip_ticks=MAIN_SLIP):
+def _outcome_prices(ev, h, arm=None):
+    """Precos do alvo: observavel usa VWAP de todos os negocios
+    (obs_*), bracos QF008 usam VWAP com lado (entry/exit)."""
     oc = ev["outcomes"].get(str(h))
     if oc is None:
         return None
-    if not (_finite(oc.get("entry_vwap")) and _finite(oc.get("exit_vwap"))
-            and oc["entry_vwap"] > 0 and oc["exit_vwap"] > 0):
-        raise ValueError("outcome_precos_invalidos")
-    if ev["candidate_side"] not in (1, -1):
+    if arm == "observable":
+        entry = oc.get("obs_entry_vwap", oc.get("entry_vwap"))
+        exit_ = oc.get("obs_exit_vwap", oc.get("exit_vwap"))
+    else:
+        entry, exit_ = oc.get("entry_vwap"), oc.get("exit_vwap")
+    if not (_finite(entry) and _finite(exit_)
+            and entry > 0 and exit_ > 0):
+        return None
+    return entry, exit_
+
+
+def net_markout(ev, h, slip_ticks=MAIN_SLIP, arm=None, direction=None):
+    """Markout liquido (nao fill). QF008: direcao = lado candidato.
+    Observavel: direction +1 long / -1 short explicita."""
+    prices = _outcome_prices(ev, h, arm)
+    if prices is None:
+        return None
+    if direction is None:
+        direction = 1 if arm == "observable" else ev.get("candidate_side")
+    if direction not in (1, -1):
         raise ValueError("candidate_side_invalido")
     e = ECON[ev["asset"]]
-    return ev["candidate_side"] * (oc["exit_vwap"] - oc["entry_vwap"]) \
-        * e["point"] - e["fee"] - slip_ticks * e["tick"]
+    return direction * (prices[1] - prices[0]) * e["point"] \
+        - e["fee"] - slip_ticks * e["tick"]
 
 
-def outcome_y(ev, h):
+def signed_move_brl(ev, h, arm=None):
+    prices = _outcome_prices(ev, h, arm)
+    if prices is None:
+        return None
+    return (prices[1] - prices[0]) * ECON[ev["asset"]]["point"]
+
+
+def outcome_y(ev, h, arm=None):
+    """QF008: lado candidato correto. Observavel: preco subiu.
+    Empate = 0 explicito nos dois alvos."""
+    prices = _outcome_prices(ev, h, arm)
+    if prices is None:
+        return None
     oc = ev["outcomes"][str(h)]
-    if "y" in oc:
+    if arm != "observable" and "y" in oc:
         return int(oc["y"])
-    move = ev["candidate_side"] * (oc["exit_vwap"] - oc["entry_vwap"])
-    return int(move > 0)  # empate = 0, explicito
+    if arm == "observable":
+        return int(prices[1] > prices[0])
+    if ev.get("candidate_side") not in (1, -1):
+        return None
+    return int(ev["candidate_side"] * (prices[1] - prices[0]) > 0)
 
 
 # ------------------------------------------------------------- splits
@@ -256,7 +377,9 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
         v = e.get("features", {}).get(arm)
         return isinstance(v, list) and len(v) == ARM_DIMS[arm] \
             and all(_finite(x) for x in v) \
-            and str(h) in e.get("outcomes", {})
+            and _outcome_prices(e, h, arm) is not None \
+            and (arm == "observable"
+                 or e.get("candidate_side") in (1, -1))
 
     for arm in arms:
         for h in horizons:
@@ -276,9 +399,13 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                     val_keys |= {(e["session_date"], e["k"],
                                   e.get("contract", "")) for e in va}
                     if task == "classification":
-                        ytr = [outcome_y(e, h) for e in tr]
+                        ytr = [outcome_y(e, h, arm) for e in tr]
+                    elif arm == "observable":
+                        # regressao observavel: movimento assinado
+                        # bruto (direcao escolhida pelo sinal)
+                        ytr = [signed_move_brl(e, h, arm) for e in tr]
                     else:
-                        ytr = [net_markout(e, h) for e in tr]
+                        ytr = [net_markout(e, h, arm=arm) for e in tr]
                     base = sum(ytr) / len(ytr)
                     Xtr = [e["features"][arm] for e in tr]
                     Xva = [e["features"][arm] for e in va]
@@ -287,15 +414,42 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                         scores = _predict(model, task, Xva)
                         for e, sc in zip(va, scores):
                             oos.append((name, e["session_date"], e["k"],
-                                        sc, outcome_y(e, h),
-                                        net_markout(e, h),
-                                        net_markout(e, h, 0),
-                                        net_markout(e, h, 1)))
+                                        sc, outcome_y(e, h, arm),
+                                        net_markout(e, h, arm=arm,
+                                                    direction=1)
+                                        if arm == "observable" else
+                                        net_markout(e, h, arm=arm),
+                                        net_markout(e, h, 0, arm=arm,
+                                                    direction=1)
+                                        if arm == "observable" else
+                                        net_markout(e, h, 0, arm=arm),
+                                        net_markout(e, h, 1, arm=arm,
+                                                    direction=1)
+                                        if arm == "observable" else
+                                        net_markout(e, h, 1, arm=arm),
+                                        net_markout(e, h, arm=arm,
+                                                    direction=-1)
+                                        if arm == "observable" else None,
+                                        net_markout(e, h, 0, arm=arm,
+                                                    direction=-1)
+                                        if arm == "observable" else None,
+                                        net_markout(e, h, 1, arm=arm,
+                                                    direction=-1)
+                                        if arm == "observable" else None))
                     for e in va:
                         baseline_scores.append(
                             (e["session_date"], e["k"], base,
-                             outcome_y(e, h), net_markout(e, h),
-                             net_markout(e, h, 0), net_markout(e, h, 1)))
+                             outcome_y(e, h, arm),
+                             net_markout(e, h, arm=arm, direction=1)
+                             if arm == "observable" else
+                             net_markout(e, h, arm=arm),
+                             net_markout(e, h, 0, arm=arm, direction=1)
+                             if arm == "observable" else
+                             net_markout(e, h, 0, arm=arm),
+                             net_markout(e, h, 1, arm=arm, direction=1)
+                             if arm == "observable" else
+                             net_markout(e, h, 1, arm=arm),
+                             None, None, None))
                 thresholds = CUTS if task == "classification" \
                     else REG_THRESHOLDS_BRL
                 for name in sorted({r[0] for r in oos}):
@@ -319,8 +473,16 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                         entry["brier_baseline_constant"] = bb
                         entry["brier_skill"] = 1 - brier / bb if bb else None
                     if task == "regression" and rows:
-                        mae = sum(abs(r[2] - r[4]) for r in rows) / len(rows)
-                        mb = sum(abs(r[2] - r[4])
+                        # alvo: liquido candidato (QF008) ou movimento
+                        # assinado bruto (observavel = net_long+taxas)
+                        def _target(r):
+                            if arm != "observable":
+                                return r[4]
+                            e = ECON[asset]
+                            return r[4] + e["fee"] + MAIN_SLIP * e["tick"]
+                        mae = sum(abs(r[2] - _target(r))
+                                  for r in rows) / len(rows)
+                        mb = sum(abs(r[2] - _target(r))
                                  for r in baseline_scores) \
                             / max(1, len(baseline_scores))
                         entry["mae_net_brl"] = mae
@@ -328,11 +490,23 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                         entry["mae_skill"] = 1 - mae / mb if mb else None
                     for t in thresholds:
                         combos += 1
-                        sel = [(r[0], r[1], r[2], r[4], r[5], r[6])
-                               for r in rows if r[2] >= t] \
-                            if task == "classification" else \
-                            [(r[0], r[1], r[2], r[4], r[5], r[6])
-                             for r in rows if r[2] > t]
+                        if arm == "observable" \
+                                and task == "classification":
+                            sel = [(r[0], r[1], r[2], r[4], r[5], r[6])
+                                   for r in rows if r[2] >= t] + \
+                                  [(r[0], r[1], r[2], r[7], r[8], r[9])
+                                   for r in rows if r[2] <= 1 - t]
+                        elif arm == "observable":
+                            sel = [(r[0], r[1], r[2], r[4], r[5], r[6])
+                                   for r in rows if r[2] > t] + \
+                                  [(r[0], r[1], r[2], r[7], r[8], r[9])
+                                   for r in rows if r[2] < -t]
+                        elif task == "classification":
+                            sel = [(r[0], r[1], r[2], r[4], r[5], r[6])
+                                   for r in rows if r[2] >= t]
+                        else:
+                            sel = [(r[0], r[1], r[2], r[4], r[5], r[6])
+                                   for r in rows if r[2] > t]
                         entry["selections"][str(t)] = \
                             _evaluate_selection(sel, h, asset)
                     entry["baseline_all_candidates"] = \
@@ -364,8 +538,9 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
     if best is not None:
         arm, h, task = best["arm"], best["horizon_s"], best["task"]
         rows = [e for e in events if usable(e, arm, h)]
-        y = [outcome_y(e, h) if task == "classification"
-             else net_markout(e, h) for e in rows]
+        y = [outcome_y(e, h, arm) if task == "classification"
+             else signed_move_brl(e, h, arm) if arm == "observable"
+             else net_markout(e, h, arm=arm) for e in rows]
         estimator = factory(task)[best["model"]]
         estimator.fit([e["features"][arm] for e in rows], y)
         fits_executed += 1
@@ -653,10 +828,12 @@ def build_training_examples(journal, cache_asset, cache_source="Profit"):
             reject("asset_incompatible_separated"); continue
         if arm not in ARM_DIMS:
             reject("arm_or_schema_incompatible"); continue
-        if r.get("feature_schema") not in (arm, CACHE_SCHEMA,
-                                           "qf008_features"):
+        ok_schemas = (arm, CACHE_SCHEMA, "qf008_features",
+                      "qf008-rf-classifier-v1") if arm != "observable" \
+            else (arm, "qf-mt5-observable-rf-v1", MT5_CACHE_SCHEMA)
+        if r.get("feature_schema") not in ok_schemas:
             reject("schema_incompatible"); continue
-        if r["candidate_side"] not in (1, -1):
+        if arm != "observable" and r["candidate_side"] not in (1, -1):
             reject("candidate_side_not_candidate"); continue
         v = r.get("features")
         if not isinstance(v, list) or len(v) != ARM_DIMS[arm] \
@@ -668,8 +845,8 @@ def build_training_examples(journal, cache_asset, cache_source="Profit"):
         ekey = "|".join(str(x) for x in (
             r["source"], r["asset"], r["contract"], r["session_date"],
             r["k"], arm, r["horizon_s"]))
-        sig = (r["candidate_side"], tuple(v), r["entry_vwap"],
-               r["exit_vwap"])
+        sig = (None if arm == "observable" else r["candidate_side"],
+               tuple(v), r["entry_vwap"], r["exit_vwap"])
         by_event.setdefault(ekey, {"group": gkey, "row": r, "arm": arm,
                                    "sigs": set(), "seqs": [],
                                    "prediction_ids": []})
@@ -686,15 +863,26 @@ def build_training_examples(journal, cache_asset, cache_source="Profit"):
         r, arm, h = item["row"], item["arm"], item["row"]["horizon_s"]
         duplicates_collapsed += len(item["seqs"]) - 1
         groups[item["group"]]["examples"] += 1
-        move = r["candidate_side"] * (r["exit_vwap"] - r["entry_vwap"])
+        if arm == "observable":
+            # alvo observavel: preco subiu; candidate_side canonico
+            # +1 nao e lado candidato QF008 (kind distingue no merge)
+            oc = {"y": int(r["exit_vwap"] > r["entry_vwap"]),
+                  "obs_entry_vwap": r["entry_vwap"],
+                  "obs_exit_vwap": r["exit_vwap"]}
+            cand_side, cand_kind = 1, "observable_canonical"
+        else:
+            move = r["candidate_side"] * (r["exit_vwap"]
+                                          - r["entry_vwap"])
+            oc = {"y": int(move > 0), "entry_vwap": r["entry_vwap"],
+                  "exit_vwap": r["exit_vwap"]}
+            cand_side, cand_kind = r["candidate_side"], "candidate"
         examples.append({
             "asset": r["asset"], "session_date": r["session_date"],
             "k": r["k"], "contract": r["contract"],
-            "source": r["source"], "candidate_side": r["candidate_side"],
+            "source": r["source"], "candidate_side": cand_side,
+            "candidate_side_kind": cand_kind,
             "features": {arm: list(r["features"])},
-            "outcomes": {str(h): {"y": int(move > 0),
-                                  "entry_vwap": r["entry_vwap"],
-                                  "exit_vwap": r["exit_vwap"]}},
+            "outcomes": {str(h): oc},
             "_arm": arm, "_horizon_s": h,
             "_first_outcome_seq": min(item["seqs"]),
             "_prediction_ids": item["prediction_ids"]})
@@ -708,37 +896,96 @@ def build_training_examples(journal, cache_asset, cache_source="Profit"):
 
 
 def merge_examples(cache, examples):
-    """Incorpora maduros compativeis ao cache cumulativo (copia);
-    evento ja no cache nao duplica (enriquece braco/horizonte
-    faltante); fonte/sessao separadas ja filtradas na construcao."""
+    """Incorpora maduros compativeis ao cache cumulativo (copia).
+
+    Indice por contrato/sessao/k (Chat 7752930826): vencimentos
+    distintos na mesma sessao nao colidem. Contrato do cache
+    inequivoco (evento/manifesto/declarado); exemplo sem contrato
+    resolvivel no cache e contado, nao incorporado. Conflitos de
+    lado/features/outcome sao contados e excluidos; duplicata exata
+    do cache nao conta como incorporada. Enriquecimento de braco/
+    horizonte/campo de outcome faltante conta como incorporacao.
+    """
     events = json.loads(json.dumps(cache["events"]))
-    index = {(e["session_date"], e["k"]): e for e in events}
+    by_session = cache.get("contract_by_session") or {}
+    index, unresolved_cache = {}, 0
+    for e in events:
+        c = _event_contract(e, cache.get("contract"), by_session)
+        if not c:
+            unresolved_cache += 1
+            continue
+        e["contract"] = c
+        index.setdefault((c, e["session_date"], e["k"]), e)
     incorporated = enriched = duplicates_vs_cache = 0
+    conflicts = {"conflict_candidate_side": 0, "conflict_features": 0,
+                 "conflict_outcome": 0, "contract_unresolved": 0,
+                 "cache_contract_unresolved_events": unresolved_cache}
+    incorporated_seqs, duplicate_seqs = [], []
     for ex in examples:
-        key = (ex["session_date"], ex["k"])
         arm, h = ex["_arm"], str(ex["_horizon_s"])
-        if key in index:
-            cur = index[key]
-            if arm in cur.get("features", {}) \
-                    and h in cur.get("outcomes", {}):
-                duplicates_vs_cache += 1; continue
-            cur.setdefault("features", {}).setdefault(
-                arm, ex["features"][arm])
-            cur.setdefault("outcomes", {}).setdefault(
-                h, ex["outcomes"][h])
-            enriched += 1; incorporated += 1; continue
-        ev = {k: v for k, v in ex.items() if not k.startswith("_")}
-        events.append(ev); index[key] = ev; incorporated += 1
+        contract = ex.get("contract")
+        if not contract:
+            conflicts["contract_unresolved"] += 1
+            continue
+        key = (contract, ex["session_date"], ex["k"])
+        if key not in index:
+            ev = {k: v for k, v in ex.items() if not k.startswith("_")}
+            events.append(ev); index[key] = ev
+            incorporated += 1
+            incorporated_seqs.append(ex["_first_outcome_seq"])
+            continue
+        cur = index[key]
+        # lado candidato: canonico observavel nao conflita nem fixa
+        cur_kind = cur.get("candidate_side_kind") or (
+            "candidate" if cur.get("candidate_side") in (1, -1)
+            else None)
+        ex_kind = ex.get("candidate_side_kind", "candidate")
+        if cur_kind == "candidate" and ex_kind == "candidate" and \
+                cur.get("candidate_side") != ex.get("candidate_side"):
+            conflicts["conflict_candidate_side"] += 1
+            continue
+        cur_feats = cur.setdefault("features", {})
+        if arm in cur_feats and cur_feats[arm] != ex["features"][arm]:
+            conflicts["conflict_features"] += 1
+            continue
+        cur_oc = cur.setdefault("outcomes", {}).setdefault(h, {})
+        ex_oc = ex["outcomes"][h]
+        oc_conflict = any(f in cur_oc and cur_oc[f] != ex_oc[f]
+                          for f in ex_oc if f != "y")
+        # y QF008 e y observavel sao alvos distintos: nao comparar
+        if oc_conflict:
+            conflicts["conflict_outcome"] += 1
+            continue
+        changed = False
+        if arm not in cur_feats:
+            cur_feats[arm] = ex["features"][arm]; changed = True
+        for f, v in ex_oc.items():
+            if f == "y":
+                continue
+            if f not in cur_oc:
+                cur_oc[f] = v; changed = True
+        if cur_kind != "candidate" and ex_kind == "candidate":
+            cur["candidate_side"] = ex["candidate_side"]
+            cur["candidate_side_kind"] = "candidate"; changed = True
+        if changed:
+            enriched += 1; incorporated += 1
+            incorporated_seqs.append(ex["_first_outcome_seq"])
+        else:
+            duplicates_vs_cache += 1
+            duplicate_seqs.append(ex["_first_outcome_seq"])
     sessions = sorted({e["session_date"] for e in events})
     merged = dict(cache, events=events, sessions=sessions,
                   coverage={str(h): sum(1 for e in events
                                          if str(h) in e.get("outcomes", {}))
                             for h in HORIZONS})
     merged["cumulative_sha256"] = _sha_bytes(_canon(
-        sorted(events, key=lambda e: (e["session_date"], e["k"],
-                                      e.get("contract", "")))))
+        sorted(events, key=lambda e: (e.get("contract", ""),
+                                      e["session_date"], e["k"]))))
     return merged, {"incorporated": incorporated, "enriched": enriched,
                     "duplicates_vs_cache": duplicates_vs_cache,
+                    "merge_conflicts": conflicts,
+                    "incorporated_example_seqs": incorporated_seqs,
+                    "duplicate_example_seqs": duplicate_seqs,
                     "cumulative_events": len(events),
                     "cumulative_sessions": sessions}
 
@@ -750,26 +997,79 @@ def read_checkpoint(path):
         return json.load(fh)
 
 
+def _checkpoint_pin(payload):
+    body = {k: v for k, v in payload.items()
+            if k not in ("checkpoint_pin", "durability")}
+    return _sha_bytes(_canon(body))
+
+
+def verify_checkpoint(checkpoint, journal, cache):
+    """Pin proprio + prefixo do journal + pin do cache: seq avulso
+    nao e confiavel (Chat 7752930826)."""
+    if checkpoint is None:
+        return {"verified": False, "reason": "sem_checkpoint"}
+    pin = checkpoint.get("checkpoint_pin")
+    if pin is not None and pin != _checkpoint_pin(checkpoint):
+        raise ValueError("checkpoint_pin_divergente")
+    seq = checkpoint.get("last_refit_seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < -1:
+        raise ValueError("checkpoint_seq_invalido")
+    if seq >= len(journal.records):
+        raise ValueError("checkpoint_seq_alem_do_journal")
+    head = journal.records[seq]["record_sha256"] if seq >= 0 \
+        else "0" * 64
+    if checkpoint.get("journal_head_sha256") not in (None, head):
+        raise ValueError("checkpoint_prefixo_journal_divergente")
+    if checkpoint.get("cache_sha256") not in (None, cache["sha256"]):
+        raise ValueError("checkpoint_cache_pin_divergente")
+    return {"verified": True, "pin_present": pin is not None,
+            "journal_prefix_seq": seq, "journal_prefix_head": head,
+            "cache_sha256": cache["sha256"]}
+
+
+def _fsync_dir(directory):
+    """fsync de diretorio: POSIX; no Windows abrir diretorio falha
+    (PermissionError/OSError) -- best-effort, nunca apos replace
+    transformar sucesso em ambiguidade."""
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def write_checkpoint_atomic(path, payload):
-    """Checkpoint atomico: temp no mesmo diretorio + fsync + replace
-    + fsync do diretorio. So chamado apos fit/persistencia com sucesso."""
+    """Checkpoint atomico compativel com Windows: temp no mesmo
+    diretorio + fsync do arquivo + os.replace (atomico tambem no
+    Windows) + fsync de diretorio best-effort. Falha de fsync de
+    diretorio APOS o replace nao levanta: o checkpoint ja esta
+    gravado e o ciclo segue deterministico; durabilidade reportada
+    em payload['durability']. So chamado apos sucesso."""
+    payload = dict(payload)
+    payload["checkpoint_pin"] = _checkpoint_pin(payload)
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ckpt-")
+    replaced = False
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps(payload, indent=1, sort_keys=True))
             fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp, path)
-        dfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        replaced = True
     except BaseException:
-        if os.path.exists(tmp):
+        if not replaced and os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    dir_fsync = True
+    try:
+        _fsync_dir(directory)
+    except OSError:
+        dir_fsync = False
+    payload["durability"] = {"file_fsync": True,
+                             "dir_fsync": dir_fsync,
+                             "platform": sys.platform,
+                             "replace_completed": True}
     return payload
 
 
@@ -824,6 +1124,8 @@ def load_artifact(manifest_path, expected_pin=None):
     with open(manifest_path) as fh:
         manifest = json.load(fh)
     pin = manifest.pop("artifact_pin", None)
+    manifest.pop("checkpoint_pin", None)  # escrita atomica generica
+    manifest.pop("durability", None)
     if _sha_bytes(_canon(manifest)) != pin:
         raise ValueError("artifact_pin_divergente")
     if expected_pin and pin != expected_pin:
@@ -843,13 +1145,16 @@ def load_artifact(manifest_path, expected_pin=None):
 def run_cycle(cache, journal_path=None, checkpoint_path=None,
               artifact_dir=None, model_factory=None, window="expanding",
               rolling_sessions=10, arms=ARMS, horizons=HORIZONS,
-              cache_source="Profit", min_new_matured=MIN_NEW_MATURED_REFIT,
+              cache_source=None, min_new_matured=MIN_NEW_MATURED_REFIT,
               static_fit=False, initial_last_refit_seq=-1):
     """Gatilho ANTES do fit: sem novos labels maduros compativeis
     desde o checkpoint, ZERO fits. Com novos, incorpora ao cache
     cumulativo, treina, persiste estimador e so entao avanca o
     checkpoint atomicamente. static_fit = fit historico autorizado
     no cache pinado, sem journal/gatilho e sem avancar checkpoint."""
+    cache_source = cache_source or cache.get("source", "Profit")
+    if arms == ARMS and cache_source == "MT5":
+        arms = MT5_ARMS
     if static_fit or not journal_path:
         report = train_horizons(cache, arms=arms, horizons=horizons,
                                 model_factory=model_factory,
@@ -868,9 +1173,16 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
     last_refit_seq = checkpoint["last_refit_seq"] if checkpoint \
         else initial_last_refit_seq
     journal = ExperienceJournal(journal_path)  # verifica hash-chain
+    checkpoint_check = verify_checkpoint(checkpoint, journal, cache)
     built = build_training_examples(journal, cache["asset"], cache_source)
-    new_examples = [e for e in built["examples"]
-                    if e["_first_outcome_seq"] > last_refit_seq]
+    # merge ANTES do gatilho (em memoria): gatilho conta so exemplos
+    # realmente incorporados desde o checkpoint, nao duplicatas do
+    # cache nem conflitos (Chat 7752930826)
+    merged, merge_info = merge_examples(cache, built["examples"])
+    incorporated_new = [seq for seq in
+                        merge_info["incorporated_example_seqs"]
+                        if seq > last_refit_seq]
+    new_examples = incorporated_new
     cycle = {"mode": "daily_experience_cycle", "trigger_checked": True,
              "checkpoint_path": checkpoint_path,
              "last_refit_seq_before": last_refit_seq,
@@ -880,6 +1192,13 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
              "duplicates_collapsed": built["duplicates_collapsed"],
              "conflicts": built["conflicts"],
              "compatible_examples_total": len(built["examples"]),
+             "checkpoint_verification": checkpoint_check,
+             "cache_source": cache_source,
+             "cache_contract_unambiguous":
+                 cache.get("contract_unambiguous"),
+             "merge_conflicts": merge_info["merge_conflicts"],
+             "duplicates_vs_cache": merge_info["duplicates_vs_cache"],
+             "incorporated_total": merge_info["incorporated"],
              "new_matured_examples_since_checkpoint": len(new_examples),
              "min_new_matured_refit": min_new_matured,
              "dataset_sha256": built["dataset_sha256"]}
@@ -890,8 +1209,9 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
                 "examples_total": len(cache["events"]),
                 "cycle": cycle, "checkpoint_advanced": False,
                 "promotion_approved": False, "orders_sent": 0}
-    merged, merge_info = merge_examples(cache, built["examples"])
-    cycle.update(merge_info)
+    cycle.update({k: v for k, v in merge_info.items()
+                  if k not in ("incorporated_example_seqs",
+                               "duplicate_example_seqs")})
     report = train_horizons(merged, arms=arms, horizons=horizons,
                             model_factory=model_factory, window=window,
                             rolling_sessions=rolling_sessions)
@@ -914,8 +1234,8 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
         "fits_executed": report["fits_executed"],
         "examples_total": report["examples_total"],
         "promotion_approved": False, "orders_sent": 0}
-    write_checkpoint_atomic(checkpoint_path, new_checkpoint)
-    report["checkpoint"] = new_checkpoint
+    written = write_checkpoint_atomic(checkpoint_path, new_checkpoint)
+    report["checkpoint"] = written
     report["checkpoint_advanced"] = True
     report["status"] = "fit_executed_checkpoint_advanced"
     return report
@@ -942,9 +1262,14 @@ def _fixture_cache(n_sessions=14, per=80, asset="WDO"):
             outcomes.setdefault("10", {"y": 1, "entry_vwap": 5640.0,
                                        "exit_vwap": 5641.0})
             events.append({"asset": asset, "session_date": day,
+                           "contract": "WDOF27", "source": "Profit",
                            "k": 33300 + i * 10, "candidate_side": 1,
                            "features": feats, "outcomes": outcomes})
     return {"events": events, "sha256": "f" * 64, "asset": asset,
+            "source": "Profit", "schema": CACHE_SCHEMA,
+            "contract": "WDOF27", "contracts": ["WDOF27"],
+            "contract_by_session": {},
+            "contract_unambiguous": True,
             "sessions": sorted({e["session_date"] for e in events}),
             "coverage": {str(h): sum(1 for e in events
                                      if str(h) in e["outcomes"])
@@ -1203,6 +1528,120 @@ def self_test():
         check(len(out_r["sessions"]) == 8
               and out_r["window_hypothesis"] == "rolling",
               "window rolling altera fit")
+        # ---- v4 Chat 7752930826: merge por contrato/conflitos,
+        # checkpoint pin/prefixo, Windows, dataset MT5 observavel
+        def ex(contract, day, k, side=1, feat=None, entry=5640.0,
+               exit_=5641.0, seq=1, arm="mini_original"):
+            return {"asset": "WDO", "session_date": day, "k": k,
+                    "contract": contract, "source": "Profit",
+                    "candidate_side": side,
+                    "candidate_side_kind": "candidate",
+                    "features": {arm: feat or [0.1, 0.0, 0.0, 0.0]},
+                    "outcomes": {"60": {"y": 1, "entry_vwap": entry,
+                                        "exit_vwap": exit_}},
+                    "_arm": arm, "_horizon_s": 60,
+                    "_first_outcome_seq": seq, "_prediction_ids": []}
+        base_ev = cache["events"][0]
+        mrg, info = merge_examples(cache, [
+            ex("WDOG27", base_ev["session_date"], base_ev["k"], seq=1),
+            ex("WDOF27", base_ev["session_date"], base_ev["k"],
+               side=-1, seq=2),
+            ex("WDOF27", base_ev["session_date"], base_ev["k"],
+               feat=[9.0, 0, 0, 0], seq=3),
+            ex("WDOF27", "2026-12-16", 33300, seq=4),
+            ex("WDOF27", "2026-12-16", 33300, exit_=5642.0, seq=5),
+            ex("WDOF27", "2026-12-16", 33300, seq=6)])
+        check(info["incorporated"] == 2
+              and info["duplicates_vs_cache"] == 1
+              and info["merge_conflicts"]["conflict_candidate_side"] == 1
+              and info["merge_conflicts"]["conflict_features"] == 1
+              and info["merge_conflicts"]["conflict_outcome"] == 1
+              and info["cumulative_events"] == len(cache["events"]) + 2,
+              "merge contrato sem colisao; conflitos/duplicata contados")
+        # cache sem contrato: manifesto resolve; sem manifesto merge
+        # de evento existente nao incorpora como duplicata silenciosa
+        p2 = os.path.join(td, "cache2.jsonl")
+        ev_nc = {k: v for k, v in base_ev.items() if k != "contract"}
+        open(p2, "w").write(json.dumps(ev_nc) + "\n")
+        man = os.path.join(td, "cache2.manifest.json")
+        open(man, "w").write(json.dumps({
+            "schema": CACHE_SCHEMA, "asset": "WDO",
+            "contract_by_session": {base_ev["session_date"]: "WDOF27"},
+            "cache_sha256": _sha_bytes(open(p2, "rb").read())}))
+        loaded2 = load_cache(p2, manifest_path=man)
+        check(loaded2["contract_unambiguous"]
+              and loaded2["events"][0]["contract"] == "WDOF27",
+              "contrato do cache via manifesto conferido")
+        try:
+            open(man, "w").write(json.dumps(
+                {"cache_sha256": "0" * 64, "contract": "WDOF27"}))
+            load_cache(p2, manifest_path=man)
+            check(False, "manifesto pin divergente recusa")
+        except ValueError:
+            check(True, "manifesto pin divergente recusa")
+        # checkpoint: pin + prefixo journal + pin cache
+        ck = read_checkpoint(ckpt)
+        check(ck.get("checkpoint_pin") == _checkpoint_pin(ck)
+              and verify_checkpoint(ck, ExperienceJournal(jp3),
+                                    cache)["verified"],
+              "checkpoint pin/prefixo/cache verificados")
+        bad_ck = dict(ck, journal_head_sha256="0" * 64)
+        bad_ck["checkpoint_pin"] = _checkpoint_pin(bad_ck)
+        try:
+            verify_checkpoint(bad_ck, ExperienceJournal(jp3), cache)
+            check(False, "prefixo journal divergente recusa")
+        except ValueError:
+            check(True, "prefixo journal divergente recusa")
+        # Windows: fsync de diretorio indisponivel apos replace nao
+        # levanta nem deixa ciclo ambiguo
+        orig_fsync_dir = globals()["_fsync_dir"]
+        globals()["_fsync_dir"] = lambda d: (_ for _ in ()).throw(
+            PermissionError("windows_dir_fsync"))
+        try:
+            wp = os.path.join(td, "win-checkpoint.json")
+            written = write_checkpoint_atomic(
+                wp, {"last_refit_seq": 3, "orders_sent": 0})
+        finally:
+            globals()["_fsync_dir"] = orig_fsync_dir
+        check(os.path.exists(wp)
+              and written["durability"]["dir_fsync"] is False
+              and written["durability"]["replace_completed"]
+              and read_checkpoint(wp)["checkpoint_pin"]
+              == written["checkpoint_pin"],
+              "checkpoint Windows sem fsync diretorio nao ambiguo")
+        # dataset MT5 proprio: observavel 21 + braco, treino separado
+        mt5_events = []
+        rng = random.Random(11)
+        for si in range(14):
+            day = f"2026-11-{11+si:02d}" if 11 + si <= 30 \
+                else f"2026-12-{si-19:02d}"
+            for i in range(80):
+                signal = rng.uniform(-1, 1)
+                mt5_events.append({
+                    "asset": "WDO", "session_date": day, "k": 33300 + i * 10,
+                    "contract": "WDOF27", "source": "MT5",
+                    "candidate_side": 1,
+                    "candidate_side_kind": "candidate",
+                    "features": {"observable": [signal] + [0.0] * 20,
+                                 "mini_original": [signal, 0, 0, 0]},
+                    "outcomes": {"10": {
+                        "entry_vwap": 5640.0,
+                        "exit_vwap": 5640.0 + signal,
+                        "obs_entry_vwap": 5640.0,
+                        "obs_exit_vwap": 5640.0 + signal * 2}}})
+        p3 = os.path.join(td, "mt5cache.jsonl")
+        open(p3, "w").write("\n".join(json.dumps(e)
+                                      for e in mt5_events) + "\n")
+        mt5_cache = load_cache(p3, schema=MT5_CACHE_SCHEMA)
+        out_mt5 = train_horizons(
+            mt5_cache, arms=("observable", "mini_original"),
+            horizons=(10,),
+            model_factory=lambda t: {"stub": _StubModel()})
+        check(mt5_cache["source"] == "MT5"
+              and {r["arm"] for r in out_mt5["results"]}
+              == {"observable", "mini_original"}
+              and out_mt5["fits_executed"] > 0,
+              "dataset MT5 observavel+braco treina separado")
     print(f"qf_horizon_trainer self-test {len(checks)}/{len(checks)} OK")
     for name, _ in checks:
         print(" -", name)
@@ -1214,9 +1653,22 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--cache")
     ap.add_argument("--cache-sha256")
-    ap.add_argument("--cache-source", default="Profit",
-                    help="fonte do cache; experiencias de outra fonte "
-                         "ficam separadas e nao entram neste fit")
+    ap.add_argument("--cache-source", default=None,
+                    help="fonte do cache (padrao: schema); experiencias "
+                         "de outra fonte ficam separadas")
+    ap.add_argument("--cache-schema", default=CACHE_SCHEMA,
+                    choices=sorted(CACHE_SCHEMAS),
+                    help="qf008_profit_event_cache_v1 ou dataset MT5 "
+                         "proprio qf_mt5_event_cache_v1")
+    ap.add_argument("--cache-manifest",
+                    help="manifesto do cache: contract/"
+                         "contract_by_session/cache_sha256 conferidos")
+    ap.add_argument("--cache-contract",
+                    help="contrato inequivoco do cache (se eventos/"
+                         "manifesto nao declaram)")
+    ap.add_argument("--arms",
+                    help="bracos separados por virgula (padrao: "
+                         "QF008 Profit; observable+QF008 no MT5)")
     ap.add_argument("--out")
     ap.add_argument("--journal")
     ap.add_argument("--checkpoint",
@@ -1255,14 +1707,20 @@ def main(argv=None):
         return 0
     if not a.cache:
         ap.error("--cache obrigatorio (ou --self-test/--emit-schedule)")
-    cache = load_cache(a.cache, a.cache_sha256)
+    cache = load_cache(a.cache, a.cache_sha256,
+                       manifest_path=a.cache_manifest,
+                       contract=a.cache_contract, schema=a.cache_schema)
+    arms = tuple(x.strip() for x in a.arms.split(",")) if a.arms else ARMS
+    bad = [x for x in arms if x not in ARM_DIMS]
+    if bad:
+        ap.error("bracos invalidos: " + ",".join(bad))
     # Gatilho ANTES do fit quando ha journal (run_cycle); sem journal
     # ou com --static-fit, fit historico estatico autorizado.
     report = run_cycle(cache, journal_path=a.journal,
                        checkpoint_path=a.checkpoint,
                        artifact_dir=a.artifact_dir, window=a.window,
                        rolling_sessions=a.rolling_sessions,
-                       cache_source=a.cache_source,
+                       cache_source=a.cache_source, arms=arms,
                        min_new_matured=a.min_new_matured,
                        static_fit=a.static_fit,
                        initial_last_refit_seq=a.last_refit_seq)

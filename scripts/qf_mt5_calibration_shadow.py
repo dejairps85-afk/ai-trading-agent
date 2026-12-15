@@ -21,12 +21,18 @@ Tres pecas, nenhuma com superficie de ordem:
    agressao comprovada; 0x400/0x500 sem semantica conhecida.
 Custos declarados WIN R$1 / WDO R$2,40 ida/volta quando markout dado.
 Sem promocao, sem ordens reais.
+
+v7 (Chat 7752930826): journal registra tambem o VETOR de features,
+arm e source=MT5 em cada prediction/abstention (antes so o hash),
+para o adaptador qf_mt5_journal_adapter.py formar o dataset MT5
+proprio do ciclo de aprendizado; outcome carrega contrato/source.
+Sem isso nao ha experiencia reaproveitavel, so hash.
 """
 import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v6"
+VERSION = "qf-mt5-calibration-shadow-v7"
 DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
@@ -583,7 +589,10 @@ def shadow_inference(models, records, *, outcomes=None,
             inference_at = clock()  # apos inferencia, antes de persistir
             base = {"model": name, "key": rec["key"],
                     "session": rec.get("session"), "bin": rec.get("bin"),
-                    "asset": manifest["asset"],
+                    "asset": manifest["asset"], "source": "MT5",
+                    "arm": ("observable" if target == TARGET_OBSERVABLE
+                            else manifest.get("arm")),
+                    "features": list(vec) if vec is not None else None,
                     "contract": rec.get("contract"),
                     "mini": rec.get("mini"), "full": rec.get("full"),
                     "schema": manifest["schema"],
@@ -1433,6 +1442,9 @@ class Mt5ShadowRunner:
                 sides = rec.get("candidate_sides") or {}
                 oc = {"type": "outcome", "key": rec["key"],
                       "session": self.session_date, "bin": k,
+                      "asset": self.asset, "contract": self.mini,
+                      "mini": self.mini, "full": self.full,
+                      "source": "MT5",
                       "target": target, "horizon_s": HORIZON_S,
                       "entry_vwap": entry, "exit_vwap": exit_,
                       "entry_second": k + 11, "exit_second": k + 21,
