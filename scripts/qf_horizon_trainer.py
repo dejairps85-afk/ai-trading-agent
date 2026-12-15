@@ -33,11 +33,19 @@ sessao/ativo/bin/modelo/fonte, re-fit cronologico por lote diario
 pre-registrada), challenger SGD incremental opcional em shadow,
 drift de features/prevalencia, relatorio diario manter/rejeitar.
 Nao reajusta modelo ativo a cada erro; promocao so prospectiva.
-"""
-import argparse, hashlib, json, math, os, random, sys
+
+v3 (Chat 7752397294): gatilho ANTES do fit (sem novos labels
+maduros compativeis desde o checkpoint = zero fits), dataset por
+fonte/ativo/contrato/schema/arm/horizonte deduplicado por
+evento/label incorporado ao cache cumulativo, checkpoint
+last_refit_seq atomico so apos sucesso, estimador real persistido
+com pin de bytes e predict identico apos recarregar; previsoes
+tardias/precoces registradas e rotuladas inelegiveis (elegivel:
+fechamento causal k+10 <= t <= k+11)."""
+import argparse, hashlib, json, math, os, pickle, random, sys, tempfile
 from datetime import date
 
-VERSION = "qf-horizon-trainer-v2"
+VERSION = "qf-horizon-trainer-v3"
 CACHE_SCHEMA = "qf008_profit_event_cache_v1"
 SEEN = {"2026-12-14", "2026-12-15"}
 SEEN_MANIFEST = {
@@ -117,9 +125,22 @@ def net_markout(ev, h, slip_ticks=MAIN_SLIP):
     oc = ev["outcomes"].get(str(h))
     if oc is None:
         return None
+    if not (_finite(oc.get("entry_vwap")) and _finite(oc.get("exit_vwap"))
+            and oc["entry_vwap"] > 0 and oc["exit_vwap"] > 0):
+        raise ValueError("outcome_precos_invalidos")
+    if ev["candidate_side"] not in (1, -1):
+        raise ValueError("candidate_side_invalido")
     e = ECON[ev["asset"]]
     return ev["candidate_side"] * (oc["exit_vwap"] - oc["entry_vwap"]) \
         * e["point"] - e["fee"] - slip_ticks * e["tick"]
+
+
+def outcome_y(ev, h):
+    oc = ev["outcomes"][str(h)]
+    if "y" in oc:
+        return int(oc["y"])
+    move = ev["candidate_side"] * (oc["exit_vwap"] - oc["entry_vwap"])
+    return int(move > 0)  # empate = 0, explicito
 
 
 # ------------------------------------------------------------- splits
@@ -226,55 +247,65 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
     folds = make_folds(sessions)
     if not folds:
         return {"status": "insufficient_sessions", "sessions": sessions,
-                "challenger": None}
+                "challenger": None, "fits_executed": 0,
+                "examples_total": len(events)}
     factory = model_factory or _sklearn_models
-    results, combos = [], 0
+    results, combos, fits_executed = [], 0, 0
+
+    def usable(e, arm, h):
+        v = e.get("features", {}).get(arm)
+        return isinstance(v, list) and len(v) == ARM_DIMS[arm] \
+            and all(_finite(x) for x in v) \
+            and str(h) in e.get("outcomes", {})
+
     for arm in arms:
         for h in horizons:
             for task in ("classification", "regression"):
-                # previsoes OOS por dobra (treino nunca ve validacao)
-                oos = []  # (session,k,score,y,net,net0,net1)
-                baseline_scores = []
+                oos, baseline_scores = [], []
+                train_keys, val_keys = set(), set()
                 for fold in folds:
-                    tr = [e for e in events
-                          if e["session_date"] in fold["train_dates"]
-                          and str(h) in e["outcomes"]]
-                    va = [e for e in events
-                          if e["session_date"]
-                          in fold["validation_dates"]
-                          and str(h) in e["outcomes"]]
+                    tr = [e for e in events if usable(e, arm, h)
+                          and e["session_date"] in fold["train_dates"]]
+                    va = [e for e in events if usable(e, arm, h)
+                          and e["session_date"]
+                          in fold["validation_dates"]]
                     if len(tr) < 50 or not va:
                         continue
+                    train_keys |= {(e["session_date"], e["k"],
+                                    e.get("contract", "")) for e in tr}
+                    val_keys |= {(e["session_date"], e["k"],
+                                  e.get("contract", "")) for e in va}
                     if task == "classification":
-                        ytr = [int(e["outcomes"][str(h)]["y"]) for e in tr]
-                        base = sum(ytr) / len(ytr)
+                        ytr = [outcome_y(e, h) for e in tr]
                     else:
                         ytr = [net_markout(e, h) for e in tr]
-                        base = sum(ytr) / len(ytr)
+                    base = sum(ytr) / len(ytr)
                     Xtr = [e["features"][arm] for e in tr]
                     Xva = [e["features"][arm] for e in va]
                     for name, model in factory(task).items():
-                        model.fit(Xtr, ytr)
+                        model.fit(Xtr, ytr); fits_executed += 1
                         scores = _predict(model, task, Xva)
-                        for e, s in zip(va, scores):
+                        for e, sc in zip(va, scores):
                             oos.append((name, e["session_date"], e["k"],
-                                        s,
-                                        int(e["outcomes"][str(h)]["y"]),
+                                        sc, outcome_y(e, h),
                                         net_markout(e, h),
                                         net_markout(e, h, 0),
                                         net_markout(e, h, 1)))
                     for e in va:
                         baseline_scores.append(
                             (e["session_date"], e["k"], base,
-                             int(e["outcomes"][str(h)]["y"]),
-                             net_markout(e, h), net_markout(e, h, 0),
-                             net_markout(e, h, 1)))
+                             outcome_y(e, h), net_markout(e, h),
+                             net_markout(e, h, 0), net_markout(e, h, 1)))
                 thresholds = CUTS if task == "classification" \
                     else REG_THRESHOLDS_BRL
                 for name in sorted({r[0] for r in oos}):
                     rows = [r[1:] for r in oos if r[0] == name]
                     entry = {"arm": arm, "horizon_s": h, "task": task,
                              "model": name, "oos_events": len(rows),
+                             "train_examples_unique": len(train_keys),
+                             "validation_examples_unique": len(val_keys),
+                             "examples_used_unique":
+                                 len(train_keys | val_keys),
                              "label": "native_10s" if h == 10 else
                              "trained_own_horizon_label",
                              "selections": {}}
@@ -304,13 +335,11 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                              for r in rows if r[2] > t]
                         entry["selections"][str(t)] = \
                             _evaluate_selection(sel, h, asset)
-                    # baseline todos-candidatos (sem selecao)
                     entry["baseline_all_candidates"] = \
                         _evaluate_selection(
                             [(r[0], r[1], r[2], r[4], r[5], r[6])
                              for r in baseline_scores], h, asset)
                     results.append(entry)
-    # challenger: criterios pre-registrados, todos
     best = None
     for r in results:
         skill = r.get("brier_skill") if r["task"] == "classification" \
@@ -331,16 +360,37 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
                 if best is None or sel["net_mean_brl"] > \
                         best["selection"]["net_mean_brl"]:
                     best = cand
+    estimator, final_fit = None, None
+    if best is not None:
+        arm, h, task = best["arm"], best["horizon_s"], best["task"]
+        rows = [e for e in events if usable(e, arm, h)]
+        y = [outcome_y(e, h) if task == "classification"
+             else net_markout(e, h) for e in rows]
+        estimator = factory(task)[best["model"]]
+        estimator.fit([e["features"][arm] for e in rows], y)
+        fits_executed += 1
+        final_fit = {"arm": arm, "horizon_s": h, "task": task,
+                     "model": best["model"],
+                     "examples": len(rows),
+                     "sessions": sorted({e["session_date"]
+                                         for e in rows}),
+                     "feature_dim": ARM_DIMS[arm]}
+        best["final_fit"] = final_fit
     return {"version": VERSION, "asset": asset,
-            "cache_sha256": cache["sha256"], "sessions": sessions,
-            "coverage": cache["coverage"], "folds": folds,
+            "cache_sha256": cache["sha256"],
+            "cumulative_sha256": cache.get("cumulative_sha256",
+                                           cache["sha256"]),
+            "sessions": sessions, "coverage": cache["coverage"],
+            "examples_total": len(events), "folds": folds,
             "combinations_tested": combos,
+            "fits_executed": fits_executed,
             "selection_bias_warning": "validacao historica ja vista "
             "como selecao; nao e holdout novo",
             "main_slippage_ticks_total": MAIN_SLIP,
             "window_hypothesis": window,
             "seen_manifest": dict(sorted(SEEN_MANIFEST.items())),
             "results": results, "challenger": best,
+            "_challenger_estimator": estimator,
             "promotion_approved": False, "orders_sent": 0}
 
 
@@ -415,8 +465,11 @@ class ExperienceJournal:
         if rec["side"] not in (1, -1, 0):
             raise ValueError("side_invalido")
         if not _finite(rec["predicted_at_session_sec"]) \
-                or rec["predicted_at_session_sec"] > rec["k"] + 11:
-            raise ValueError("timestamp_predicao_apos_decisao")
+                or rec["predicted_at_session_sec"] < 0:
+            raise ValueError("timestamp_predicao_invalido")
+        # Tardias/precoces sao REGISTRADAS (experiencia nao se apaga),
+        # rotuladas inelegiveis: elegivel exige fechamento causal do
+        # bin k (k+10) e decisao ate k+11; fora disso nao treina.
         if rec.get("p") is not None and not (_finite(rec["p"])
                                              and 0 <= rec["p"] <= 1):
             raise ValueError("p_invalida")
@@ -426,7 +479,13 @@ class ExperienceJournal:
         if key in self.seen:
             return {"appended": False, "reason": "duplicate_experience",
                     "prediction_id": key}
+        t = rec["predicted_at_session_sec"]
+        eligibility = ("eligible" if rec["k"] + 10 <= t <= rec["k"] + 11
+                       else "late_after_decision" if t > rec["k"] + 11
+                       else "before_bin_close")
         body = dict(rec, event_type=rec["decision"], dedupe_key=key,
+                    eligibility=eligibility,
+                    eligible_for_decision=eligibility == "eligible",
                     prediction_id=key,
                     seen_role=SEEN_MANIFEST.get(rec["session_date"]),
                     orders_sent=0, promotion_approved=False)
@@ -494,11 +553,22 @@ class ExperienceJournal:
             oc = self.outcomes[r["prediction_id"]]
             if oc["seq"] <= since_seq:
                 continue
+            t = r["predicted_at_session_sec"]
             rows.append({"prediction_id": r["prediction_id"],
                          "session_date": r["session_date"],
                          "asset": r["asset"], "contract": r["contract"],
                          "source": r["source"], "k": r["k"],
                          "horizon_s": r["horizon_s"], "side": r["side"],
+                         "candidate_side": r.get("candidate_side",
+                                                 r["side"]),
+                         "arm": r.get("arm"),
+                         "model_id": r.get("model_id"),
+                         "model_version": r.get("model_version"),
+                         "eligibility": r.get("eligibility") or
+                         ("eligible" if r["k"] + 10 <= t <= r["k"] + 11
+                          else "late_after_decision" if t > r["k"] + 11
+                          else "before_bin_close"),
+                         "predicted_at_session_sec": t,
                          "features": r.get("features"),
                          "feature_schema": r.get("schema"),
                          "entry_vwap": oc["entry_vwap"],
@@ -543,29 +613,312 @@ def daily_pipeline_report(journal_path, cache, window="expanding",
             "promotion_approved": False, "orders_sent": 0}
 
 
-def persist_artifact(report, dataset, out_dir, previous_pin=None):
-    """Persiste manifesto/pin/rollback do challenger (sem promocao).
-    Sem challenger aprovado, registra apenas o relatorio."""
+def build_training_examples(journal, cache_asset, cache_source="Profit"):
+    """Dataset por fonte/ativo/contrato/schema/arm/horizonte.
+
+    Deduplica exemplos de treino por evento/label: N modelos prevendo
+    o mesmo bin = 1 exemplo (conflito de features/precos/lado entre
+    modelos exclui o evento, contado). So elegiveis, compativeis com
+    a fonte/ativo do cache, features/precos/lado validados entram.
+    """
+    ds = journal.dataset()
+    groups, rejected = {}, {}
+    by_event = {}
+    for r in ds["rows"]:
+        arm = r.get("arm") or (r["feature_schema"]
+                               if r.get("feature_schema") in ARM_DIMS
+                               else None)
+        gkey = "|".join(str(x) for x in (
+            r["source"], r["asset"], r["contract"],
+            r.get("feature_schema"), arm, r["horizon_s"]))
+        g = groups.setdefault(gkey, {"source": r["source"],
+                                     "asset": r["asset"],
+                                     "contract": r["contract"],
+                                     "schema": r.get("feature_schema"),
+                                     "arm": arm,
+                                     "horizon_s": r["horizon_s"],
+                                     "matured_rows": 0, "examples": 0})
+        g["matured_rows"] += 1
+
+        def reject(reason):
+            rejected[reason] = rejected.get(reason, 0) + 1
+
+        if r["eligibility"] != "eligible":
+            reject("ineligible_" + r["eligibility"]); continue
+        if r["session_date"] in SEEN:
+            reject("seen_session"); continue
+        if r["source"] != cache_source:
+            reject("source_incompatible_separated"); continue
+        if r["asset"] != cache_asset:
+            reject("asset_incompatible_separated"); continue
+        if arm not in ARM_DIMS:
+            reject("arm_or_schema_incompatible"); continue
+        if r.get("feature_schema") not in (arm, CACHE_SCHEMA,
+                                           "qf008_features"):
+            reject("schema_incompatible"); continue
+        if r["candidate_side"] not in (1, -1):
+            reject("candidate_side_not_candidate"); continue
+        v = r.get("features")
+        if not isinstance(v, list) or len(v) != ARM_DIMS[arm] \
+                or not all(_finite(x) for x in v):
+            reject("features_invalid"); continue
+        if not (_finite(r["entry_vwap"]) and _finite(r["exit_vwap"])
+                and r["entry_vwap"] > 0 and r["exit_vwap"] > 0):
+            reject("prices_invalid"); continue
+        ekey = "|".join(str(x) for x in (
+            r["source"], r["asset"], r["contract"], r["session_date"],
+            r["k"], arm, r["horizon_s"]))
+        sig = (r["candidate_side"], tuple(v), r["entry_vwap"],
+               r["exit_vwap"])
+        by_event.setdefault(ekey, {"group": gkey, "row": r, "arm": arm,
+                                   "sigs": set(), "seqs": [],
+                                   "prediction_ids": []})
+        by_event[ekey]["sigs"].add(sig)
+        by_event[ekey]["seqs"].append(r["outcome_seq"])
+        by_event[ekey]["prediction_ids"].append(r["prediction_id"])
+    examples, duplicates_collapsed, conflicts = [], 0, 0
+    for ekey, item in sorted(by_event.items()):
+        if len(item["sigs"]) > 1:
+            conflicts += 1
+            rejected["conflicting_models_same_event"] = \
+                rejected.get("conflicting_models_same_event", 0) + 1
+            continue
+        r, arm, h = item["row"], item["arm"], item["row"]["horizon_s"]
+        duplicates_collapsed += len(item["seqs"]) - 1
+        groups[item["group"]]["examples"] += 1
+        move = r["candidate_side"] * (r["exit_vwap"] - r["entry_vwap"])
+        examples.append({
+            "asset": r["asset"], "session_date": r["session_date"],
+            "k": r["k"], "contract": r["contract"],
+            "source": r["source"], "candidate_side": r["candidate_side"],
+            "features": {arm: list(r["features"])},
+            "outcomes": {str(h): {"y": int(move > 0),
+                                  "entry_vwap": r["entry_vwap"],
+                                  "exit_vwap": r["exit_vwap"]}},
+            "_arm": arm, "_horizon_s": h,
+            "_first_outcome_seq": min(item["seqs"]),
+            "_prediction_ids": item["prediction_ids"]})
+    return {"examples": examples, "groups": groups,
+            "rejected": rejected,
+            "duplicates_collapsed": duplicates_collapsed,
+            "conflicts": conflicts,
+            "dataset_sha256": ds["dataset_sha256"],
+            "journal_head_sha256": journal.prev,
+            "journal_last_seq": len(journal.records) - 1}
+
+
+def merge_examples(cache, examples):
+    """Incorpora maduros compativeis ao cache cumulativo (copia);
+    evento ja no cache nao duplica (enriquece braco/horizonte
+    faltante); fonte/sessao separadas ja filtradas na construcao."""
+    events = json.loads(json.dumps(cache["events"]))
+    index = {(e["session_date"], e["k"]): e for e in events}
+    incorporated = enriched = duplicates_vs_cache = 0
+    for ex in examples:
+        key = (ex["session_date"], ex["k"])
+        arm, h = ex["_arm"], str(ex["_horizon_s"])
+        if key in index:
+            cur = index[key]
+            if arm in cur.get("features", {}) \
+                    and h in cur.get("outcomes", {}):
+                duplicates_vs_cache += 1; continue
+            cur.setdefault("features", {}).setdefault(
+                arm, ex["features"][arm])
+            cur.setdefault("outcomes", {}).setdefault(
+                h, ex["outcomes"][h])
+            enriched += 1; incorporated += 1; continue
+        ev = {k: v for k, v in ex.items() if not k.startswith("_")}
+        events.append(ev); index[key] = ev; incorporated += 1
+    sessions = sorted({e["session_date"] for e in events})
+    merged = dict(cache, events=events, sessions=sessions,
+                  coverage={str(h): sum(1 for e in events
+                                         if str(h) in e.get("outcomes", {}))
+                            for h in HORIZONS})
+    merged["cumulative_sha256"] = _sha_bytes(_canon(
+        sorted(events, key=lambda e: (e["session_date"], e["k"],
+                                      e.get("contract", "")))))
+    return merged, {"incorporated": incorporated, "enriched": enriched,
+                    "duplicates_vs_cache": duplicates_vs_cache,
+                    "cumulative_events": len(events),
+                    "cumulative_sessions": sessions}
+
+
+def read_checkpoint(path):
+    if not path or not os.path.exists(path):
+        return None
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def write_checkpoint_atomic(path, payload):
+    """Checkpoint atomico: temp no mesmo diretorio + fsync + replace
+    + fsync do diretorio. So chamado apos fit/persistencia com sucesso."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ckpt-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(payload, indent=1, sort_keys=True))
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return payload
+
+
+def persist_artifact(report, dataset, out_dir, previous_pin=None,
+                     estimator=None):
+    """Persiste estimador REAL (pickle, pin de bytes) + manifesto com
+    configuracao/pins/rollback, sem promocao. Sem challenger/
+    estimador, registra apenas o relatorio (estimator_persisted=False)."""
     os.makedirs(out_dir, exist_ok=True)
-    manifest = {"version": VERSION,
-                "challenger": report.get("challenger"),
-                "dataset_sha256": dataset["dataset_sha256"],
-                "journal_head_sha256": dataset["journal_head_sha256"],
+    challenger = report.get("challenger")
+    estimator_info = None
+    if estimator is not None and challenger is not None:
+        blob = pickle.dumps(estimator, protocol=4)
+        est_sha = _sha_bytes(blob)
+        est_name = "estimator-" + est_sha[:16] + ".pkl"
+        est_path = os.path.join(out_dir, est_name)
+        if not os.path.exists(est_path):
+            with open(est_path, "wb") as fh:
+                fh.write(blob); fh.flush(); os.fsync(fh.fileno())
+        estimator_info = {"file": est_name, "sha256": est_sha,
+                          "bytes": len(blob),
+                          "config": {k: challenger.get(k) for k in
+                                     ("arm", "horizon_s", "task",
+                                      "model", "threshold")},
+                          "final_fit": challenger.get("final_fit")}
+    manifest = {"version": VERSION, "challenger": challenger,
+                "estimator": estimator_info,
+                "estimator_persisted": estimator_info is not None,
+                "dataset_sha256": dataset.get("dataset_sha256"),
+                "journal_head_sha256": dataset.get("journal_head_sha256"),
                 "cache_sha256": report.get("cache_sha256"),
+                "cumulative_sha256": report.get("cumulative_sha256"),
                 "previous_pin_rollback": previous_pin,
                 "promotion_approved": False, "orders_sent": 0,
                 "status": "artifact_persisted_prospective_only"
-                if report.get("challenger") else
-                "no_challenger_report_only"}
+                if estimator_info else "no_challenger_report_only"}
     manifest["artifact_pin"] = _sha_bytes(_canon(manifest))
     path = os.path.join(out_dir,
                         "artifact-" + manifest["artifact_pin"][:16]
                         + ".json")
-    with open(path, "w") as fh:
-        fh.write(json.dumps(manifest, indent=1, sort_keys=True))
-        fh.flush(); os.fsync(fh.fileno())
+    write_checkpoint_atomic(path, manifest)
     return {"path": path, "artifact_pin": manifest["artifact_pin"],
+            "estimator_persisted": manifest["estimator_persisted"],
+            "estimator_sha256": estimator_info["sha256"]
+            if estimator_info else None,
             "status": manifest["status"]}
+
+
+def load_artifact(manifest_path, expected_pin=None):
+    """Recupera artefato verificando pin do manifesto e pin de bytes
+    do estimador ANTES de desserializar (arquivo local confiavel)."""
+    with open(manifest_path) as fh:
+        manifest = json.load(fh)
+    pin = manifest.pop("artifact_pin", None)
+    if _sha_bytes(_canon(manifest)) != pin:
+        raise ValueError("artifact_pin_divergente")
+    if expected_pin and pin != expected_pin:
+        raise ValueError("artifact_pin_esperado_divergente")
+    manifest["artifact_pin"] = pin
+    estimator = None
+    if manifest.get("estimator"):
+        est_path = os.path.join(os.path.dirname(
+            os.path.abspath(manifest_path)), manifest["estimator"]["file"])
+        blob = open(est_path, "rb").read()
+        if _sha_bytes(blob) != manifest["estimator"]["sha256"]:
+            raise ValueError("estimator_bytes_pin_divergente")
+        estimator = pickle.loads(blob)
+    return {"manifest": manifest, "estimator": estimator}
+
+
+def run_cycle(cache, journal_path=None, checkpoint_path=None,
+              artifact_dir=None, model_factory=None, window="expanding",
+              rolling_sessions=10, arms=ARMS, horizons=HORIZONS,
+              cache_source="Profit", min_new_matured=MIN_NEW_MATURED_REFIT,
+              static_fit=False, initial_last_refit_seq=-1):
+    """Gatilho ANTES do fit: sem novos labels maduros compativeis
+    desde o checkpoint, ZERO fits. Com novos, incorpora ao cache
+    cumulativo, treina, persiste estimador e so entao avanca o
+    checkpoint atomicamente. static_fit = fit historico autorizado
+    no cache pinado, sem journal/gatilho e sem avancar checkpoint."""
+    if static_fit or not journal_path:
+        report = train_horizons(cache, arms=arms, horizons=horizons,
+                                model_factory=model_factory,
+                                window=window,
+                                rolling_sessions=rolling_sessions)
+        report["cycle"] = {"mode": "static_historical_fit",
+                           "trigger_checked": False}
+        if artifact_dir:
+            report["artifact"] = persist_artifact(
+                report, {"dataset_sha256": None,
+                         "journal_head_sha256": None}, artifact_dir,
+                estimator=report.get("_challenger_estimator"))
+        return report
+    checkpoint_path = checkpoint_path or (journal_path + ".checkpoint.json")
+    checkpoint = read_checkpoint(checkpoint_path)
+    last_refit_seq = checkpoint["last_refit_seq"] if checkpoint \
+        else initial_last_refit_seq
+    journal = ExperienceJournal(journal_path)  # verifica hash-chain
+    built = build_training_examples(journal, cache["asset"], cache_source)
+    new_examples = [e for e in built["examples"]
+                    if e["_first_outcome_seq"] > last_refit_seq]
+    cycle = {"mode": "daily_experience_cycle", "trigger_checked": True,
+             "checkpoint_path": checkpoint_path,
+             "last_refit_seq_before": last_refit_seq,
+             "journal_last_seq": built["journal_last_seq"],
+             "journal_head_sha256": built["journal_head_sha256"],
+             "groups": built["groups"], "rejected": built["rejected"],
+             "duplicates_collapsed": built["duplicates_collapsed"],
+             "conflicts": built["conflicts"],
+             "compatible_examples_total": len(built["examples"]),
+             "new_matured_examples_since_checkpoint": len(new_examples),
+             "min_new_matured_refit": min_new_matured,
+             "dataset_sha256": built["dataset_sha256"]}
+    if len(new_examples) < min_new_matured:
+        return {"version": VERSION, "status": "no_fit_trigger_not_met",
+                "fits_executed": 0, "challenger": None,
+                "cache_sha256": cache["sha256"],
+                "examples_total": len(cache["events"]),
+                "cycle": cycle, "checkpoint_advanced": False,
+                "promotion_approved": False, "orders_sent": 0}
+    merged, merge_info = merge_examples(cache, built["examples"])
+    cycle.update(merge_info)
+    report = train_horizons(merged, arms=arms, horizons=horizons,
+                            model_factory=model_factory, window=window,
+                            rolling_sessions=rolling_sessions)
+    report["cycle"] = cycle
+    artifact = None
+    if artifact_dir:
+        artifact = persist_artifact(
+            report, built, artifact_dir,
+            previous_pin=(checkpoint or {}).get("artifact_pin"),
+            estimator=report.get("_challenger_estimator"))
+        report["artifact"] = artifact
+    # checkpoint SO apos fit + persistencia com sucesso
+    new_checkpoint = {
+        "last_refit_seq": built["journal_last_seq"],
+        "journal_head_sha256": built["journal_head_sha256"],
+        "dataset_sha256": built["dataset_sha256"],
+        "cache_sha256": cache["sha256"],
+        "cumulative_sha256": merged["cumulative_sha256"],
+        "artifact_pin": artifact["artifact_pin"] if artifact else None,
+        "fits_executed": report["fits_executed"],
+        "examples_total": report["examples_total"],
+        "promotion_approved": False, "orders_sent": 0}
+    write_checkpoint_atomic(checkpoint_path, new_checkpoint)
+    report["checkpoint"] = new_checkpoint
+    report["checkpoint_advanced"] = True
+    report["status"] = "fit_executed_checkpoint_advanced"
+    return report
 
 
 # ------------------------------------------------------------- testes
@@ -600,7 +953,10 @@ def _fixture_cache(n_sessions=14, per=80, asset="WDO"):
 
 class _StubModel:
     """Modelo fixture: score = primeira feature (sinal)."""
+    fit_count = 0
+
     def fit(self, X, y):
+        _StubModel.fit_count += 1
         self.classes_ = [0, 1]
         self.base_ = sum(y) / len(y)
         return self
@@ -734,6 +1090,111 @@ def self_test():
                   entry_vwap=5640.0, exit_vwap=5642.0)
         check(jj.dataset()["n"] == before + 1,
               "nova sessao aumenta dataset")
+        # ---- teste decisivo Chat 7752397294: gatilho antes do fit
+        jp3 = os.path.join(td, "journal3.jsonl")
+        ckpt = os.path.join(td, "checkpoint.json")
+        artdir = os.path.join(td, "artifacts")
+        j3 = ExperienceJournal(jp3)
+
+        def add_session(day, n=40, models=5):
+            for i in range(n):
+                signal = -0.9 + 1.8 * i / (n - 1)
+                k = 33300 + i * 100
+                for m in range(models):  # 5 modelos, mesmo evento
+                    rr = {"session_date": day, "asset": "WDO",
+                          "contract": "WDOF27", "k": k,
+                          "model_id": f"model{m}", "model_version": "v1",
+                          "model_pin": "pin1", "source": "Profit",
+                          "schema": "mini_original", "arm": "mini_original",
+                          "horizon_s": 60,
+                          "predicted_at_session_sec": k + 10,
+                          "p": 0.6, "side": 1, "candidate_side": 1,
+                          "decision": "prediction",
+                          "features": [signal, 0.0, 0.0, 0.0]}
+                    pid = j3.append_prediction(rr)["prediction_id"]
+                    j3.mature(pid, observed_at_session_sec=k + 71,
+                              entry_vwap=5640.0,
+                              exit_vwap=5640.0 + signal * 2)
+
+        factory = lambda t: {"stub": _StubModel()}
+        add_session("2026-12-16")
+        # tardia + precoce: registradas, inelegiveis, nao treinam
+        for t_off, tag in ((30, "late"), (5, "early")):
+            rr = {"session_date": "2026-12-16", "asset": "WDO",
+                  "contract": "WDOF27", "k": 40000, "model_id": tag,
+                  "model_version": "v1", "model_pin": "pin1",
+                  "source": "Profit", "schema": "mini_original",
+                  "arm": "mini_original", "horizon_s": 60,
+                  "predicted_at_session_sec": 40000 + t_off, "p": 0.6,
+                  "side": 1, "candidate_side": 1,
+                  "decision": "abstention", "reason": tag,
+                  "features": [0.5, 0.0, 0.0, 0.0]}
+            pid = j3.append_prediction(rr)["prediction_id"]
+            j3.mature(pid, observed_at_session_sec=40071,
+                      entry_vwap=5640.0, exit_vwap=5641.0)
+        _StubModel.fit_count = 0
+        cyc1 = run_cycle(cache, jp3, ckpt, artdir,
+                         model_factory=factory,
+                         arms=("mini_original",), horizons=(60,))
+        check(cyc1["fits_executed"] > 0
+              and _StubModel.fit_count == cyc1["fits_executed"],
+              "ciclo1 fit executado apos gatilho")
+        check(cyc1["cycle"]["new_matured_examples_since_checkpoint"] == 40
+              and cyc1["cycle"]["duplicates_collapsed"] == 160,
+              "5 modelos mesmo evento = 1 exemplo (dedupe)")
+        check(cyc1["cycle"]["rejected"].get(
+                  "ineligible_late_after_decision") == 1
+              and cyc1["cycle"]["rejected"].get(
+                  "ineligible_before_bin_close") == 1,
+              "tardia/precoce registradas inelegiveis")
+        check(cyc1["examples_total"] == len(cache["events"]) + 40
+              and cyc1["checkpoint_advanced"],
+              "nova sessao aumenta exemplos cumulativos")
+        check(cyc1["challenger"] is not None
+              and cyc1["artifact"]["estimator_persisted"],
+              "estimador real persistido")
+        loaded_art = load_artifact(cyc1["artifact"]["path"],
+                                   cyc1["artifact"]["artifact_pin"])
+        sample = [[0.8, 0.0, 0.0, 0.0], [-0.8, 0.0, 0.0, 0.0]]
+        task = cyc1["challenger"]["task"]
+        check(_predict(loaded_art["estimator"], task, sample)
+              == _predict(cyc1["_challenger_estimator"], task, sample),
+              "artefato recarregado predict identico")
+        ckpt_bytes = open(ckpt, "rb").read()
+        # segunda execucao sem novos labels: ZERO fits
+        _StubModel.fit_count = 0
+        cyc2 = run_cycle(cache, jp3, ckpt, artdir,
+                         model_factory=factory,
+                         arms=("mini_original",), horizons=(60,))
+        check(cyc2["fits_executed"] == 0 and _StubModel.fit_count == 0
+              and not cyc2["checkpoint_advanced"]
+              and open(ckpt, "rb").read() == ckpt_bytes,
+              "duas execucoes sem novos labels = zero fits")
+        # nova sessao: fit que falha NAO avanca checkpoint
+        add_session("2026-12-17")
+
+        def bad_factory(t):
+            raise RuntimeError("fit_falhou_fixture")
+        try:
+            run_cycle(cache, jp3, ckpt, artdir,
+                      model_factory=bad_factory,
+                      arms=("mini_original",), horizons=(60,))
+            check(False, "fit falho propaga erro")
+        except RuntimeError:
+            check(open(ckpt, "rb").read() == ckpt_bytes,
+                  "checkpoint so avanca apos sucesso")
+        cyc3 = run_cycle(cache, jp3, ckpt, artdir,
+                         model_factory=factory,
+                         arms=("mini_original",), horizons=(60,))
+        check(cyc3["fits_executed"] > 0
+              and cyc3["examples_total"]
+              == cyc1["examples_total"] + 40
+              and cyc3["challenger"]["final_fit"]["examples"]
+              > cyc1["challenger"]["final_fit"]["examples"],
+              "nova sessao aumenta exemplos usados no fit")
+        check(read_checkpoint(ckpt)["last_refit_seq"]
+              == cyc3["cycle"]["journal_last_seq"],
+              "checkpoint atomico no head do journal")
         # window rolling altera o fit (sessoes usadas)
         out_r = train_horizons(cache, arms=("mini_original",),
                                horizons=(10,), window="rolling",
@@ -753,52 +1214,70 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--cache")
     ap.add_argument("--cache-sha256")
+    ap.add_argument("--cache-source", default="Profit",
+                    help="fonte do cache; experiencias de outra fonte "
+                         "ficam separadas e nao entram neste fit")
     ap.add_argument("--out")
     ap.add_argument("--journal")
+    ap.add_argument("--checkpoint",
+                    help="checkpoint last_refit_seq (padrao: "
+                         "<journal>.checkpoint.json)")
+    ap.add_argument("--static-fit", action="store_true",
+                    help="fit historico autorizado no cache pinado, "
+                         "sem gatilho de journal")
+    ap.add_argument("--min-new-matured", type=int,
+                    default=MIN_NEW_MATURED_REFIT)
     ap.add_argument("--window", default="expanding",
                     choices=("expanding", "rolling"))
     ap.add_argument("--rolling-sessions", type=int, default=10)
     ap.add_argument("--dataset-out")
     ap.add_argument("--artifact-dir")
-    ap.add_argument("--last-refit-seq", type=int, default=-1)
+    ap.add_argument("--last-refit-seq", type=int, default=-1,
+                    help="seq inicial apenas se ainda nao ha checkpoint")
     ap.add_argument("--emit-schedule", action="store_true",
                     help="imprime especificacao do ciclo pos-pregao "
-                         "(nao instala agendamento)")
+                         "(descricao apenas, NAO instala agendamento)")
     a = ap.parse_args(argv)
     if a.self_test:
         return self_test()
-    if not a.cache:
-        ap.error("--cache obrigatorio (ou --self-test)")
     if a.emit_schedule:
         print(json.dumps({
             "cycle": "pos_pregao_fora_do_horario_execucao",
+            "installed": False,
+            "note": "descricao apenas; Galego instala a tarefa "
+                    "local na VM e confirma execucao",
             "steps": ["maturar outcomes", "dataset incremental",
-                      "refit se novos maduros>=30", "relatorio",
-                      "manter/rejeitar sem promocao automatica"],
+                      "gatilho: novos maduros compativeis>=30",
+                      "fit cumulativo", "persistir estimador/pin",
+                      "checkpoint atomico apos sucesso",
+                      "relatorio manter/rejeitar sem promocao"],
             "idempotent": True, "orders_sent": 0}, indent=1))
         return 0
+    if not a.cache:
+        ap.error("--cache obrigatorio (ou --self-test/--emit-schedule)")
     cache = load_cache(a.cache, a.cache_sha256)
-    report = train_horizons(cache, window=a.window,
-                            rolling_sessions=a.rolling_sessions)
-    if a.journal:
-        report["daily_pipeline"] = daily_pipeline_report(
-            a.journal, cache, a.window, a.last_refit_seq)
-        ds = ExperienceJournal(a.journal).dataset(
-            since_seq=a.last_refit_seq)
-        report["incremental_dataset"] = {
-            k: ds[k] for k in ("n", "sessions", "dataset_sha256",
-                               "journal_head_sha256")}
-        if a.dataset_out:
-            open(a.dataset_out, "w").write(
-                json.dumps(ds, indent=1, sort_keys=True))
-        if a.artifact_dir:
-            report["artifact"] = persist_artifact(report, ds,
-                                                  a.artifact_dir)
+    # Gatilho ANTES do fit quando ha journal (run_cycle); sem journal
+    # ou com --static-fit, fit historico estatico autorizado.
+    report = run_cycle(cache, journal_path=a.journal,
+                       checkpoint_path=a.checkpoint,
+                       artifact_dir=a.artifact_dir, window=a.window,
+                       rolling_sessions=a.rolling_sessions,
+                       cache_source=a.cache_source,
+                       min_new_matured=a.min_new_matured,
+                       static_fit=a.static_fit,
+                       initial_last_refit_seq=a.last_refit_seq)
+    report.pop("_challenger_estimator", None)
+    if a.dataset_out and a.journal:
+        ds = ExperienceJournal(a.journal).dataset()
+        open(a.dataset_out, "w").write(
+            json.dumps(ds, indent=1, sort_keys=True))
     text = json.dumps(report, indent=1, sort_keys=True)
     if a.out:
         open(a.out, "w").write(text)
     print(text[:4000])
-    print("challenger:", json.dumps(report["challenger"])[:500])
+    print("status:", report.get("status"),
+          "fits_executed:", report.get("fits_executed"))
+    print("challenger:", json.dumps(report.get("challenger"))[:500])
     return 0
 
 
