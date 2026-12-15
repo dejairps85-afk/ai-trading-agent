@@ -37,9 +37,15 @@ Nao reajusta modelo ativo a cada erro; promocao so prospectiva.
 import argparse, hashlib, json, math, os, random, sys
 from datetime import date
 
-VERSION = "qf-horizon-trainer-v1"
+VERSION = "qf-horizon-trainer-v2"
 CACHE_SCHEMA = "qf008_profit_event_cache_v1"
 SEEN = {"2026-12-14", "2026-12-15"}
+SEEN_MANIFEST = {
+    "2026-12-01": "selection", "2026-12-02": "selection",
+    "2026-12-03": "selection", "2026-12-04": "selection",
+    "2026-12-08": "selection", "2026-12-09": "selection",
+    "2026-12-10": "selection", "2026-12-11": "selection",
+    "2026-12-14": "seen_holdout", "2026-12-15": "seen_holdout"}
 HORIZONS = (10, 30, 60, 120, 300)
 ARMS = ("mini_original", "paired_original", "mini_extended",
         "paired_extended")
@@ -206,7 +212,15 @@ def _evaluate_selection(rows, h, asset):
 
 
 def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
-                   model_factory=None):
+                   model_factory=None, window="expanding",
+                   rolling_sessions=10):
+    if window not in ("expanding", "rolling"):
+        raise ValueError("window_invalida")
+    if window == "rolling":
+        keep = set(cache["sessions"][-rolling_sessions:])
+        cache = dict(cache, sessions=sorted(keep),
+                     events=[e for e in cache["events"]
+                             if e["session_date"] in keep])
     events, asset = cache["events"], cache["asset"]
     sessions = cache["sessions"]
     folds = make_folds(sessions)
@@ -324,65 +338,234 @@ def train_horizons(cache, arms=ARMS, horizons=HORIZONS,
             "selection_bias_warning": "validacao historica ja vista "
             "como selecao; nao e holdout novo",
             "main_slippage_ticks_total": MAIN_SLIP,
+            "window_hypothesis": window,
+            "seen_manifest": dict(sorted(SEEN_MANIFEST.items())),
             "results": results, "challenger": best,
             "promotion_approved": False, "orders_sent": 0}
 
 
 # ------------------------------------------------- pipeline diario
-class ExperienceJournal:
-    """Append-only hash-chain; previsao antes do label; dedupe."""
-    def __init__(self, path):
-        self.path, self.seen, self.prev = path, set(), "0" * 64
-        if os.path.exists(path):
-            for line in open(path):
-                if line.strip():
-                    rec = json.loads(line)
-                    self.prev = rec["record_sha256"]
-                    self.seen.add(rec["dedupe_key"])
+PREDICTION_FIELDS = ("session_date", "asset", "contract", "k",
+                     "model_id", "model_version", "model_pin",
+                     "source", "schema", "horizon_s",
+                     "predicted_at_session_sec", "decision", "side")
+MIN_NEW_MATURED_REFIT = 30
 
-    def append(self, rec):
-        key = "|".join(str(rec[f]) for f in
-                       ("session_date", "asset", "k", "model_id",
-                        "source"))
-        if key in self.seen:
-            return {"appended": False, "reason": "duplicate_experience"}
-        if rec["session_date"] in SEEN and rec.get("role") == "holdout":
-            raise ValueError("sessao_vista_nao_vira_holdout")
-        body = dict(rec, dedupe_key=key, prev_sha256=self.prev,
-                    label_matured=False)
+
+class ExperienceJournal:
+    """Eventos imutaveis prediction/abstention + outcome vinculados.
+
+    Hash-chain verificada ao reabrir (prev/hash/seq); dedupe inclui
+    fonte/contrato/horizonte/versao; maturacao so apos o desfecho
+    observado (segundo >= k+11+h); label antecipado recusado.
+    """
+    def __init__(self, path):
+        self.path, self.records, self.prev = path, [], "0" * 64
+        self.seen, self.outcomes = set(), {}
+        if os.path.exists(path):
+            with open(path) as fh:
+                for i, line in enumerate(fh):
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    self._verify(rec, i)
+                    self._index(rec)
+                    self.records.append(rec)
+                    self.prev = rec["record_sha256"]
+
+    def _verify(self, rec, seq):
+        if rec.get("seq") != seq:
+            raise ValueError(f"journal_seq_divergente:{seq}")
+        if rec.get("prev_sha256") != self.prev:
+            raise ValueError("journal_cadeia_quebrada")
+        body = {k: v for k, v in rec.items() if k != "record_sha256"}
+        if _sha_bytes(_canon(body)) != rec.get("record_sha256"):
+            raise ValueError("journal_hash_divergente_corrompido")
+
+    def _index(self, rec):
+        self.seen.add(rec["dedupe_key"])
+        if rec.get("event_type") == "outcome":
+            self.outcomes[rec["prediction_id"]] = rec
+
+    def _write(self, body):
+        body["seq"] = len(self.records)
+        body["prev_sha256"] = self.prev
         body["record_sha256"] = _sha_bytes(_canon(body))
         with open(self.path, "a") as fh:
             fh.write(json.dumps(body, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        self.seen.add(key)
+            fh.flush(); os.fsync(fh.fileno())
+        self._index(body); self.records.append(body)
         self.prev = body["record_sha256"]
-        return {"appended": True, "record_sha256": body["record_sha256"]}
+        return body
+
+    @staticmethod
+    def prediction_key(rec):
+        return "|".join(str(rec[f]) for f in
+                        ("source", "asset", "contract", "session_date",
+                         "k", "model_id", "model_version", "horizon_s"))
+
+    def append_prediction(self, rec):
+        for f in PREDICTION_FIELDS:
+            if rec.get(f) in (None, ""):
+                raise ValueError(f"prediction_campo_ausente:{f}")
+        if rec["decision"] not in ("prediction", "abstention"):
+            raise ValueError("decision_invalida")
+        if rec["horizon_s"] not in HORIZONS:
+            raise ValueError("horizonte_invalido")
+        if rec["side"] not in (1, -1, 0):
+            raise ValueError("side_invalido")
+        if not _finite(rec["predicted_at_session_sec"]) \
+                or rec["predicted_at_session_sec"] > rec["k"] + 11:
+            raise ValueError("timestamp_predicao_apos_decisao")
+        if rec.get("p") is not None and not (_finite(rec["p"])
+                                             and 0 <= rec["p"] <= 1):
+            raise ValueError("p_invalida")
+        if rec["session_date"] in SEEN and rec.get("role") == "holdout":
+            raise ValueError("sessao_vista_nao_vira_holdout")
+        key = "pred|" + self.prediction_key(rec)
+        if key in self.seen:
+            return {"appended": False, "reason": "duplicate_experience",
+                    "prediction_id": key}
+        body = dict(rec, event_type=rec["decision"], dedupe_key=key,
+                    prediction_id=key,
+                    seen_role=SEEN_MANIFEST.get(rec["session_date"]),
+                    orders_sent=0, promotion_approved=False)
+        body.pop("label_matured", None)  # maturidade e derivada
+        out = self._write(body)
+        return {"appended": True, "prediction_id": key,
+                "record_sha256": out["record_sha256"]}
+
+    # compat: append = prediction
+    def append(self, rec):
+        return self.append_prediction(rec)
+
+    def mature(self, prediction_id, *, observed_at_session_sec,
+               entry_vwap=None, exit_vwap=None, missing=False,
+               costs_brl=None, latency_ms=None):
+        pred = next((r for r in self.records
+                     if r.get("prediction_id") == prediction_id
+                     and r["event_type"] in ("prediction", "abstention")),
+                    None)
+        if pred is None:
+            raise ValueError("outcome_sem_prediction_vinculada")
+        key = "outcome|" + prediction_id
+        if key in self.seen:
+            return {"appended": False, "reason": "duplicate_outcome"}
+        deadline = pred["k"] + 11 + pred["horizon_s"]
+        if not _finite(observed_at_session_sec) \
+                or observed_at_session_sec < deadline:
+            raise ValueError("label_antecipado_antes_do_desfecho")
+        if not missing and not (_finite(entry_vwap)
+                                and _finite(exit_vwap)):
+            raise ValueError("outcome_precos_ausentes_ou_missing")
+        body = {"event_type": "outcome", "dedupe_key": key,
+                "prediction_id": prediction_id,
+                "session_date": pred["session_date"],
+                "asset": pred["asset"], "contract": pred["contract"],
+                "source": pred["source"], "horizon_s": pred["horizon_s"],
+                "observed_at_session_sec": observed_at_session_sec,
+                "entry_vwap": entry_vwap, "exit_vwap": exit_vwap,
+                "missing": bool(missing), "costs_brl": costs_brl,
+                "latency_ms": latency_ms,
+                "hypothetical_return_not_paper_fill": True,
+                "orders_sent": 0, "promotion_approved": False}
+        out = self._write(body)
+        return {"appended": True, "record_sha256": out["record_sha256"]}
+
+    def state(self):
+        preds = [r for r in self.records
+                 if r["event_type"] in ("prediction", "abstention")]
+        matured = [r for r in preds
+                   if r["prediction_id"] in self.outcomes
+                   and not self.outcomes[r["prediction_id"]]["missing"]]
+        missing = [r for r in preds
+                   if r["prediction_id"] in self.outcomes
+                   and self.outcomes[r["prediction_id"]]["missing"]]
+        return {"predictions": preds, "matured": matured,
+                "missing_outcome": missing,
+                "pending": [r for r in preds
+                            if r["prediction_id"] not in self.outcomes]}
+
+    def dataset(self, since_seq=-1):
+        """Dataset incremental verificavel: so maduros, com hash."""
+        st = self.state()
+        rows = []
+        for r in st["matured"]:
+            oc = self.outcomes[r["prediction_id"]]
+            if oc["seq"] <= since_seq:
+                continue
+            rows.append({"prediction_id": r["prediction_id"],
+                         "session_date": r["session_date"],
+                         "asset": r["asset"], "contract": r["contract"],
+                         "source": r["source"], "k": r["k"],
+                         "horizon_s": r["horizon_s"], "side": r["side"],
+                         "features": r.get("features"),
+                         "feature_schema": r.get("schema"),
+                         "entry_vwap": oc["entry_vwap"],
+                         "exit_vwap": oc["exit_vwap"],
+                         "outcome_seq": oc["seq"]})
+        rows.sort(key=lambda x: x["outcome_seq"])
+        return {"rows": rows, "n": len(rows),
+                "sessions": sorted({r["session_date"] for r in rows}),
+                "dataset_sha256": _sha_bytes(_canon(rows)),
+                "journal_head_sha256": self.prev,
+                "since_seq": since_seq}
 
 
-def daily_pipeline_report(journal_path, cache, window="expanding"):
-    """Relatorio do ciclo diario: novos/maduros/pendentes, drift,
-    decisao manter/rejeitar. Re-fit so com dados suficientes."""
-    records = []
-    if os.path.exists(journal_path):
-        records = [json.loads(l) for l in open(journal_path) if l.strip()]
-    matured = [r for r in records if r.get("label_matured")]
-    pending = [r for r in records if not r.get("label_matured")]
+def daily_pipeline_report(journal_path, cache, window="expanding",
+                          last_refit_seq=-1):
+    """Refit SOMENTE com novos labels maduros desde o ultimo refit;
+    sessoes antigas do cache nao autorizam refit sozinhas."""
+    journal = ExperienceJournal(journal_path)  # verifica cadeia
+    st = journal.state()
+    ds = journal.dataset(since_seq=last_refit_seq)
     by_source = {}
-    for r in records:
-        by_source.setdefault(r.get("source", "?"), 0)
-        by_source[r.get("source", "?")] += 1
-    enough = len(cache["sessions"]) >= 10
+    for r in st["predictions"]:
+        by_source[r["source"]] = by_source.get(r["source"], 0) + 1
+    new_matured = ds["n"]
+    enough = new_matured >= MIN_NEW_MATURED_REFIT
     return {"version": VERSION, "window_hypothesis": window,
-            "experiences_total": len(records),
-            "matured": len(matured), "pending_label": len(pending),
+            "experiences_total": len(st["predictions"]),
+            "matured": len(st["matured"]),
+            "missing_outcome": len(st["missing_outcome"]),
+            "pending_label": len(st["pending"]),
+            "new_matured_since_last_refit": new_matured,
+            "min_new_matured_refit": MIN_NEW_MATURED_REFIT,
             "by_source_separated": by_source,
             "cache_sessions": cache["sessions"],
+            "seen_manifest": dict(sorted(SEEN_MANIFEST.items())),
+            "dataset_sha256": ds["dataset_sha256"],
+            "journal_head_sha256": journal.prev,
             "refit_allowed": enough,
             "decision": "refit_challenger_shadow" if enough
-            else "keep_collecting_insufficient_data",
+            else "keep_collecting_no_new_matured_labels",
             "active_model_auto_adjusted": False,
             "promotion_approved": False, "orders_sent": 0}
+
+
+def persist_artifact(report, dataset, out_dir, previous_pin=None):
+    """Persiste manifesto/pin/rollback do challenger (sem promocao).
+    Sem challenger aprovado, registra apenas o relatorio."""
+    os.makedirs(out_dir, exist_ok=True)
+    manifest = {"version": VERSION,
+                "challenger": report.get("challenger"),
+                "dataset_sha256": dataset["dataset_sha256"],
+                "journal_head_sha256": dataset["journal_head_sha256"],
+                "cache_sha256": report.get("cache_sha256"),
+                "previous_pin_rollback": previous_pin,
+                "promotion_approved": False, "orders_sent": 0,
+                "status": "artifact_persisted_prospective_only"
+                if report.get("challenger") else
+                "no_challenger_report_only"}
+    manifest["artifact_pin"] = _sha_bytes(_canon(manifest))
+    path = os.path.join(out_dir,
+                        "artifact-" + manifest["artifact_pin"][:16]
+                        + ".json")
+    with open(path, "w") as fh:
+        fh.write(json.dumps(manifest, indent=1, sort_keys=True))
+        fh.flush(); os.fsync(fh.fileno())
+    return {"path": path, "artifact_pin": manifest["artifact_pin"],
+            "status": manifest["status"]}
 
 
 # ------------------------------------------------------------- testes
@@ -473,20 +656,92 @@ def self_test():
             check(False, "pin divergente recusa")
         except ValueError:
             check(True, "pin divergente recusa")
-        # journal dedupe + hash-chain + pipeline
+        # journal: prediction/outcome, dedupe, cadeia, maturacao
         jp = os.path.join(td, "journal.jsonl")
         j = ExperienceJournal(jp)
         rec = {"session_date": "2026-12-16", "asset": "WDO",
-               "k": 33300, "model_id": "champion", "source": "MT5",
-               "p": 0.61, "side": 1, "decision": "abstain",
-               "reason": "below_cut"}
-        check(j.append(rec)["appended"], "journal append")
-        check(not j.append(rec)["appended"], "journal dedupe")
-        rep = daily_pipeline_report(jp, cache)
-        check(rep["experiences_total"] == 1
-              and rep["pending_label"] == 1
+               "contract": "WDOG27", "k": 33300, "model_id": "champion",
+               "model_version": "v1", "model_pin": "pin1",
+               "source": "MT5", "schema": "obs21", "horizon_s": 60,
+               "predicted_at_session_sec": 33310, "p": 0.61, "side": 1,
+               "decision": "abstention", "reason": "below_cut",
+               "features": [0.1] * 21}
+        r1 = j.append_prediction(rec)
+        check(r1["appended"], "journal prediction append")
+        check(not j.append_prediction(rec)["appended"],
+              "journal dedupe contrato/horizonte/versao")
+        rec2 = dict(rec, contract="WDOF27")
+        check(j.append_prediction(rec2)["appended"],
+              "contrato diferente nao deduplica")
+        try:
+            j.mature(r1["prediction_id"],
+                     observed_at_session_sec=33300 + 11 + 59,
+                     entry_vwap=5640.0, exit_vwap=5641.0)
+            check(False, "label antecipado recusado")
+        except ValueError:
+            check(True, "label antecipado recusado")
+        check(j.mature(r1["prediction_id"],
+                       observed_at_session_sec=33300 + 11 + 60,
+                       entry_vwap=5640.0, exit_vwap=5641.0)["appended"],
+              "maturacao apos desfecho")
+        check(not j.mature(r1["prediction_id"],
+                           observed_at_session_sec=33400,
+                           entry_vwap=5640.0,
+                           exit_vwap=5641.0)["appended"],
+              "outcome duplicado idempotente")
+        j2 = ExperienceJournal(jp)  # reabre verificando cadeia
+        check(len(j2.records) == 3 and len(j2.state()["matured"]) == 1,
+              "recovery verifica hash-chain")
+        ds = j2.dataset()
+        check(ds["n"] == 1 and ds["dataset_sha256"],
+              "dataset incremental maduros")
+        # corrupcao detectada
+        lines = open(jp).read().splitlines()
+        bad = json.loads(lines[0]); bad["p"] = 0.99
+        open(jp, "w").write(json.dumps(bad) + "\n"
+                            + "\n".join(lines[1:]) + "\n")
+        try:
+            ExperienceJournal(jp)
+            check(False, "corrupcao detectada")
+        except ValueError:
+            check(True, "corrupcao detectada")
+        # refit so com novos maduros (cache antigo nao autoriza)
+        jp2 = os.path.join(td, "journal2.jsonl")
+        jj = ExperienceJournal(jp2)
+        for i in range(MIN_NEW_MATURED_REFIT):
+            rr = dict(rec, k=33300 + i * 100,
+                      predicted_at_session_sec=33310 + i * 100)
+            pid = jj.append_prediction(rr)["prediction_id"]
+            jj.mature(pid, observed_at_session_sec=rr["k"] + 71,
+                      entry_vwap=5640.0, exit_vwap=5641.0)
+        rep = daily_pipeline_report(jp2, cache)
+        check(rep["new_matured_since_last_refit"]
+              == MIN_NEW_MATURED_REFIT and rep["refit_allowed"]
               and not rep["active_model_auto_adjusted"],
-              "pipeline diario relatorio")
+              "refit so com novos labels maduros")
+        rep0 = daily_pipeline_report(jp2, cache,
+                                     last_refit_seq=10 ** 9)
+        check(not rep0["refit_allowed"], "sem novos maduros sem refit")
+        art = persist_artifact({"challenger": None,
+                                "cache_sha256": "x"}, jj.dataset(), td)
+        check(os.path.exists(art["path"]) and art["artifact_pin"],
+              "artefato/pin/rollback persistido")
+        # nova sessao aumenta dataset
+        before = jj.dataset()["n"]
+        rr = dict(rec, session_date="2026-12-17", k=33300)
+        pid = jj.append_prediction(rr)["prediction_id"]
+        jj.mature(pid, observed_at_session_sec=33371,
+                  entry_vwap=5640.0, exit_vwap=5642.0)
+        check(jj.dataset()["n"] == before + 1,
+              "nova sessao aumenta dataset")
+        # window rolling altera o fit (sessoes usadas)
+        out_r = train_horizons(cache, arms=("mini_original",),
+                               horizons=(10,), window="rolling",
+                               rolling_sessions=8,
+                               model_factory=lambda t: {"stub": _StubModel()})
+        check(len(out_r["sessions"]) == 8
+              and out_r["window_hypothesis"] == "rolling",
+              "window rolling altera fit")
     print(f"qf_horizon_trainer self-test {len(checks)}/{len(checks)} OK")
     for name, _ in checks:
         print(" -", name)
@@ -502,16 +757,43 @@ def main(argv=None):
     ap.add_argument("--journal")
     ap.add_argument("--window", default="expanding",
                     choices=("expanding", "rolling"))
+    ap.add_argument("--rolling-sessions", type=int, default=10)
+    ap.add_argument("--dataset-out")
+    ap.add_argument("--artifact-dir")
+    ap.add_argument("--last-refit-seq", type=int, default=-1)
+    ap.add_argument("--emit-schedule", action="store_true",
+                    help="imprime especificacao do ciclo pos-pregao "
+                         "(nao instala agendamento)")
     a = ap.parse_args(argv)
     if a.self_test:
         return self_test()
     if not a.cache:
         ap.error("--cache obrigatorio (ou --self-test)")
+    if a.emit_schedule:
+        print(json.dumps({
+            "cycle": "pos_pregao_fora_do_horario_execucao",
+            "steps": ["maturar outcomes", "dataset incremental",
+                      "refit se novos maduros>=30", "relatorio",
+                      "manter/rejeitar sem promocao automatica"],
+            "idempotent": True, "orders_sent": 0}, indent=1))
+        return 0
     cache = load_cache(a.cache, a.cache_sha256)
-    report = train_horizons(cache)
+    report = train_horizons(cache, window=a.window,
+                            rolling_sessions=a.rolling_sessions)
     if a.journal:
         report["daily_pipeline"] = daily_pipeline_report(
-            a.journal, cache, a.window)
+            a.journal, cache, a.window, a.last_refit_seq)
+        ds = ExperienceJournal(a.journal).dataset(
+            since_seq=a.last_refit_seq)
+        report["incremental_dataset"] = {
+            k: ds[k] for k in ("n", "sessions", "dataset_sha256",
+                               "journal_head_sha256")}
+        if a.dataset_out:
+            open(a.dataset_out, "w").write(
+                json.dumps(ds, indent=1, sort_keys=True))
+        if a.artifact_dir:
+            report["artifact"] = persist_artifact(report, ds,
+                                                  a.artifact_dir)
     text = json.dumps(report, indent=1, sort_keys=True)
     if a.out:
         open(a.out, "w").write(text)

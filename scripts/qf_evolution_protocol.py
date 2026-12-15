@@ -8,8 +8,15 @@ a ser holdout. Sem fit aqui, sem promoção automática, sem ordens.
 """
 import hashlib, json, math, os
 
-VERSION = "qf-evolution-protocol-v1"
+VERSION = "qf-evolution-protocol-v2"
 SEEN_SESSIONS = {"2026-12-14", "2026-12-15"}
+# Manifesto de sessoes ja vistas/usadas em selecao: nunca holdout novo.
+SEEN_MANIFEST = {
+    "2026-12-01": "selection", "2026-12-02": "selection",
+    "2026-12-03": "selection", "2026-12-04": "selection",
+    "2026-12-08": "selection", "2026-12-09": "selection",
+    "2026-12-10": "selection", "2026-12-11": "selection",
+    "2026-12-14": "seen_holdout", "2026-12-15": "seen_holdout"}
 PREREGISTERED_HORIZONS_S = (10, 30, 60, 120, 300)
 COSTS_BRL = {"WIN": 1.00, "WDO": 2.40}
 
@@ -37,12 +44,18 @@ class ExperienceMemory:
         if not (session_date and model_id and model_pin and track
                 and data_manifest_sha256):
             raise ValueError("experiencia_incompleta")
+        dedupe_key = "|".join((session_date, model_id, model_pin, track,
+                                data_manifest_sha256))
+        if any(e.get("dedupe_key") == dedupe_key for e in self.entries):
+            raise ValueError("experiencia_duplicada")
         e = {"seq": len(self.entries), "prev_hash": self._prev,
              "session_date": session_date, "model_id": model_id,
              "model_pin": model_pin, "track": track,
              "metrics": metrics,
              "data_manifest_sha256": data_manifest_sha256,
-             "seen_session": session_date in SEEN_SESSIONS,
+             "seen_session": session_date in SEEN_MANIFEST,
+             "seen_role": SEEN_MANIFEST.get(session_date),
+             "dedupe_key": dedupe_key,
              "notes": notes, "orders_sent": 0,
              "promotion_approved": False}
         e["entry_hash"] = hashlib.sha256(_canon(e)).hexdigest()
@@ -58,7 +71,7 @@ def aggregate_by_session(entries):
     for e in entries:
         key = (e["session_date"], e["model_id"], e["track"])
         a = out.setdefault(key, {"n": 0, "seen_session":
-                                 e["session_date"] in SEEN_SESSIONS})
+                                 e["session_date"] in SEEN_MANIFEST})
         a["n"] += 1
         for k, v in (e.get("metrics") or {}).items():
             if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -76,9 +89,10 @@ def walk_forward_windows(sessions, *, min_train=5, embargo=1):
         test = sessions[i]
         if test in SEEN_SESSIONS:
             continue  # já vista: nunca holdout novo
-        out.append({"train": sessions[:i - embargo],
+        validation = sessions[i - embargo - 1:i - embargo]
+        out.append({"train": sessions[:i - embargo - 1],
                     "embargo": sessions[i - embargo:i],
-                    "validation": sessions[i - embargo - 1:i - embargo],
+                    "validation": validation,
                     "test": test,
                     "calibration_scope": "train_validation_only",
                     "cut_selection_scope": "train_validation_only"})
@@ -121,7 +135,8 @@ def preregister_horizons(asset, horizons=PREREGISTERED_HORIZONS_S,
             "scope": "train_validation_only",
             "report": ["vantagem_vs_baseline", "incerteza", "cobertura",
                        "taxa_eventos", "drawdown", "custo"],
-            "seen_sessions_excluded_from_holdout": sorted(SEEN_SESSIONS)}
+            "seen_sessions_excluded_from_holdout": sorted(SEEN_MANIFEST),
+            "seen_manifest": dict(sorted(SEEN_MANIFEST.items()))}
 
 def _self_test():
     checks = []
@@ -155,6 +170,19 @@ def _self_test():
           "walk_forward_sem_holdout_visto")
     check(all(w["calibration_scope"] == "train_validation_only"
               for w in wf), "calibracao_so_treino_validacao")
+    check(all(not (set(w["train"]) & set(w["validation"]))
+              and not (set(w["train"]) & set(w["embargo"]))
+              and not (set(w["validation"]) & set(w["embargo"]))
+              and w["test"] not in w["train"] + w["validation"]
+              + w["embargo"] for w in wf),
+          "particoes_disjuntas_sem_overlap")
+    try:
+        m2.record(session_date="2026-12-16", model_id="obs",
+                  model_pin="p1", track="observavel",
+                  metrics={"scored": 100}, data_manifest_sha256="d2")
+        check(False, "experiencia_duplicada_recusada")
+    except ValueError:
+        check(True, "experiencia_duplicada_recusada")
     reg = ChallengerRegistry("obs-v1", "pin1")
     reg.register("obs-v2", "pin2", parent_id="obs-v1",
                  change="features fluxo")
