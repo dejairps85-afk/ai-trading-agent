@@ -26,7 +26,8 @@ import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v3"
+VERSION = "qf-mt5-calibration-shadow-v4"
+DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
 SCHEMAS = ("qf-mt5-observable-rf-v1", "qf008-rf-classifier-v1")
@@ -107,6 +108,25 @@ class ShadowJournal:
             os.fsync(self._fh.fileno())
         self.entries.append(entry)
         return entry
+
+    def ensure_header(self, header):
+        """Cabecalho seq0 fixa sessao/contrato/pins (Chat 7742810843).
+
+        Journal existente com cabecalho divergente (ou sem cabecalho)
+        e recusado: nao misturar sessoes/modelos no mesmo arquivo.
+        """
+        if not self.entries:
+            return self.append(dict(header, type="header",
+                                    version=VERSION))
+        first = self.entries[0]
+        if first.get("type") != "header":
+            raise ValueError("journal_sem_cabecalho_v4")
+        for field in ("session_date", "mini", "full", "asset",
+                      "hypothesis", "shift_seconds", "prospective",
+                      "model_pins"):
+            if first.get(field) != header.get(field):
+                raise ValueError("journal_cabecalho_divergente:" + field)
+        return first
 
     def close(self):
         if self._fh is not None:
@@ -254,8 +274,8 @@ def load_pinned_model(manifest, expected_sha256, allow_fixture=False):
         if arm is not None and ARM_FEATURE_COUNT.get(arm) != len(names):
             raise ValueError("feature_names_divergentes_do_braco")
     asset = manifest.get("asset")
-    if asset is not None and asset not in ECONOMICS:
-        raise ValueError("asset_invalido")
+    if asset not in ECONOMICS:
+        raise ValueError("asset_ausente_ou_invalido_sem_default")
     return manifest
 
 
@@ -313,17 +333,16 @@ def _outcome_for(outcomes, key, target):
 def shadow_inference(models, records, *, outcomes=None,
                      allow_fixture=False, prospective=False,
                      clock=None, journal=None, already_logged=None):
-    """Inferencia SHADOW v3 (Chat 7742674637).
+    """Inferencia SHADOW v4 (Chat 7742810843 / Galego 7742828051).
 
-    Timestamp REAL (UTC, clock injetavel p/ teste) registrado na
-    previsao/abstencao, com horario do evento, inicio/prazo do alvo
-    e atraso; decisao apos o inicio da janela alvo = atrasada e
-    INELEGIVEL (fora de candidatos/calibracao/markout). Semantica por
-    schema: observavel estima ALTA; QF008 estima ACERTO DO LADO
-    CANDIDATO (so p>=cut). Journal append-only opcional: previsao e
-    abstencao gravadas com contrato/pin/alvo/horizonte/lado/hash do
-    vetor; (modelo,key) em already_logged nao e re-predito.
-    outcomes retrospectivos => logged_before_outcome=False.
+    Fronteira causal: features do bin [k,k+10) (history <= k), alvo
+    comeca em k+11; margem de 1s. Timestamp de decisao medido APOS
+    inferencia e persistencia (append+fsync do journal): a entrada
+    nasce eligible=None e um ack prediction_persisted registra
+    persisted_at/eligible; sem ack, eligible=None nunca e prospectivo.
+    Sem journal, persisted_at = clock apos inferencia (memoria).
+    Semantica por schema inalterada; outcomes retrospectivos =>
+    logged_before_outcome=False.
     """
     clock = clock or time.time
     already = set(already_logged or ())
@@ -336,10 +355,38 @@ def shadow_inference(models, records, *, outcomes=None,
                   "skipped_already_logged": 0} for name in loaded}
     prediction_log = []
 
-    def log_entry(entry):
-        prediction_log.append(entry)
+    def log_entry(entry, target_start):
+        """Append+fsync primeiro; so depois timestamp/elegibilidade."""
+        stored = journal.append(entry) if journal is not None else entry
+        persisted_at = clock()
+        eligible = (persisted_at <= target_start
+                    if target_start is not None else None)
+        entry["persisted_at_epoch"] = persisted_at
+        entry["persisted_at_utc"] = _iso_utc(persisted_at)
+        entry["eligible"] = eligible
+        entry["late"] = eligible is False
+        entry["delay_vs_target_start_s"] = (
+            persisted_at - target_start
+            if target_start is not None else None)
+        entry["decision_timestamp"] = persisted_at
+        entry["logged_before_outcome"] = (
+            outcomes is None and
+            (entry.get("target_deadline_epoch") is None or
+             persisted_at < entry["target_deadline_epoch"]))
         if journal is not None:
-            journal.append(entry)
+            journal.append({
+                "type": "prediction_persisted", "model": entry["model"],
+                "key": entry["key"], "ref_seq": stored["seq"],
+                "ref_type": entry["type"],
+                "persisted_at_epoch": persisted_at,
+                "persisted_at_utc": entry["persisted_at_utc"],
+                "eligible": eligible,
+                "delay_vs_target_start_s":
+                    entry["delay_vs_target_start_s"],
+                "logged_before_outcome":
+                    entry["logged_before_outcome"]})
+        prediction_log.append(entry)
+        return eligible
 
     for rec in records:
         for name, manifest in loaded.items():
@@ -348,37 +395,8 @@ def shadow_inference(models, records, *, outcomes=None,
                 continue
             target = model_target(manifest)
             vec = (rec.get("features") or {}).get(name)
-            predicted_at = clock()
             target_start = rec.get("target_start_epoch")
             target_deadline = rec.get("target_deadline_epoch")
-            delay = (predicted_at - target_start
-                     if target_start is not None else None)
-            eligible = (predicted_at <= target_start
-                        if target_start is not None else None)
-            base = {"model": name, "key": rec["key"],
-                    "session": rec.get("session"), "bin": rec.get("bin"),
-                    "asset": manifest.get("asset") or rec.get("asset"),
-                    "contract": rec.get("contract"),
-                    "mini": rec.get("mini"), "full": rec.get("full"),
-                    "schema": manifest["schema"],
-                    "model_pin": manifest["manifest_sha256"],
-                    "target": target, "horizon_s": HORIZON_S,
-                    "event_timestamp_epoch":
-                        rec.get("event_timestamp_epoch"),
-                    "target_start_epoch": target_start,
-                    "target_deadline_epoch": target_deadline,
-                    "predicted_at_epoch": predicted_at,
-                    "predicted_at_utc": _iso_utc(predicted_at),
-                    "delay_vs_target_start_s": delay,
-                    "eligible": eligible,
-                    "late": eligible is False,
-                    "vector_sha256": _vector_sha256(vec)
-                    if vec is not None else None,
-                    "quality": rec.get("quality"),
-                    "prospective": bool(prospective),
-                    "logged_before_outcome": outcomes is None and
-                    (target_deadline is None or
-                     predicted_at < target_deadline)}
             side = None
             reason = None
             if vec is None:
@@ -398,14 +416,46 @@ def shadow_inference(models, records, *, outcomes=None,
                 else:
                     per[name]["latency_ms"].append(
                         (time.perf_counter() - t0) * 1000)
+            inference_at = clock()  # apos inferencia, antes de persistir
+            base = {"model": name, "key": rec["key"],
+                    "session": rec.get("session"), "bin": rec.get("bin"),
+                    "asset": manifest["asset"],
+                    "contract": rec.get("contract"),
+                    "mini": rec.get("mini"), "full": rec.get("full"),
+                    "schema": manifest["schema"],
+                    "model_pin": manifest["manifest_sha256"],
+                    "target": target, "horizon_s": HORIZON_S,
+                    "event_timestamp_epoch":
+                        rec.get("event_timestamp_epoch"),
+                    "feature_cutoff_epoch":
+                        rec.get("feature_cutoff_epoch"),
+                    "target_start_epoch": target_start,
+                    "target_deadline_epoch": target_deadline,
+                    "inference_completed_at_epoch": inference_at,
+                    "inference_completed_at_utc": _iso_utc(inference_at),
+                    "predicted_at_epoch": None,
+                    "persisted_at_epoch": None,
+                    "eligible": None, "late": False,
+                    "delay_vs_target_start_s": None,
+                    "vector_sha256": _vector_sha256(vec)
+                    if vec is not None else None,
+                    "quality": rec.get("quality"),
+                    "prospective": bool(prospective),
+                    "logged_before_outcome": None}
             if reason is not None:
                 per[name]["abstentions"][reason] += 1
                 log_entry(dict(base, type="abstention", reason=reason,
-                               candidate_side=side, probability=None))
+                               candidate_side=side, probability=None),
+                          target_start)
                 continue
+            row = dict(base, type="prediction", probability=p,
+                       candidate_side=side)
+            eligible = log_entry(row, target_start)
+            row["predicted_at_epoch"] = row["persisted_at_epoch"]
+            row["predicted_at_utc"] = row["persisted_at_utc"]
             if eligible is False:
                 per[name]["late"] += 1
-            else:
+            elif eligible is True:
                 per[name]["probabilities"].append(p)
                 for c in CUTS:
                     if target == TARGET_OBSERVABLE:
@@ -414,11 +464,7 @@ def shadow_inference(models, records, *, outcomes=None,
                                 "%.2f" % c] += 1
                     elif p >= c:
                         per[name]["candidates_by_cut"]["%.2f" % c] += 1
-            row = dict(base, type="prediction", probability=p,
-                       candidate_side=side,
-                       decision_timestamp=predicted_at)
             per[name]["rows"].append(row)
-            log_entry(row)
     out = {"version": VERSION, "mode": "shadow_only", "orders_sent": 0,
            "order_permission": False, "cut_selected": None,
            "prospective": bool(prospective),
@@ -428,7 +474,7 @@ def shadow_inference(models, records, *, outcomes=None,
         d, target = per[name], model_target(manifest)
         probs = d["probabilities"]
         entry = {"schema": manifest["schema"], "target": target,
-                 "asset": manifest.get("asset"),
+                 "asset": manifest["asset"],
                  "arm": manifest.get("arm"),
                  "training_cutoff": manifest.get("training_cutoff")
                  or manifest.get("artifact_cutoff"),
@@ -456,7 +502,7 @@ def shadow_inference(models, records, *, outcomes=None,
         if outcomes:
             ys, ps, events = [], [], []
             for row in d["rows"]:
-                if row["eligible"] is False:
+                if row["eligible"] is not True:
                     continue
                 oc = _outcome_for(outcomes, row["key"], target)
                 if oc is None:
@@ -485,22 +531,44 @@ def shadow_inference(models, records, *, outcomes=None,
 
 
 def journal_report(entries):
-    """Report SOMENTE do journal (sem re-predizer, Chat 7742674637).
+    """Report SOMENTE do journal (sem re-predizer).
 
-    Agrega previsoes elegiveis/atrasadas, abstencoes, distribuicao,
-    candidatos por corte (so elegiveis), calibracao/markout com
-    desfechos anexados e pendencias por alvo.
+    Elegibilidade vem do ack prediction_persisted (timestamp apos
+    inferencia+fsync); eligible=None (sem ack) NUNCA conta como
+    prospectivo/elegivel (Chat 7742810843). Cabecalho fixa
+    sessao/contrato/pins e e conferido contra as entradas.
     """
-    preds = [e for e in entries if e.get("type") == "prediction"]
-    abst = [e for e in entries if e.get("type") == "abstention"]
+    header = entries[0] if entries and \
+        entries[0].get("type") == "header" else None
+    acks = {}
+    for e in entries:
+        if e.get("type") == "prediction_persisted":
+            acks[e["ref_seq"]] = e
+    preds, abst = [], []
+    for e in entries:
+        if e.get("type") in ("prediction", "abstention"):
+            e = dict(e)
+            ack = acks.get(e.get("seq"))
+            if ack is not None:
+                e["eligible"] = ack.get("eligible")
+                e["persisted_at_epoch"] = ack.get("persisted_at_epoch")
+                e["delay_vs_target_start_s"] = ack.get(
+                    "delay_vs_target_start_s")
+                e["logged_before_outcome"] = ack.get(
+                    "logged_before_outcome")
+            (preds if e["type"] == "prediction" else abst).append(e)
     outcomes = {}
     for e in entries:
         if e.get("type") == "outcome":
             outcomes.setdefault(e["key"], {})[e["target"]] = e
     models = {}
+    unknown_total = 0
     for name in sorted({e["model"] for e in preds + abst}):
         rows = [e for e in preds if e["model"] == name]
-        elig = [e for e in rows if e.get("eligible") is not False]
+        elig = [e for e in rows if e.get("eligible") is True]
+        late = [e for e in rows if e.get("eligible") is False]
+        unknown = [e for e in rows if e.get("eligible") is None]
+        unknown_total += len(unknown)
         probs = [e["probability"] for e in elig]
         target = rows[0]["target"] if rows else None
         cand = {"%.2f" % c: 0 for c in CUTS}
@@ -512,13 +580,21 @@ def journal_report(entries):
                         cand["%.2f" % c] += 1
                 elif e["probability"] >= c:
                     cand["%.2f" % c] += 1
-        entry = {"target": target, "asset": rows[0].get("asset")
-                 if rows else None,
+        delays = [e["delay_vs_target_start_s"] for e in elig
+                  if e.get("delay_vs_target_start_s") is not None]
+        entry = {"target": target,
+                 "asset": rows[0].get("asset") if rows else None,
                  "inferences_eligible": len(elig),
-                 "late_ineligible": len(rows) - len(elig),
+                 "late_ineligible": len(late),
+                 "eligibility_unknown": len(unknown),
                  "abstentions": dict(Counter(
                      e["reason"] for e in abst if e["model"] == name)),
                  "candidates_by_cut_reported_only": cand,
+                 "decision_delay_vs_target_start_s": (
+                     {"min": min(delays), "max": max(delays),
+                      "mean": sum(delays) / len(delays),
+                      "note": "persistido - inicio alvo; elegivel <= 0"}
+                     if delays else None),
                  "probability_distribution": (
                      {"min": min(probs), "max": max(probs),
                       "mean": sum(probs) / len(probs)} if probs else None)}
@@ -534,21 +610,32 @@ def journal_report(entries):
             events.append((e, oc))
         entry["pending_outcomes_by_target"] = dict(pending)
         if ys:
+            if entry["asset"] not in ECONOMICS:
+                raise ValueError("asset_ausente_sem_default:" + name)
             entry["posterior_calibration"] = calibration_report(ys, ps)
             entry["posterior_outcomes"] = len(ys)
-            fake = {"asset": entry["asset"] or "WDO"}
-            entry["markout_by_cut"] = _markout_by_cut(fake, target,
-                                                      events)
+            entry["markout_by_cut"] = _markout_by_cut(
+                {"asset": entry["asset"]}, target, events)
         models[name] = entry
+    prospective = bool(header and header.get("prospective")
+                       and unknown_total == 0)
     return {"version": VERSION, "mode": "shadow_only",
             "source": "journal_sem_repredicao", "orders_sent": 0,
             "order_permission": False, "cut_selected": None,
+            "prospective": prospective,
+            "eligibility_unknown_total": unknown_total,
+            "journal_header": ({k: header.get(k) for k in (
+                "session_date", "mini", "full", "asset", "hypothesis",
+                "shift_seconds", "prospective", "model_pins")}
+                if header else None),
             "journal_entries": len(entries), "models": models}
 
 
 def _markout_by_cut(manifest, target, events):
     """Markout liquido por corte/slippage, sem sobrepor [k+11,k+21)."""
-    asset = manifest.get("asset") or "WDO"
+    asset = manifest.get("asset")
+    if asset not in ECONOMICS:
+        raise ValueError("asset_ausente_sem_default")
     eco = ECONOMICS[asset]
     result = {}
     for cut in CUTS:
@@ -618,16 +705,22 @@ def common_universe_experiment(tracks, *, target_definition):
 
 
 class Mt5ShadowRunner:
-    """Ligacao read-only MT5 -> shadow v3 (Chat 7742674637).
+    """Ligacao read-only MT5 -> shadow v4 (Chat 7742810843).
 
     - Conta DEMO reconfirmada a CADA poll (fail-closed).
     - copy_ticks_range None (erro, com last_error + reconexao via
       initialize e 1 retry) distinto de lista vazia (sem ticks).
     - Tick de outra sessao (data deslocada != session_date) contado
       e fora do buffer; contrato/modelo/asset/corte validados.
-    - Bins 10s emitidos uma vez apos AMBOS os watermarks >= k+11;
-      previsao com timestamp real, atraso e elegibilidade; journal
-      append-only persistente (recuperacao sem re-predizer).
+    - Bins 10s emitidos uma vez apos AMBOS os watermarks >= k+10
+      (fechamento causal [k,k+10); alvo comeca k+11, margem 1s;
+      ticks do alvo nunca entram nas features do bin).
+    - Identidade DEMO autorizada (login/servidor/modo, hash sem
+      registrar login) reconfirmada a cada poll, antes de CADA perna
+      e apos initialize() antes de retry: identidade mudou = zero
+      consultas seguintes, poll descartado (Galego 7742828051).
+    - Journal com cabecalho seq0 (sessao/contrato/pins); timestamp
+      de decisao apos inferencia+fsync (ack no journal).
     - Desfecho: VWAP de entrada = segundo k+11 [k+11,k+12), saida =
       segundo k+21 [k+21,k+22) (treinador original prices[sec]);
       so congela com AMBOS os watermarks >= k+22 e precos presentes;
@@ -639,7 +732,8 @@ class Mt5ShadowRunner:
     def __init__(self, mt5, models, *, mini, full, session_date,
                  shift_seconds, hypothesis, allow_fixture=False,
                  prospective=False, retention_s=900,
-                 journal_path=None, clock=None):
+                 journal_path=None, clock=None,
+                 poll_interval_s=DEFAULT_POLL_INTERVAL_S):
         from qf_mt5_shadow_link import confirm_demo, validate_pair
         self.asset = validate_pair(mini, full)
         datetime.strptime(session_date, "%Y-%m-%d")
@@ -650,7 +744,13 @@ class Mt5ShadowRunner:
         self.allow_fixture, self.prospective = allow_fixture, prospective
         self.retention_s = retention_s
         self.clock = clock or time.time
+        self.poll_interval_s = poll_interval_s
+        if prospective and not 0 < poll_interval_s < 1.0:
+            raise ValueError("polling_prospectivo_deve_caber_margem_1s")
         self.demo = confirm_demo(mt5)
+        if not self.demo["demo_confirmed"]:
+            raise ValueError("conta_demo_nao_confirmada_fail_closed")
+        self.demo_identity = self._demo_identity()
         self.buffers = {mini: [], full: []}
         self.watermarks_msc = {mini: None, full: None}
         self.emitted_bins = set()
@@ -662,7 +762,7 @@ class Mt5ShadowRunner:
         self.pending_outcomes = {}
         for name, (manifest, pin) in models.items():
             load_pinned_model(manifest, pin, allow_fixture=allow_fixture)
-            if manifest.get("asset") not in (None, self.asset):
+            if manifest.get("asset") != self.asset:
                 raise ValueError("modelo_asset_divergente:" + name)
             cutoff = manifest.get("training_cutoff") or \
                 manifest.get("artifact_cutoff")
@@ -671,7 +771,43 @@ class Mt5ShadowRunner:
                                  + name)
         self.journal = ShadowJournal(journal_path) if journal_path \
             else ShadowJournal(None)
+        self.journal.ensure_header({
+            "session_date": session_date, "mini": mini, "full": full,
+            "asset": self.asset, "hypothesis": hypothesis,
+            "shift_seconds": shift_seconds,
+            "prospective": bool(prospective),
+            "poll_interval_s": poll_interval_s,
+            "demo_identity_sha256": self.demo_identity,
+            "model_pins": {name: pin for name, (_m, pin)
+                           in sorted(models.items())},
+            "created_at_epoch": self.clock()})
         self._recover()
+
+    def _demo_identity(self):
+        """Hash da identidade autorizada; login nunca registrado."""
+        from qf_mt5_shadow_link import confirm_demo
+        demo = confirm_demo(self.mt5)
+        account = self.mt5.account_info() \
+            if hasattr(self.mt5, "account_info") else None
+        login = getattr(account, "login", None)
+        if isinstance(account, dict):
+            login = account.get("login")
+        identity = _canonical_sha256({
+            "login": login, "server": demo["account_server"],
+            "trade_mode": demo["account_trade_mode"]})
+        return identity if demo["demo_confirmed"] else None
+
+    def _reconfirm_demo_identity(self, stage):
+        """Zero consultas se identidade DEMO mudou (Galego 7742828051)."""
+        from qf_mt5_shadow_link import confirm_demo
+        self.demo = confirm_demo(self.mt5)
+        identity = self._demo_identity()
+        if not self.demo["demo_confirmed"] or \
+                identity != self.demo_identity:
+            self.counters["demo_identity_lost_" + stage] += 1
+            raise ValueError(
+                "identidade_demo_alterada_fail_closed:" + stage)
+        return True
 
     def _recover(self):
         """Reinicio: bins/modelos do journal nao sao re-preditos."""
@@ -789,6 +925,9 @@ class Mt5ShadowRunner:
                 except Exception:
                     ok = False
                 if ok:
+                    # ANTES do retry: initialize pode ter reconectado
+                    # em conta real; identidade mudou = zero consultas.
+                    self._reconfirm_demo_identity("apos_initialize")
                     self.counters["mt5_reconnected"] += 1
                     raw = self.mt5.copy_ticks_range(
                         symbol, from_epoch, to_epoch, flag_all)
@@ -801,14 +940,11 @@ class Mt5ShadowRunner:
         return rows
 
     def poll(self, *, from_epoch, to_epoch):
-        from qf_mt5_shadow_link import confirm_demo
-        self.demo = confirm_demo(self.mt5)
-        if not self.demo["demo_confirmed"]:
-            self.counters["demo_lost_polls"] += 1
-            raise ValueError("conta_demo_nao_confirmada_fail_closed")
+        self._reconfirm_demo_identity("inicio_poll")
         self.polls += 1
         self._beat("coletor")
         for symbol in (self.mini, self.full):
+            self._reconfirm_demo_identity("antes_perna_" + symbol)
             self._ingest(symbol, self._copy(symbol, from_epoch,
                                             to_epoch))
         self._beat("ingestao")
@@ -876,7 +1012,7 @@ class Mt5ShadowRunner:
         cand = candidates(prof_mini["bins"])
         records = []
         for k in sorted(obs_mini["bins"]):
-            if k in self.emitted_bins or watermark_sec < k + 11:
+            if k in self.emitted_bins or watermark_sec < k + 10:
                 continue
             self.emitted_bins.add(k)
             features, sides = {}, {}
@@ -902,6 +1038,7 @@ class Mt5ShadowRunner:
                 "mini": self.mini, "full": self.full,
                 "features": features, "candidate_sides": sides,
                 "event_timestamp_epoch": self._session_epoch(k + 10),
+                "feature_cutoff_epoch": self._session_epoch(k + 10),
                 "target_start_epoch": self._session_epoch(k + 11),
                 "target_deadline_epoch": self._session_epoch(k + 22),
                 "quality": {
@@ -974,7 +1111,7 @@ class Mt5ShadowRunner:
                                  self.pending_outcomes.items()},
             "journal_path": self.journal.path,
             "prospective": self.prospective}
-        result["prospective"] = self.prospective
+        result["prospective_declared"] = self.prospective
         return result
 
 
@@ -1040,7 +1177,10 @@ def self_test():
     # -> observavel y=1, braco QF008 y=0; p alto nos dois.
     vec_obs = [0.0] * 21
     rec = {"key": "s|33300", "session": "s", "bin": 33300,
-           "decision_timestamp": 33311,
+           "event_timestamp_epoch": 33310,
+           "feature_cutoff_epoch": 33310,
+           "target_start_epoch": 33311,
+           "target_deadline_epoch": 33322,
            "features": {"obs": vec_obs, "bits": [0.0, 0, 0, -1]},
            "candidate_sides": {"bits": -1}}
     outcomes = {"s|33300": {
@@ -1049,7 +1189,8 @@ def self_test():
         TARGET_QF008: {"entry_vwap": 5640.0, "exit_vwap": 5642.0,
                        "horizon_s": 10, "candidate_side": -1}}}
     shadow = shadow_inference(models, [rec], outcomes=outcomes,
-                              allow_fixture=True)
+                              allow_fixture=True,
+                              clock=lambda: 33310.5)
     check(shadow["models"]["obs"]["posterior_calibration"]
           ["positive_rate"] == 1.0, "obs_y1_preco_subiu")
     check(shadow["models"]["bits"]["posterior_calibration"]
@@ -1060,9 +1201,12 @@ def self_test():
           and shadow["orders_sent"] == 0, "log_antes_desfecho_sem_ordem")
     # p baixo QF008 nao vira entrada contraria
     rec_low = dict(rec, key="s|33310", bin=33310,
+                   target_start_epoch=33321,
+                   target_deadline_epoch=33332,
                    features={"obs": [1.0] + [0.0] * 20,
                              "bits": [1.0, 0, 0, -1]})
-    low = shadow_inference(models, [rec_low], allow_fixture=True)
+    low = shadow_inference(models, [rec_low], allow_fixture=True,
+                           clock=lambda: 33320.5)
     check(low["models"]["bits"]["candidates_by_cut_reported_only"]
           ["0.60"] == 0, "bits_p_baixo_nao_contrario")
     check(low["models"]["obs"]["candidates_by_cut_reported_only"]
@@ -1070,6 +1214,7 @@ def self_test():
     # desfecho antigo sem alvo recusado
     try:
         shadow_inference(models, [rec], allow_fixture=True,
+                         clock=lambda: 33310.5,
                          outcomes={"s|33300": {"y": 1,
                                                "markout_brl": 5.0}})
         check(False, "desfecho_sem_alvo_recusado")
@@ -1126,9 +1271,12 @@ def _runner_self_test(check, models):
         ACCOUNT_TRADE_MODE_DEMO = 0
         demo = True
         fail_once = False
+        reconnect_real = False
+        copy_calls = 0
 
         def account_info(self):
             return type("A", (), {
+                "login": 123456 if self.demo else 999999,
                 "trade_mode": 0 if self.demo else 2,
                 "server": "ClearInvestimentos-DEMO" if self.demo
                 else "ClearInvestimentos-REAL",
@@ -1142,9 +1290,12 @@ def _runner_self_test(check, models):
             return (-1, "fixture_erro")
 
         def initialize(self):
+            if self.reconnect_real:
+                self.demo = False
             return True
 
         def copy_ticks_range(self, symbol, frm, to, flags):
+            self.copy_calls += 1
             if self.fail_once:
                 self.fail_once = False
                 return None
@@ -1238,6 +1389,111 @@ def _runner_self_test(check, models):
           and late["prediction_log"][0]["logged_before_outcome"]
           is False, "atraso_e_log_retrospectivo")
 
+    # --- v4 (Chat 7742810843 / Galego 7742828051) ---
+    no_asset = _fixture_model(); del no_asset["asset"]
+    no_asset["manifest_sha256"] = _canonical_sha256(
+        {k: v for k, v in no_asset.items() if k != "manifest_sha256"})
+    try:
+        load_pinned_model(no_asset, no_asset["manifest_sha256"],
+                          allow_fixture=True)
+        check(False, "asset_ausente_sem_default")
+    except ValueError:
+        check(True, "asset_ausente_sem_default")
+    # eligible=None (sem ack) nunca prospectivo
+    rep_none = journal_report([
+        {"type": "header", "session_date": "2026-12-16",
+         "mini": "WDOF27", "full": "DOLF27", "asset": "WDO",
+         "prospective": True, "model_pins": {}},
+        {"type": "prediction", "seq": 1, "model": "obs",
+         "key": "2026-12-16|33300", "target": TARGET_OBSERVABLE,
+         "asset": "WDO", "probability": 0.9, "eligible": None,
+         "candidate_side": None}])
+    check(rep_none["prospective"] is False and
+          rep_none["models"]["obs"]["eligibility_unknown"] == 1 and
+          rep_none["models"]["obs"]["inferences_eligible"] == 0,
+          "eligible_none_nao_prospectivo")
+    with tempfile.TemporaryDirectory() as td:
+        # timestamp apos persistencia: inferencia antes do alvo,
+        # fsync depois -> atrasado/inelegivel, ack no journal
+        times = iter([33310.8, 33311.2, 33310.8, 33311.2])
+        journal = ShadowJournal(os.path.join(td, "j.jsonl"))
+        journal.ensure_header({
+            "session_date": "2026-12-16", "mini": "WDOF27",
+            "full": "DOLF27", "asset": "WDO", "hypothesis": "fx",
+            "shift_seconds": 0, "prospective": True,
+            "model_pins": {n: pin for n, (_m, pin) in models.items()}})
+        timed = shadow_inference(
+            models, [dict(late_rec, target_start_epoch=33311,
+                          target_deadline_epoch=33322)],
+            allow_fixture=True, prospective=True,
+            clock=lambda: next(times), journal=journal)
+        check(timed["models"]["obs"]["late_ineligible"] == 1 and
+              timed["prediction_log"][0]["persisted_at_epoch"] == 33311.2
+              and timed["prediction_log"][0][
+                  "inference_completed_at_epoch"] == 33310.8,
+              "timestamp_apos_persistencia")
+        check(any(e["type"] == "prediction_persisted" and
+                  e["eligible"] is False for e in journal.entries),
+              "ack_persistencia_no_journal")
+        journal.close()
+        # bin liberado no fechamento k+10 (watermark sec10), margem 1s;
+        # tick do alvo (sec11, preco extremo) nao muda a previsao
+        probs = []
+        for label, to_epoch in (("sem_alvo", base + 11),
+                                ("com_alvo", base + 12)):
+            if label == "com_alvo":
+                mini_ticks[11] = tick(11, 9999.0, 300, buy)
+            r = Mt5ShadowRunner(
+                FakeMT5(), models, mini="WDOF27", full="DOLF27",
+                session_date="2026-12-16", shift_seconds=0,
+                hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+                prospective=True, poll_interval_s=0.2,
+                journal_path=os.path.join(td, label + ".jsonl"),
+                clock=lambda: base + 10.5)
+            r.poll(from_epoch=base, to_epoch=to_epoch)
+            rows = [e for e in r.prediction_log
+                    if e["bin"] == 33300 and e["model"] == "obs"]
+            check(len(rows) == 1 and rows[0]["eligible"] is True,
+                  "bin_liberado_k10_" + label)
+            probs.append(rows[0]["probability"])
+            check(r.journal.entries[0]["type"] == "header" and
+                  r.journal.entries[0]["model_pins"] ==
+                  {n: pin for n, (_m, pin) in models.items()},
+                  "journal_header_pins_" + label)
+            r.journal.close()
+            if label == "com_alvo":
+                mini_ticks[11] = tick(11, 5640.0, 300, buy)
+        check(probs[0] == probs[1], "tick_alvo_nao_entra_features")
+        # cabecalho divergente recusado no reinicio
+        try:
+            Mt5ShadowRunner(
+                FakeMT5(), models, mini="WDOF27", full="DOLF27",
+                session_date="2026-12-17", shift_seconds=0,
+                hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+                journal_path=os.path.join(td, "sem_alvo.jsonl"),
+                clock=lambda: base + 10.5)
+            check(False, "journal_header_divergente_recusado")
+        except ValueError:
+            check(True, "journal_header_divergente_recusado")
+        # Galego: None -> initialize reconecta REAL -> zero consultas
+        fake_real = FakeMT5()
+        fake_real.fail_once = True
+        fake_real.reconnect_real = True
+        r_real = Mt5ShadowRunner(
+            fake_real, models, mini="WDOF27", full="DOLF27",
+            session_date="2026-12-16", shift_seconds=0,
+            hypothesis="rotulo_bruto_fixture", allow_fixture=True,
+            journal_path=os.path.join(td, "real.jsonl"),
+            clock=lambda: base + 10.5)
+        try:
+            r_real.poll(from_epoch=base, to_epoch=base + 60)
+            check(False, "reconexao_real_bloqueia")
+        except ValueError:
+            check(True, "reconexao_real_bloqueia")
+        check(fake_real.copy_calls == 1,
+              "zero_consultas_apos_reconectar_real")
+        r_real.journal.close()
+
 
 def _load_models_manifest(path):
     """Manifesto de modelos: {models:{nome:{manifest|manifest_path,pin}}}."""
@@ -1274,7 +1530,8 @@ def main(argv=None):
     ap.add_argument("--hypothesis")
     ap.add_argument("--journal")
     ap.add_argument("--polls", type=int, default=1)
-    ap.add_argument("--poll-interval-s", type=float, default=5.0)
+    ap.add_argument("--poll-interval-s", type=float,
+                    default=DEFAULT_POLL_INTERVAL_S)
     ap.add_argument("--window-s", type=int, default=900)
     ap.add_argument("--prospective", action="store_true")
     args = ap.parse_args(argv)
@@ -1293,6 +1550,8 @@ def main(argv=None):
         if not mt5.initialize():
             raise SystemExit("mt5_initialize_falhou:%s"
                              % (mt5.last_error(),))
+        if args.prospective and not 0 < args.poll_interval_s < 1.0:
+            ap.error("polling prospectivo deve caber na margem de 1s")
         runner = Mt5ShadowRunner(
             mt5, _load_models_manifest(args.models_manifest),
             mini=args.mini, full=args.full,
@@ -1300,14 +1559,17 @@ def main(argv=None):
             shift_seconds=args.shift_seconds,
             hypothesis=args.hypothesis,
             allow_fixture=args.allow_fixture,
-            prospective=args.prospective, journal_path=args.journal)
+            prospective=args.prospective, journal_path=args.journal,
+            poll_interval_s=args.poll_interval_s)
+        next_poll = time.monotonic()
         for i in range(args.polls):
             now_raw = int(time.time()) - args.shift_seconds
             print(json.dumps(runner.poll(
                 from_epoch=now_raw - args.window_s,
                 to_epoch=now_raw + 60), ensure_ascii=False))
+            next_poll += args.poll_interval_s
             if i + 1 < args.polls:
-                time.sleep(args.poll_interval_s)
+                time.sleep(max(0.0, next_poll - time.monotonic()))
         out = runner.report()
         runner.journal.close()
     elif args.shadow_json:
