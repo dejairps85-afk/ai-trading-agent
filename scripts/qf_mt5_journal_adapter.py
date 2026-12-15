@@ -13,8 +13,10 @@ PROPRIO -- nao aponta cache Profit e chama isso aprendizado MT5.
 - Observavel 21 e 4 bracos QF008 com schema/versao/pin do modelo;
   vetor de features exigido para treinar (journal antigo so com
   hash e contado como sem_features, nao inventa vetor).
-- Labels so de outcome posterior verificado no journal (VWAP
-  k+11/k+21, horizonte 10s); sem outcome = pendente, nao maturado.
+- Labels so de outcome posterior verificado no journal, por
+  horizonte real 10/30/60/120/300s (entrada k+11, saida
+  k+11+h); label de um horizonte nunca e replicado para outro;
+  sem outcome daquele horizonte = pendente daquele horizonte.
 - Idempotente: reexecutar nao duplica experiencia nem outcome.
 - build_mt5_cache: eventos maduros deduplicados por contrato/
   sessao/k viram cache qf_mt5_event_cache_v1 + manifesto com
@@ -31,7 +33,7 @@ from qf_horizon_trainer import (ARM_DIMS, HORIZONS, MT5_CACHE_SCHEMA,
 from qf_mt5_calibration_shadow import (ShadowJournal, TARGET_OBSERVABLE,
                                        TARGET_QF008)
 
-VERSION = "qf-mt5-journal-adapter-v1"
+VERSION = "qf-mt5-journal-adapter-v2"
 OBSERVABLE_SCHEMA = "qf-mt5-observable-rf-v1"
 QF008_SCHEMA = "qf008-rf-classifier-v1"
 
@@ -64,13 +66,17 @@ def adapt_shadow_journal(shadow_path, experience_path):
     outcomes = {}
     for e in entries:
         if e.get("type") == "outcome":
-            outcomes.setdefault(e["key"], {})[e["target"]] = e
+            h = e.get("horizon_s") or 10
+            outcomes.setdefault(e["key"], {}).setdefault(
+                e["target"], {})[h] = e
     journal = ExperienceJournal(experience_path)
     counts = {"decisions": 0, "predictions": 0, "abstentions": 0,
               "eligible": 0, "late": 0, "unknown_eligibility": 0,
               "appended": 0, "duplicates": 0, "outcomes_matured": 0,
               "outcomes_duplicate": 0, "pending_no_outcome": 0,
               "without_features": 0, "without_arm": 0,
+              "outcomes_by_horizon": {str(h): 0 for h in HORIZONS},
+              "pending_by_horizon": {str(h): 0 for h in HORIZONS},
               "header_session": header.get("session_date"),
               "mini": header.get("mini"), "full": header.get("full"),
               "asset": header.get("asset"),
@@ -153,27 +159,43 @@ def adapt_shadow_journal(shadow_path, experience_path):
             counts["appended"] += 1
         else:
             counts["duplicates"] += 1
-        oc = outcomes.get(e.get("key"), {}).get(e.get("target"))
-        if oc is None:
+        per_h = (outcomes.get(e.get("key"), {})
+                 .get(e.get("target")) or {})
+        if not per_h:
             counts["pending_no_outcome"] += 1
+            for h in HORIZONS:
+                counts["pending_by_horizon"][str(h)] += 1
             continue
-        h = rec["horizon_s"]
-        deadline_epoch = e.get("target_deadline_epoch")
-        attached = oc.get("attached_at_epoch")
-        observed = k + 11 + h + 1  # watermark fecha k+22 (h=10)
-        if _finite(attached) and _finite(deadline_epoch):
-            observed = max(observed,
-                           k + 22 + max(0.0, attached - deadline_epoch))
-        matured = journal.mature(
-            out["prediction_id"], observed_at_session_sec=observed,
-            entry_vwap=oc.get("entry_vwap"),
-            exit_vwap=oc.get("exit_vwap"),
-            missing=not (_finite(oc.get("entry_vwap"))
-                         and _finite(oc.get("exit_vwap"))))
-        if matured["appended"]:
-            counts["outcomes_matured"] += 1
-        else:
-            counts["outcomes_duplicate"] += 1
+        for h in HORIZONS:
+            oc = per_h.get(h)
+            if oc is None:
+                counts["pending_by_horizon"][str(h)] += 1
+                continue
+            if h == rec["horizon_s"]:
+                pid = out["prediction_id"]
+            else:
+                # experiencia por horizonte: mesma decisao/features,
+                # label proprio daquele horizonte (nunca replicado)
+                rec_h = dict(rec, horizon_s=h,
+                             horizon_origin="outcome_real_por_horizonte")
+                pid = journal.append_prediction(rec_h)["prediction_id"]
+            deadline_epoch = e.get("target_deadline_epoch")
+            attached = oc.get("attached_at_epoch")
+            observed = k + 12 + h  # watermark fecha saida k+11+h
+            if _finite(attached) and _finite(deadline_epoch):
+                observed = max(observed, k + 22 + max(
+                    0.0, attached - deadline_epoch))
+            matured = journal.mature(
+                pid, observed_at_session_sec=observed,
+                entry_vwap=oc.get("entry_vwap"),
+                exit_vwap=oc.get("exit_vwap"),
+                missing=not (_finite(oc.get("entry_vwap"))
+                             and _finite(oc.get("exit_vwap"))))
+            if matured["appended"]:
+                counts["outcomes_matured"] += 1
+                counts["outcomes_by_horizon"][str(h)] += 1
+            else:
+                counts["outcomes_duplicate"] += 1
     counts["experience_journal_records"] = len(journal.records)
     counts["experience_journal_head_sha256"] = journal.prev
     counts["version"] = VERSION
@@ -217,6 +239,11 @@ def build_mt5_cache(experience_path, asset, out_path,
                 "duplicates_collapsed": built["duplicates_collapsed"],
                 "merge": {k: v for k, v in info.items()
                           if not k.endswith("_seqs")},
+                "base_cache_immutable": True,
+                "bootstrap": ("usar --bootstrap no treinador no "
+                              "primeiro fit; depois nao regenerar "
+                              "esta base sem migracao auditada, so "
+                              "incrementos do journal"),
                 "orders_sent": 0, "promotion_approved": False,
                 "version": VERSION}
     if manifest_path:
@@ -271,6 +298,19 @@ def self_test():
                            "eligible": True,
                            "logged_before_outcome": True})
             for target in (TARGET_OBSERVABLE, TARGET_QF008):
+                for hh in ((10, 30, 60) if i == 0 else (10,)):
+                    sj.append({"type": "outcome",
+                               "key": f"2026-12-16|{k}",
+                               "session": "2026-12-16", "bin": k,
+                               "asset": "WDO", "contract": "WDOF27",
+                               "source": "MT5", "target": target,
+                               "horizon_s": hh, "entry_vwap": 5640.0,
+                               "exit_vwap": 5640.0 + hh / 10.0,
+                               "entry_second": k + 11,
+                               "exit_second": k + 11 + hh,
+                               "candidate_side": 1,
+                               "attached_at_epoch":
+                                   base_epoch + k + 12 + hh})
                 sj.append({"type": "outcome", "key": f"2026-12-16|{k}",
                            "session": "2026-12-16", "bin": k,
                            "asset": "WDO", "contract": "WDOF27",
@@ -301,9 +341,13 @@ def self_test():
         ep = os.path.join(td, "experience.jsonl")
         r1 = adapt_shadow_journal(sp, ep)
         check(r1["decisions"] == 7 and r1["eligible"] == 6
-              and r1["late"] == 1 and r1["outcomes_matured"] == 6
+              and r1["late"] == 1 and r1["outcomes_matured"] == 10
+              and r1["outcomes_by_horizon"]["30"] == 2
+              and r1["outcomes_by_horizon"]["60"] == 2
+              and r1["outcomes_by_horizon"]["300"] == 0
+              and r1["pending_by_horizon"]["300"] == 7
               and r1["pending_no_outcome"] == 1,
-              "adaptador decisoes/elegibilidade/outcomes")
+              "adaptador decisoes/elegibilidade/outcomes_por_horizonte")
         r2 = adapt_shadow_journal(sp, ep)
         check(r2["appended"] == 0 and r2["duplicates"] == 7
               and r2["outcomes_matured"] == 0,

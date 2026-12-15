@@ -32,7 +32,7 @@ import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v7"
+VERSION = "qf-mt5-calibration-shadow-v8"
 DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
@@ -387,6 +387,7 @@ def walk_forward_calibration(windows):
 TARGET_OBSERVABLE = "price_up_vwap_k11_k21"
 TARGET_QF008 = "candidate_side_correct_vwap_k11_k21"
 HORIZON_S = 10
+OUTCOME_HORIZONS = (10, 30, 60, 120, 300)
 ECONOMICS = {"WDO": {"point_brl": 10.0, "tick_brl": 5.0, "fee_brl": 2.40},
              "WIN": {"point_brl": 0.20, "tick_brl": 1.0, "fee_brl": 1.00}}
 ARM_FEATURE_COUNT = {"mini_original": 4, "paired_original": 7,
@@ -731,10 +732,14 @@ def journal_report(entries):
                 e["logged_before_outcome"] = ack.get(
                     "logged_before_outcome")
             (preds if e["type"] == "prediction" else abst).append(e)
-    outcomes = {}
+    outcomes, outcomes_h = {}, {}
     for e in entries:
         if e.get("type") == "outcome":
-            outcomes.setdefault(e["key"], {})[e["target"]] = e
+            h = e.get("horizon_s") or HORIZON_S
+            outcomes_h.setdefault(e["key"], {}).setdefault(
+                e["target"], {})[h] = e
+            if h == HORIZON_S:
+                outcomes.setdefault(e["key"], {})[e["target"]] = e
     models = {}
     unknown_total = 0
     for name in sorted({e["model"] for e in preds + abst}):
@@ -783,6 +788,14 @@ def journal_report(entries):
             ps.append(e["probability"])
             events.append((e, oc))
         entry["pending_outcomes_by_target"] = dict(pending)
+        entry["outcomes_by_horizon"] = {
+            str(h): sum(1 for e in elig
+                        if h in ((outcomes_h.get(e["key"]) or {})
+                                 .get(target) or {}))
+            for h in OUTCOME_HORIZONS}
+        entry["pending_outcomes_by_horizon"] = {
+            str(h): len(elig) - entry["outcomes_by_horizon"][str(h)]
+            for h in OUTCOME_HORIZONS}
         if ys:
             if entry["asset"] not in ECONOMICS:
                 raise ValueError("asset_ausente_sem_default:" + name)
@@ -973,6 +986,7 @@ class Mt5ShadowRunner:
         self.watermarks_msc = {mini: None, full: None}
         self.emitted_bins = set()
         self.records, self.outcomes = [], {}
+        self.outcomes_by_horizon = {}  # key->target->h->outcome
         self.prediction_log = []
         self.heartbeat = {}
         self.counters = Counter()
@@ -1094,7 +1108,12 @@ class Mt5ShadowRunner:
                     sides.setdefault(e["key"], {})[e["model"]] = \
                         e["candidate_side"]
             elif e.get("type") == "outcome":
-                self.outcomes.setdefault(e["key"], {})[e["target"]] = e
+                h = e.get("horizon_s") or HORIZON_S
+                self.outcomes_by_horizon.setdefault(
+                    e["key"], {}).setdefault(e["target"], {})[h] = e
+                if h == HORIZON_S:
+                    self.outcomes.setdefault(e["key"], {})[
+                        e["target"]] = e
         for e in self.journal.entries:
             if e.get("type") == "connection_provenance":
                 self.connection_segment = max(
@@ -1270,7 +1289,8 @@ class Mt5ShadowRunner:
         self._attach_outcomes()
         self._beat("desfecho")
         self.funnel["journal"]["outcome_entries"] = sum(
-            len(v) for v in self.outcomes.values())
+            len(hs) for v in self.outcomes_by_horizon.values()
+            for hs in v.values())
         self.funnel["journal"]["heartbeat_entries"] += 1
         self.journal.append({
             "type": "heartbeat", "poll": self.polls,
@@ -1293,8 +1313,14 @@ class Mt5ShadowRunner:
                 "funnel_diagnosis": funnel_diagnosis(
                     self._funnel_snapshot()),
                 "prediction_log_entries": len(self.prediction_log),
-                "outcomes_attached": sum(len(v) for v in
-                                         self.outcomes.values()),
+                "outcomes_attached": sum(
+                    len(hs) for v in self.outcomes_by_horizon.values()
+                    for hs in v.values()),
+                "outcomes_by_horizon": {
+                    str(h): sum(1 for v in
+                                self.outcomes_by_horizon.values()
+                                for hs in v.values() if h in hs)
+                    for h in OUTCOME_HORIZONS},
                 "pending_outcomes": {k: dict(v) for k, v in
                                      self.pending_outcomes.items()},
                 "connection_segment": self.connection_segment,
@@ -1409,6 +1435,11 @@ class Mt5ShadowRunner:
         return records
 
     def _attach_outcomes(self):
+        """Maturacao REAL por horizonte (Chat 7753101967): cada
+        h em 10/30/60/120/300 tem outcome proprio, entrada segundo
+        k+11, saida segundo k+11+h, so fecha com AMBOS watermarks
+        >= k+12+h e precos presentes; label de um horizonte nunca
+        e replicado para outro. Pendente por alvo/horizonte."""
         sec_mini = self._session_second(self.mini)
         sec_full = self._session_second(self.full)
         self.pending_outcomes = {}
@@ -1420,40 +1451,51 @@ class Mt5ShadowRunner:
             for target, prices in (
                     (TARGET_OBSERVABLE, obs_mini["prices"]),
                     (TARGET_QF008, prof_mini["prices"])):
-                if target in self.outcomes.get(rec["key"], {}):
-                    continue
-                # VWAP saida = segundo k+21 [k+21,k+22): so fecha
-                # com ambos os watermarks >= k+22 (nunca parcial).
-                if sec_mini < k + 22 or sec_full < k + 22:
-                    reason = ("bin_saida_parcial_watermark_mini"
-                              if sec_mini < k + 22 else
-                              "bin_saida_parcial_watermark_full")
-                    self.pending_outcomes.setdefault(
-                        rec["key"], {})[target] = reason
-                    continue
-                if k + 11 not in prices or k + 21 not in prices:
-                    self.pending_outcomes.setdefault(
-                        rec["key"], {})[target] = (
-                        "preco_entrada_ausente" if k + 11 not in prices
-                        else "preco_saida_ausente")
-                    continue
-                entry = prices[k + 11][0] / prices[k + 11][1]
-                exit_ = prices[k + 21][0] / prices[k + 21][1]
-                sides = rec.get("candidate_sides") or {}
-                oc = {"type": "outcome", "key": rec["key"],
-                      "session": self.session_date, "bin": k,
-                      "asset": self.asset, "contract": self.mini,
-                      "mini": self.mini, "full": self.full,
-                      "source": "MT5",
-                      "target": target, "horizon_s": HORIZON_S,
-                      "entry_vwap": entry, "exit_vwap": exit_,
-                      "entry_second": k + 11, "exit_second": k + 21,
-                      "candidate_side": (next(iter(sides.values()))
-                                         if sides else None),
-                      "attached_at_epoch": self.clock(),
-                      "attached_at_utc": _iso_utc(self.clock())}
-                self.journal.append(oc)
-                self.outcomes.setdefault(rec["key"], {})[target] = oc
+                for h in OUTCOME_HORIZONS:
+                    done = (self.outcomes_by_horizon.get(rec["key"])
+                            or {}).get(target) or {}
+                    if h in done:
+                        continue
+                    exit_sec = k + 11 + h
+                    pend_key = f"{target}|h{h}"
+                    if sec_mini < exit_sec + 1 or \
+                            sec_full < exit_sec + 1:
+                        reason = ("bin_saida_parcial_watermark_mini"
+                                  if sec_mini < exit_sec + 1 else
+                                  "bin_saida_parcial_watermark_full")
+                        self.pending_outcomes.setdefault(
+                            rec["key"], {})[pend_key] = reason
+                        continue
+                    if k + 11 not in prices or exit_sec not in prices:
+                        self.pending_outcomes.setdefault(
+                            rec["key"], {})[pend_key] = (
+                            "preco_entrada_ausente"
+                            if k + 11 not in prices
+                            else "preco_saida_ausente")
+                        continue
+                    entry = prices[k + 11][0] / prices[k + 11][1]
+                    exit_ = prices[exit_sec][0] / prices[exit_sec][1]
+                    sides = rec.get("candidate_sides") or {}
+                    oc = {"type": "outcome", "key": rec["key"],
+                          "session": self.session_date, "bin": k,
+                          "asset": self.asset, "contract": self.mini,
+                          "mini": self.mini, "full": self.full,
+                          "source": "MT5",
+                          "target": target, "horizon_s": h,
+                          "entry_vwap": entry, "exit_vwap": exit_,
+                          "entry_second": k + 11,
+                          "exit_second": exit_sec,
+                          "candidate_side": (
+                              next(iter(sides.values()))
+                              if sides else None),
+                          "attached_at_epoch": self.clock(),
+                          "attached_at_utc": _iso_utc(self.clock())}
+                    self.journal.append(oc)
+                    self.outcomes_by_horizon.setdefault(
+                        rec["key"], {}).setdefault(target, {})[h] = oc
+                    if h == HORIZON_S:
+                        self.outcomes.setdefault(
+                            rec["key"], {})[target] = oc
 
     def _funnel_snapshot(self):
         snap = {"ticks": {}, "bins": dict(self.funnel["bins"]),
@@ -1851,6 +1893,13 @@ def _runner_self_test(check, models):
               runner.counters["mt5_reconnected"] == 1,
               "runner_none_reconexao")
         check(len(runner.outcomes) > 0, "runner_desfecho_apos_k22")
+        hs = {h for v in runner.outcomes_by_horizon.values()
+              for t in v.values() for h in t}
+        check(10 in hs and 30 in hs and 60 in hs
+              and all(oc["exit_second"] == oc["bin"] + 11 + h
+                      for v in runner.outcomes_by_horizon.values()
+                      for t in v.values() for h, oc in t.items()),
+              "maturacao_real_por_horizonte_sem_replicar_label")
         rep = runner.report()
         check(rep["source"] == "journal_sem_repredicao" and
               rep["orders_sent"] == 0, "runner_report_journal")

@@ -56,7 +56,7 @@ Profit; adaptador do journal shadow em qf_mt5_journal_adapter.py."""
 import argparse, hashlib, json, math, os, pickle, random, sys, tempfile
 from datetime import date
 
-VERSION = "qf-horizon-trainer-v4"
+VERSION = "qf-horizon-trainer-v5"
 CACHE_SCHEMA = "qf008_profit_event_cache_v1"
 MT5_CACHE_SCHEMA = "qf_mt5_event_cache_v1"
 CACHE_SCHEMAS = {CACHE_SCHEMA: "Profit", MT5_CACHE_SCHEMA: "MT5"}
@@ -1022,6 +1022,10 @@ def verify_checkpoint(checkpoint, journal, cache):
         raise ValueError("checkpoint_prefixo_journal_divergente")
     if checkpoint.get("cache_sha256") not in (None, cache["sha256"]):
         raise ValueError("checkpoint_cache_pin_divergente")
+    base = checkpoint.get("base_cache_sha256")
+    if base not in (None, cache["sha256"]):
+        raise ValueError("checkpoint_base_cache_imutavel_divergente:"
+                         "migracao_auditada_obrigatoria")
     return {"verified": True, "pin_present": pin is not None,
             "journal_prefix_seq": seq, "journal_prefix_head": head,
             "cache_sha256": cache["sha256"]}
@@ -1146,7 +1150,9 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
               artifact_dir=None, model_factory=None, window="expanding",
               rolling_sessions=10, arms=ARMS, horizons=HORIZONS,
               cache_source=None, min_new_matured=MIN_NEW_MATURED_REFIT,
-              static_fit=False, initial_last_refit_seq=-1):
+              static_fit=False, initial_last_refit_seq=-1, bootstrap=False,
+              min_bootstrap_sessions=10, allow_cache_migration=False,
+              migration_reason=None):
     """Gatilho ANTES do fit: sem novos labels maduros compativeis
     desde o checkpoint, ZERO fits. Com novos, incorpora ao cache
     cumulativo, treina, persiste estimador e so entao avanca o
@@ -1170,6 +1176,21 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
         return report
     checkpoint_path = checkpoint_path or (journal_path + ".checkpoint.json")
     checkpoint = read_checkpoint(checkpoint_path)
+    migration = None
+    if checkpoint and checkpoint.get("base_cache_sha256") not in \
+            (None, cache["sha256"]):
+        if not (allow_cache_migration and migration_reason):
+            raise ValueError("base_cache_imutavel_divergente:"
+                             "migracao_auditada_obrigatoria")
+        migration = {"previous_base_cache_sha256":
+                     checkpoint["base_cache_sha256"],
+                     "new_base_cache_sha256": cache["sha256"],
+                     "reason": migration_reason,
+                     "audited_migration": True}
+        checkpoint = dict(checkpoint, base_cache_sha256=cache["sha256"],
+                          cache_sha256=cache["sha256"],
+                          cache_migration=migration)
+        checkpoint["checkpoint_pin"] = _checkpoint_pin(checkpoint)
     last_refit_seq = checkpoint["last_refit_seq"] if checkpoint \
         else initial_last_refit_seq
     journal = ExperienceJournal(journal_path)  # verifica hash-chain
@@ -1201,8 +1222,35 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
              "incorporated_total": merge_info["incorporated"],
              "new_matured_examples_since_checkpoint": len(new_examples),
              "min_new_matured_refit": min_new_matured,
-             "dataset_sha256": built["dataset_sha256"]}
-    if len(new_examples) < min_new_matured:
+             "dataset_sha256": built["dataset_sha256"],
+             "bootstrap_requested": bool(bootstrap),
+             "base_cache_sha256": (checkpoint or {}).get(
+                 "base_cache_sha256", cache["sha256"]),
+             "base_cache_immutable": True,
+             "cache_migration": migration,
+             "merged_sessions": merge_info["cumulative_sessions"],
+             "min_bootstrap_sessions": min_bootstrap_sessions}
+    bootstrap_fit = False
+    if bootstrap and checkpoint is None:
+        if len(merge_info["cumulative_sessions"]) < \
+                min_bootstrap_sessions:
+            return {"version": VERSION,
+                    "status": "bootstrap_insufficient_sessions",
+                    "fits_executed": 0, "challenger": None,
+                    "cache_sha256": cache["sha256"],
+                    "examples_total": len(cache["events"]),
+                    "cycle": cycle, "checkpoint_advanced": False,
+                    "promotion_approved": False, "orders_sent": 0}
+        bootstrap_fit = True
+        cycle["bootstrap_fit"] = True
+        cycle["bootstrap_note"] = (
+            "primeiro fit explicito sobre cache base pinado; "
+            "labels do journal ja na base nao sao duplicatas que "
+            "bloqueiam; depois so incrementos novos disparam")
+    elif bootstrap and checkpoint is not None:
+        cycle["bootstrap_fit"] = False
+        cycle["bootstrap_note"] = "checkpoint_existente_bootstrap_ja_feito"
+    if len(new_examples) < min_new_matured and not bootstrap_fit:
         return {"version": VERSION, "status": "no_fit_trigger_not_met",
                 "fits_executed": 0, "challenger": None,
                 "cache_sha256": cache["sha256"],
@@ -1229,6 +1277,10 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
         "journal_head_sha256": built["journal_head_sha256"],
         "dataset_sha256": built["dataset_sha256"],
         "cache_sha256": cache["sha256"],
+        "base_cache_sha256": cache["sha256"],
+        "base_cache_immutable": True,
+        "bootstrap": bootstrap_fit,
+        "cache_migration": migration,
         "cumulative_sha256": merged["cumulative_sha256"],
         "artifact_pin": artifact["artifact_pin"] if artifact else None,
         "fits_executed": report["fits_executed"],
@@ -1237,7 +1289,8 @@ def run_cycle(cache, journal_path=None, checkpoint_path=None,
     written = write_checkpoint_atomic(checkpoint_path, new_checkpoint)
     report["checkpoint"] = written
     report["checkpoint_advanced"] = True
-    report["status"] = "fit_executed_checkpoint_advanced"
+    report["status"] = ("bootstrap_fit_checkpoint_created" if bootstrap_fit
+                        else "fit_executed_checkpoint_advanced")
     return report
 
 
@@ -1642,6 +1695,87 @@ def self_test():
               == {"observable", "mini_original"}
               and out_mt5["fits_executed"] > 0,
               "dataset MT5 observavel+braco treina separado")
+    # bootstrap: cache construido do proprio journal (duplicatas)
+    # nao bloqueia primeiro fit; base imutavel depois
+    with tempfile.TemporaryDirectory() as td:
+        jp = os.path.join(td, "exp.jsonl"); ck = os.path.join(td, "ck.json")
+        j = ExperienceJournal(jp)
+        days = [f"2026-11-{11+i:02d}" for i in range(12)]
+        for day in days:
+            for i in range(40):
+                k = 33300 + i * 100
+                r = j.append_prediction({
+                    "session_date": day, "asset": "WDO",
+                    "contract": "WDOF27", "k": k, "model_id": "m",
+                    "model_version": "qf008-rf-classifier-v1",
+                    "model_pin": "pin", "source": "MT5", "schema": "qf008-rf-classifier-v1",
+                    "arm": "mini_original", "horizon_s": 60,
+                    "predicted_at_session_sec": k + 10.5, "p": 0.6,
+                    "side": 1, "candidate_side": 1,
+                    "decision": "prediction",
+                    "features": [0.5, 0, 0, 0]})
+                j.mature(r["prediction_id"],
+                         observed_at_session_sec=k + 72,
+                         entry_vwap=5640.0, exit_vwap=5641.0)
+        built_b = build_training_examples(j, "WDO", "MT5")
+        empty = {"events": [], "sha256": "0" * 64, "asset": "WDO",
+                 "sessions": [], "coverage": {}, "source": "MT5",
+                 "schema": MT5_CACHE_SCHEMA, "contract": "WDOF27",
+                 "contract_by_session": {},
+                 "contract_unambiguous": True}
+        base_cache, _bi = merge_examples(empty, built_b["examples"])
+        base_cache["sha256"] = base_cache["cumulative_sha256"]
+        base_cache["source"] = "MT5"; base_cache["schema"] = MT5_CACHE_SCHEMA
+        no_boot = run_cycle(base_cache, jp, ck, None,
+                            arms=("mini_original",), horizons=(60,),
+                            cache_source="MT5",
+                            model_factory=lambda t: {"stub": _StubModel()})
+        check(no_boot["fits_executed"] == 0
+              and no_boot["cycle"]["duplicates_vs_cache"] > 0,
+              "sem bootstrap duplicatas da base nao disparam")
+        boot = run_cycle(base_cache, jp, ck, None, bootstrap=True,
+                         arms=("mini_original",), horizons=(60,),
+                         cache_source="MT5",
+                            model_factory=lambda t: {"stub": _StubModel()})
+        check(boot["status"] == "bootstrap_fit_checkpoint_created"
+              and boot["checkpoint"]["base_cache_sha256"]
+              == base_cache["sha256"]
+              and boot["checkpoint"]["bootstrap"] is True,
+              "bootstrap explicito primeiro fit base pinada")
+        again = run_cycle(base_cache, jp, ck, None, bootstrap=True,
+                          arms=("mini_original",), horizons=(60,),
+                          cache_source="MT5",
+                            model_factory=lambda t: {"stub": _StubModel()})
+        check(again["fits_executed"] == 0,
+              "bootstrap repetido sem novos labels zero fits")
+        regen = dict(base_cache, sha256="f" * 64)
+        try:
+            run_cycle(regen, jp, ck, None, arms=("mini_original",),
+                      horizons=(60,), cache_source="MT5",
+                            model_factory=lambda t: {"stub": _StubModel()})
+            regen_refused = False
+        except ValueError:
+            regen_refused = True
+        check(regen_refused,
+              "pin base regenerado sem migracao recusado")
+        mig = run_cycle(regen, jp, ck, None, arms=("mini_original",),
+                        horizons=(60,), cache_source="MT5",
+                        allow_cache_migration=True,
+                        migration_reason="fixture_migracao_auditada",
+                        model_factory=lambda t: {"stub": _StubModel()})
+        check(mig["cycle"]["cache_migration"]["audited_migration"],
+              "migracao auditada registrada")
+        few = dict(base_cache, events=base_cache["events"][:40],
+                   sessions=days[:1], sha256="e" * 64)
+        ck2 = os.path.join(td, "ck2.json")
+        ins = run_cycle(few, os.path.join(td, "empty.jsonl"), ck2, None, bootstrap=True,
+                        arms=("mini_original",), horizons=(60,),
+                        cache_source="MT5",
+                            model_factory=lambda t: {"stub": _StubModel()})
+        check(ins["status"] == "bootstrap_insufficient_sessions"
+              and ins["fits_executed"] == 0
+              and not os.path.exists(ck2),
+              "bootstrap sessoes insuficientes sem checkpoint")
     print(f"qf_horizon_trainer self-test {len(checks)}/{len(checks)} OK")
     for name, _ in checks:
         print(" -", name)
@@ -1674,6 +1808,17 @@ def main(argv=None):
     ap.add_argument("--checkpoint",
                     help="checkpoint last_refit_seq (padrao: "
                          "<journal>.checkpoint.json)")
+    ap.add_argument("--bootstrap", action="store_true",
+                    help="primeiro fit explicito sobre cache base "
+                         "pinado (sem checkpoint), se sessoes "
+                         "suficientes; depois base imutavel + "
+                         "incrementos")
+    ap.add_argument("--min-bootstrap-sessions", type=int, default=10)
+    ap.add_argument("--allow-cache-migration", action="store_true",
+                    help="migracao auditada da base (exige "
+                         "--migration-reason); sem isso pin da base "
+                         "divergente recusa")
+    ap.add_argument("--migration-reason")
     ap.add_argument("--static-fit", action="store_true",
                     help="fit historico autorizado no cache pinado, "
                          "sem gatilho de journal")
@@ -1723,7 +1868,11 @@ def main(argv=None):
                        cache_source=a.cache_source, arms=arms,
                        min_new_matured=a.min_new_matured,
                        static_fit=a.static_fit,
-                       initial_last_refit_seq=a.last_refit_seq)
+                       initial_last_refit_seq=a.last_refit_seq,
+                       bootstrap=a.bootstrap,
+                       min_bootstrap_sessions=a.min_bootstrap_sessions,
+                       allow_cache_migration=a.allow_cache_migration,
+                       migration_reason=a.migration_reason)
     report.pop("_challenger_estimator", None)
     if a.dataset_out and a.journal:
         ds = ExperienceJournal(a.journal).dataset()
