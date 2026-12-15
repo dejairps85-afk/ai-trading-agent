@@ -53,7 +53,7 @@ CUTS = (0.50, 0.525, 0.55, 0.575, 0.60, 0.625, 0.65, 0.675,
 ECONOMICS = {"WDO": {"point_brl": 10.0, "tick_brl": 5.0, "fee_brl": 2.40},
              "WIN": {"point_brl": 0.20, "tick_brl": 1.0, "fee_brl": 1.00}}
 SLIPPAGE_TICKS_TOTAL = (0, 1, 2)
-MAIN_SLIPPAGE_TICKS = 1
+MAIN_SLIPPAGE_TICKS = 2  # operacional: 1 tick por perna (Chat 7750852691); cenarios 0/1/2 reportados
 # Criterios pre-registrados do challenger (validacao historica).
 MIN_EVENTS = 30
 MIN_EVENT_SESSIONS = 3
@@ -543,7 +543,7 @@ def _fixture_payload():
                 p = 0.72 if up else 0.34
                 outcomes = {}
                 for h in HORIZONS_S:
-                    move = 1.0 if up else -1.0
+                    move = 2.0 if up else -2.0  # fixture: sobrevive ao cenario principal 2 ticks
                     outcomes[str(h)] = {
                         "y": up, "entry_vwap": 5640.0,
                         "exit_vwap": 5640.0 + move}
