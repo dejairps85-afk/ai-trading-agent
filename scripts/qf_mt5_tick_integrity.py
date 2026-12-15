@@ -5,6 +5,7 @@ Retain original row order. Exact repeats are diagnostic, never removed.
 import argparse
 import csv
 import json
+import io
 import math
 from collections import Counter
 
@@ -54,6 +55,32 @@ def audit(rows):
                             'Missing quote sides and repeat rows require contextual review.']}
 
 
+REQUIRED_FIELDS = {'time_msc', 'bid', 'ask', 'last', 'volume_real', 'flags'}
+
+
+def csv_rows(stream):
+    reader = csv.reader(stream, strict=True)
+    header = next(reader, None)
+    if not header or any(not name.strip() or name != name.strip() for name in header):
+        raise ValueError('missing or invalid header')
+    if len(set(header)) != len(header):
+        raise ValueError('duplicate header')
+    if not REQUIRED_FIELDS.issubset(header):
+        raise ValueError('required fields missing')
+    for values in reader:
+        if len(values) != len(header):
+            raise ValueError('invalid row width at line ' + str(reader.line_num))
+        yield dict(zip(header, values))
+
+
+def audit_csv(stream):
+    try:
+        return audit(csv_rows(stream))
+    except (ValueError, csv.Error, UnicodeError) as exc:
+        return {'status': 'BLOCKED', 'error': str(exc),
+                'counts': {}, 'partial_results_discarded': True}
+
+
 def self_test():
     def tick(ts=1, bid=100, ask=101):
         return dict(time_msc=ts, bid=bid, ask=ask, last=100, volume_real=1, flags=0)
@@ -64,7 +91,15 @@ def self_test():
     assert audit([tick(), tick()])['counts']['consecutive_identical'] == 1
     assert audit([tick(bid=float('nan'))])['counts']['invalid_rows'] == 1
     assert audit([tick(ask=0)])['counts']['missing_quote_side'] == 1
-    print('7 synthetic checks passed')
+    header = 'time_msc,bid,ask,last,volume_real,flags\n'
+    valid = '1,100,101,100,1,0\n'
+    assert audit_csv(io.StringIO(header + valid))['status'] == 'STRUCTURAL_CHECK_ONLY'
+    assert audit_csv(io.StringIO('time_msc,bid,bid,ask,last,volume_real,flags\n1,102,100,101,100,1,0\n'))['status'] == 'BLOCKED'
+    assert audit_csv(io.StringIO(header + valid.rstrip() + ',extra\n'))['status'] == 'BLOCKED'
+    assert audit_csv(io.StringIO(header + '1,100,101,100,1\n'))['status'] == 'BLOCKED'
+    assert audit_csv(io.StringIO(header + valid + '"unterminated\n'))['status'] == 'BLOCKED'
+    assert audit_csv(io.StringIO('time_msc,bid,ask,last,flags\n'))['status'] == 'BLOCKED'
+    print('13 synthetic checks passed')
 
 
 if __name__ == '__main__':
@@ -76,7 +111,7 @@ if __name__ == '__main__':
         self_test()
     elif args.csv_path:
         with open(args.csv_path, encoding='utf-8-sig', newline='') as stream:
-            result = audit(csv.DictReader(stream))
+            result = audit_csv(stream)
         print(json.dumps(result, indent=2))
         raise SystemExit(2 if result['status'] == 'BLOCKED' else 0)
     else:
