@@ -36,12 +36,18 @@ from profit_rf_confidence import CUTS
 from profit_rf_pilot import START, END
 from qf_mt5_data_profile import LARGE_LOT, _ROLE_PREFIX, _SYMBOL_RE
 from qf_mt5_flags_diagnostic import diagnose_events
-from qf_mt5_training_pipeline import (ECONOMICS, RF_PARAMS,
+from qf_mt5_training_pipeline import (ECONOMICS, RF_PARAMS, _canonical_sha256,
                                       SLIPPAGE_SENSITIVITY_TICKS,
                                       validate_data_manifest,
                                       walk_forward_splits, _metrics)
 
-ENSAIO_VERSION = "qf-mt5-observable-features-v1"
+ENSAIO_VERSION = "qf-mt5-observable-features-v2"
+EXPORT_SCHEMA = "qf-mt5-observable-rf-v1"  # proprio; NAO schema QF008
+PILOT_TRAIN_DATES = ("2026-12-04", "2026-12-07", "2026-12-08",
+                     "2026-12-09", "2026-12-10")
+PILOT_EMBARGO_DATE = "2026-12-11"
+PILOT_TEST_DATE = "2026-12-14"
+PILOT_ARTIFACT_CUTOFF = "2026-12-10"
 FEATURE_NAMES = (
     "mini_ret_bin", "mini_ret_30s", "mini_ret_60s",
     "mini_log_volume", "mini_log_count", "mini_mean_trade_size",
@@ -268,8 +274,120 @@ def pilot_split(dates):
     return splits[0]
 
 
+
+def export_observable_candidate(model, *, asset, training_dates,
+                                embargo_dates, test_date, cutoff_date,
+                                data_manifest_sha256, hypothesis,
+                                profile_version="qf-mt5-data-profile-v2",
+                                sklearn_version="fixture-sem-sklearn",
+                                config_profile="research"):
+    """Exporta candidato observavel JA treinado (nunca treina aqui).
+
+    Schema PROPRIO qf-mt5-observable-rf-v1 (21 nomes/ordem), sem
+    reutilizar schema QF008 incompativel. Corte do artefato explicito;
+    embargo/teste fora do ajuste; cut_selected=None, sem promocao.
+    """
+    if [int(c) for c in model.classes_] != [0, 1]:
+        raise ValueError("classes_divergentes_de_0_1")
+    if int(model.n_features_in_) != len(FEATURE_NAMES):
+        raise ValueError("n_features_divergente_de_21")
+    if max(training_dates) > cutoff_date:
+        raise ValueError("treino_posterior_ao_corte")
+    if test_date in training_dates or set(embargo_dates) & set(training_dates):
+        raise ValueError("embargo_teste_no_treino")
+    params = dict(model.get_params())
+    if config_profile == "research":
+        for key, expected in RF_PARAMS.items():
+            if params.get(key) != expected:
+                raise ValueError("hiperparametro_divergente:" + key)
+        if len(model.estimators_) != RF_PARAMS["n_estimators"]:
+            raise ValueError("n_arvores_divergente")
+    trees = []
+    for est in model.estimators_:
+        tree, nodes = est.tree_, []
+        for i in range(tree.node_count):
+            left, right = int(tree.children_left[i]), int(tree.children_right[i])
+            counts = [float(tree.value[i][0][0]), float(tree.value[i][0][1])]
+            if left == -1 and right == -1:
+                nodes.append({"leaf_counts": counts})
+            else:
+                nodes.append({"feature": int(tree.feature[i]),
+                              "threshold": float(tree.threshold[i]),
+                              "left": left, "right": right,
+                              "counts": counts})
+        trees.append({"nodes": nodes})
+    manifest = {
+        "schema": EXPORT_SCHEMA, "config_profile": config_profile,
+        "ensaio_version": ENSAIO_VERSION, "asset": asset,
+        "feature_names": list(FEATURE_NAMES), "classes": [0, 1],
+        "hyperparameters": params, "training_dates": list(training_dates),
+        "embargo_dates": list(embargo_dates), "test_date": test_date,
+        "artifact_cutoff_date": cutoff_date,
+        "data_manifest_sha256": data_manifest_sha256,
+        "profile_version": profile_version, "hypothesis": hypothesis,
+        "sklearn_version": sklearn_version, "cut_selected": None,
+        "probability_calibrated": False, "promotion_approved": False,
+        "order_permission": False, "trees": trees}
+    manifest["manifest_sha256"] = _canonical_sha256(manifest)
+    return manifest
+
+
+def load_observable_candidate(manifest, expected_sha256,
+                              allow_fixture=False):
+    """Valida candidato exportado com pin EXTERNO; fail-closed."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != EXPORT_SCHEMA:
+        raise ValueError("schema_invalido")
+    if manifest.get("config_profile") == "fixture" and not allow_fixture:
+        raise ValueError("fixture_nao_autorizada")
+    if tuple(manifest.get("feature_names") or ()) != FEATURE_NAMES:
+        raise ValueError("feature_names_divergentes")
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    if _canonical_sha256(body) != manifest.get("manifest_sha256"):
+        raise ValueError("manifest_sha256_autocontido_divergente")
+    if expected_sha256 != manifest["manifest_sha256"]:
+        raise ValueError("pin_externo_divergente")
+    return manifest
+
+
+def predict_proba_export(manifest, vector):
+    """predict_proba do export (float32 na comparacao, como sklearn)."""
+    if len(vector) != len(FEATURE_NAMES):
+        raise ValueError("vetor_nao_tem_21_features")
+    import struct
+    x = [struct.unpack("f", struct.pack("f", float(v)))[0] for v in vector]
+    total = [0.0, 0.0]
+    for tree in manifest["trees"]:
+        node = tree["nodes"][0]
+        while "leaf_counts" not in node:
+            node = tree["nodes"][node["left"] if x[node["feature"]]
+                                 <= node["threshold"] else node["right"]]
+        c = node["leaf_counts"]
+        ssum = c[0] + c[1]
+        total[0] += c[0] / ssum
+        total[1] += c[1] / ssum
+    n = len(manifest["trees"])
+    return [total[0] / n, total[1] / n]
+
+
+def parity_observable(manifest, vectors, expected_probas, tolerance=1e-12):
+    """Paridade export vs estimador; expected obrigatorio."""
+    if not vectors or len(vectors) != len(expected_probas):
+        raise ValueError("expected_ausente_ou_desalinhado")
+    diffs = []
+    for idx, (vector, expected) in enumerate(zip(vectors, expected_probas)):
+        got = predict_proba_export(manifest, vector)
+        for cls in (0, 1):
+            if abs(got[cls] - float(expected[cls])) > tolerance:
+                diffs.append({"index": idx, "class": cls, "got": got[cls],
+                              "expected": float(expected[cls])})
+    return {"match": not diffs, "compared": len(vectors),
+            "tolerance": tolerance, "diffs": diffs}
+
+
 def run_ensaio(sessions, *, asset, authorize_fit=False,
-               estimator_factory=None):
+               estimator_factory=None, data_manifest_sha256=None,
+               hypothesis="features_observaveis_sem_agressor",
+               config_profile="research"):
     """Piloto 5+embargo+1; bloqueado sem authorize_fit explicito."""
     by_date = {}
     for s in sessions:
@@ -277,6 +395,10 @@ def run_ensaio(sessions, *, asset, authorize_fit=False,
             raise ValueError("sessao duplicada")
         by_date[s["date"]] = observable_examples(s, asset=asset)
     split = pilot_split(sorted(by_date))
+    if tuple(split["train_dates"]) != PILOT_TRAIN_DATES or \
+            split["embargo_dates"] != [PILOT_EMBARGO_DATE] or \
+            split["test_date"] != PILOT_TEST_DATE:
+        raise ValueError("piloto_exige_treino_04-10_embargo_11_teste_14")
     Xtr = [x for d in split["train_dates"] for x in by_date[d][0]]
     ytr = [v for d in split["train_dates"] for v in by_date[d][1]]
     Xte, yte, meta = by_date[split["test_date"]]
@@ -285,6 +407,13 @@ def run_ensaio(sessions, *, asset, authorize_fit=False,
            "train_examples": len(Xtr), "test_examples": len(Xte),
            "hypothesis": "features_observaveis_sem_agressor_ensaio_separado",
            "pilot_only": True, "cut_selected": None,
+           "artifact_cutoff_date": PILOT_ARTIFACT_CUTOFF,
+           "coverage": {d: {"mini_bins_traded": len(s_["mini"]["bins"]),
+                            "examples": len(by_date[d][0]),
+                            "mini_quality": s_["mini"]["quality"],
+                            "full_quality": s_["full"]["quality"]}
+                        for d, s_ in sorted(
+                            ((s_["date"], s_) for s_ in sessions))},
            "promotion_approved": False, "order_permission": False}
     if not authorize_fit:
         out.update(status="blocked",
@@ -297,11 +426,31 @@ def run_ensaio(sessions, *, asset, authorize_fit=False,
     if estimator_factory is None:
         from sklearn.ensemble import RandomForestClassifier
         estimator_factory = lambda n: RandomForestClassifier(**RF_PARAMS)
+    sklearn_version = "fixture-sem-sklearn"
+    if estimator_factory is None:
+        import sklearn
+        sklearn_version = sklearn.__version__
     model = estimator_factory(len(FEATURE_NAMES))
-    model.fit(Xtr, ytr)
+    model.fit(Xtr, ytr)  # so treino 04-10; embargo 11/teste 14 fora
     probs = [float(p[1]) for p in model.predict_proba(Xte)]
+    artifact = export_observable_candidate(
+        model, asset=asset, training_dates=split["train_dates"],
+        embargo_dates=split["embargo_dates"], test_date=split["test_date"],
+        cutoff_date=PILOT_ARTIFACT_CUTOFF,
+        data_manifest_sha256=data_manifest_sha256, hypothesis=hypothesis,
+        sklearn_version=sklearn_version, config_profile=config_profile)
+    load_observable_candidate(artifact, artifact["manifest_sha256"],
+                              allow_fixture=config_profile == "fixture")
+    step = max(1, len(Xtr) // 200)
+    vectors = Xtr[::step][:200]
+    parity = parity_observable(
+        artifact, vectors,
+        [[float(p[0]), float(p[1])] for p in model.predict_proba(vectors)])
     out.update(status="trained", fit_executed=True, rf_params=dict(RF_PARAMS),
                constant_baseline=_metrics(yte, [sum(ytr) / len(ytr)] * len(yte)),
+               artifact=artifact,
+               artifact_manifest_sha256=artifact["manifest_sha256"],
+               parity=parity,
                observable_rf=dict(
                    _metrics(yte, probs),
                    net_markout_sensitivity=[
@@ -397,7 +546,25 @@ def self_test():
     check(blocked["status"] == "blocked" and not blocked["fit_executed"]
           and blocked["cut_selected"] is None, "fit bloqueado")
     # Estimador fixture rotulado (sem sklearn/fit real).
+    class _Tree:
+        node_count = 3
+        children_left = [1, -1, -1]
+        children_right = [2, -1, -1]
+        feature = [0, -2, -2]
+        threshold = [0.0, -2.0, -2.0]
+        value = [[[10.0, 10.0]], [[9.0, 1.0]], [[1.0, 9.0]]]
+
+    class _Est:
+        tree_ = _Tree()
+
     class Model:
+        classes_ = [0, 1]
+        estimators_ = [_Est()]
+        n_features_in_ = len(FEATURE_NAMES)
+
+        def get_params(self):
+            return dict(RF_PARAMS)
+
         def fit(self, X, y):
             return self
 
@@ -405,10 +572,22 @@ def self_test():
             return [[0.1, 0.9] if x[0] > 0 else [0.9, 0.1] for x in X]
 
     out = run_ensaio(sessions, asset="WDO", authorize_fit=True,
-                     estimator_factory=lambda n: Model())
+                     estimator_factory=lambda n: Model(),
+                     data_manifest_sha256="f" * 64,
+                     config_profile="fixture")
     check(out["status"] == "trained" and out["pilot_only"]
           and out["observable_rf"]["n"] == out["test_examples"],
           "ensaio fixture piloto")
+    art = out["artifact"]
+    check(art["schema"] == EXPORT_SCHEMA
+          and art["feature_names"] == list(FEATURE_NAMES)
+          and art["training_dates"] == list(PILOT_TRAIN_DATES)
+          and art["artifact_cutoff_date"] == "2026-12-10"
+          and art["test_date"] == "2026-12-14"
+          and out["parity"]["match"], "export 21 features + paridade")
+    check(load_observable_candidate(art, art["manifest_sha256"],
+                                    allow_fixture=True) is art,
+          "pin candidato")
     nm = net_markout_directional(meta, [0.9] * len(meta), asset="WDO",
                                  cut=0.60, slippage_ticks_total=0)
     check(nm["accepted_non_overlapping"] >= 1
@@ -426,6 +605,7 @@ def main(argv=None):
     ap.add_argument("--asset", choices=sorted(ECONOMICS))
     ap.add_argument("--output")
     ap.add_argument("--authorize-real-fit", action="store_true")
+    ap.add_argument("--artifact-output")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
@@ -455,7 +635,9 @@ def main(argv=None):
         return 2
     base = os.path.dirname(os.path.abspath(args.manifest))
     sessions = load_sessions_from_manifest(manifest, base)
-    report = run_ensaio(sessions, asset=args.asset, authorize_fit=True)
+    report = run_ensaio(sessions, asset=args.asset, authorize_fit=True,
+                        data_manifest_sha256=manifest["manifest_sha256"],
+                        hypothesis=manifest["hypothesis"])
     report["data_manifest_sha256"] = manifest["manifest_sha256"]
     report["coverage"] = [
         {"date": s["date"],
@@ -464,6 +646,9 @@ def main(argv=None):
          "mini_unknown": s["mini"]["unknown_flags_histogram"],
          "full_unknown": s["full"]["unknown_flags_histogram"]}
         for s in sessions]
+    if args.artifact_output and report.get("artifact"):
+        open(args.artifact_output, "wb").write(
+            json.dumps(report["artifact"], sort_keys=True).encode())
     blob = json.dumps(report, sort_keys=True).encode()
     if args.output:
         open(args.output, "wb").write(blob)
