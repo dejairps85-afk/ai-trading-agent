@@ -26,7 +26,7 @@ import argparse, hashlib, json, math, os, struct, time
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "qf-mt5-calibration-shadow-v5"
+VERSION = "qf-mt5-calibration-shadow-v6"
 DEFAULT_POLL_INTERVAL_S = 0.2  # margem de 1s entre k+10 e k+11
 CUTS = (0.60, 0.65, 0.70, 0.75)
 FEES = {"WIN": 1.00, "WDO": 2.40}
@@ -41,6 +41,105 @@ def _canonical_sha256(obj):
 
 def _iso_utc(epoch):
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None
+
+TZ_SAO_PAULO = "America/Sao_Paulo"      # B3, UTC-3 (sem horario de verao)
+TZ_PORTO_VELHO = "America/Porto_Velho"  # Rondonia, UTC-4
+SESSION_START_S = 9 * 3600 + 15 * 60    # 09:15 America/Sao_Paulo
+SESSION_END_S = 14 * 3600               # 14:00 America/Sao_Paulo (exclusivo)
+
+
+def _tz(name):
+    if ZoneInfo is not None:
+        return ZoneInfo(name)
+    from datetime import timedelta
+    return timezone(timedelta(hours=-3 if name == TZ_SAO_PAULO else -4))
+
+
+def convert_epoch(epoch):
+    """Epoch UTC -> rotulos aware UTC/SP/RO (Chat 7747057198).
+
+    Interno e sempre epoch UTC; sessao de negociacao em
+    America/Sao_Paulo; relatorio ao Dejair em America/Porto_Velho
+    (1h a menos que SP). Nenhum offset e aplicado duas vezes: a
+    conversao parte do epoch, nunca de um rotulo ja convertido.
+    """
+    dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    return {"epoch_utc": epoch, "utc": dt.isoformat(),
+            "america_sao_paulo": dt.astimezone(
+                _tz(TZ_SAO_PAULO)).isoformat(),
+            "america_porto_velho": dt.astimezone(
+                _tz(TZ_PORTO_VELHO)).isoformat()}
+
+
+def session_window(session_date, shift_seconds=0):
+    """Janela [09:15,14:00) SP da sessao em epoch bruto declarado.
+
+    Semantica unica replay/live: segundo de sessao sec corresponde
+    ao epoch bruto base+sec-shift (shift = hipotese declarada do
+    rotulo do provedor; 0 = rotulo ja e o segundo de sessao).
+    Retorna limites brutos + rotulos UTC/SP/RO dos limites quando
+    shift=0 (epoch = UTC real do rotulo SP menos 3h de fuso sao
+    tratados por convert_epoch a partir do epoch UTC real).
+    """
+    base = datetime.strptime(session_date, "%Y-%m-%d").replace(
+        tzinfo=timezone.utc).timestamp()
+    start = base + SESSION_START_S - shift_seconds
+    end = base + SESSION_END_S - shift_seconds
+    return {"session_date": session_date,
+            "shift_seconds": shift_seconds,
+            "start_second": SESSION_START_S, "end_second": SESSION_END_S,
+            "start_epoch_raw": start, "end_epoch_raw": end,
+            "end_exclusive": True,
+            "start_labels_if_epoch_utc": convert_epoch(start),
+            "end_labels_if_epoch_utc": convert_epoch(end)}
+
+
+def session_second_of(epoch, session_date, shift_seconds=0):
+    """Segundo de sessao de um epoch bruto, ou None fora da sessao."""
+    dt = datetime.fromtimestamp(epoch + shift_seconds,
+                                tz=timezone.utc)
+    if dt.date().isoformat() != session_date:
+        return None
+    return dt.hour * 3600 + dt.minute * 60 + dt.second
+
+
+def funnel_diagnosis(funnel):
+    """Primeiro estagio onde o fluxo parou (zero inferencias).
+
+    Distingue falta de oportunidade de caminho de decisao nao
+    alcancado (Chat 7748268822): ticks->aceitos->bins fechados->
+    features->predict->journal/ack.
+    """
+    ticks = funnel.get("ticks") or {}
+    received = sum(v.get("received", 0) for v in ticks.values())
+    accepted = sum(v.get("accepted", 0) for v in ticks.values())
+    bins = funnel.get("bins") or {}
+    emitted = bins.get("emitted_cumulative", 0)
+    feats = funnel.get("features") or {}
+    built = sum(v.get("built", 0) for v in feats.values())
+    pred = funnel.get("predict") or {}
+    calls = sum(v.get("calls", 0) for v in pred.values())
+    journal = funnel.get("journal") or {}
+    acks = journal.get("acks", 0)
+    stages = [("ticks_recebidos", received),
+              ("ticks_aceitos", accepted),
+              ("bins_emitidos", emitted),
+              ("features_construidas", built),
+              ("predict_calls", calls),
+              ("journal_acks", acks)]
+    for name, n in stages:
+        if not n:
+            return {"stopped_at": name, "counts": dict(stages),
+                    "note": "zero neste estagio; nao e falta de "
+                            "oportunidade sem auditar o anterior"}
+    return {"stopped_at": None, "counts": dict(stages),
+            "note": "funil alcancou journal/ack"}
 
 
 def _vector_sha256(vec):
@@ -405,6 +504,8 @@ def shadow_inference(models, records, *, outcomes=None,
     loaded = {name: load_pinned_model(m, pin,
                                       allow_fixture=allow_fixture)
               for name, (m, pin) in models.items()}
+    funnel = {"predict": {}, "journal": {"prediction_entries": 0,
+              "abstention_entries": 0, "acks": 0}}
     per = {name: {"probabilities": [], "abstentions": Counter(),
                   "candidates_by_cut": {"%.2f" % c: 0 for c in CUTS},
                   "latency_ms": [], "rows": [], "late": 0,
@@ -429,7 +530,9 @@ def shadow_inference(models, records, *, outcomes=None,
             outcomes is None and
             (entry.get("target_deadline_epoch") is None or
              persisted_at < entry["target_deadline_epoch"]))
+        funnel["journal"][entry["type"] + "_entries"] += 1
         if journal is not None:
+            funnel["journal"]["acks"] += 1
             journal.append({
                 "type": "prediction_persisted", "model": entry["model"],
                 "key": entry["key"], "ref_seq": stored["seq"],
@@ -464,12 +567,17 @@ def shadow_inference(models, records, *, outcomes=None,
                     reason = "lado_candidato_ausente"
             p = None
             if reason is None:
+                funnel["predict"].setdefault(
+                    name, {"calls": 0, "ok": 0, "errors": 0})
+                funnel["predict"][name]["calls"] += 1
                 t0 = time.perf_counter()
                 try:
                     p = _predict(manifest, vec)
                 except ValueError as exc:
+                    funnel["predict"][name]["errors"] += 1
                     reason = str(exc)
                 else:
+                    funnel["predict"][name]["ok"] += 1
                     per[name]["latency_ms"].append(
                         (time.perf_counter() - t0) * 1000)
             inference_at = clock()  # apos inferencia, antes de persistir
@@ -525,6 +633,7 @@ def shadow_inference(models, records, *, outcomes=None,
            "order_permission": False, "cut_selected": None,
            "prospective": bool(prospective),
            "records": len(records), "models": {},
+           "funnel": funnel,
            "prediction_log": prediction_log}
     for name, manifest in loaded.items():
         d, target = per[name], model_target(manifest)
@@ -693,8 +802,21 @@ def journal_report(entries):
                 "account_server": cur.get("account_server"),
                 "connection_identity_sha256": cur.get(
                     "connection_identity_sha256")})
+    type_counts = Counter(e.get("type") for e in entries)
+    last_hb = next((e for e in reversed(entries)
+                    if e.get("type") == "heartbeat"), None)
+    journal_funnel = {
+        "entries_by_type": dict(type_counts),
+        "prediction_entries": type_counts.get("prediction", 0),
+        "abstention_entries": type_counts.get("abstention", 0),
+        "acks": type_counts.get("prediction_persisted", 0),
+        "outcome_entries": type_counts.get("outcome", 0),
+        "heartbeat_entries": type_counts.get("heartbeat", 0),
+        "last_heartbeat_funnel": (last_hb or {}).get("funnel"),
+        "last_heartbeat_counters": (last_hb or {}).get("counters")}
     return {"version": VERSION, "mode": "shadow_only",
             "source": "journal_sem_repredicao", "orders_sent": 0,
+            "funnel": journal_funnel,
             "order_permission": False, "cut_selected": None,
             "prospective": prospective,
             "eligibility_unknown_total": unknown_total,
@@ -845,6 +967,35 @@ class Mt5ShadowRunner:
         self.prediction_log = []
         self.heartbeat = {}
         self.counters = Counter()
+        # Funil por estagio (Chat 7748268822): ticks recebidos ->
+        # aceitos/rejeitados por motivo -> bins mini/cheio ->
+        # bins fechados/emitidos -> features/candidatos por modelo
+        # -> predict -> journal/ack. Snapshot de bins/qualidade do
+        # ultimo build + contadores cumulativos de emissao.
+        self.funnel = {
+            "ticks": {sym: {"received": 0, "accepted": 0,
+                            "rejected": Counter(),
+                            "duplicates_discarded": 0,
+                            "same_ms_new_accepted": 0,
+                            "buffered": 0}
+                      for sym in (mini, full)},
+            "bins": {"snapshot_mini": 0, "snapshot_full": 0,
+                     "snapshot_paired": 0, "candidates_snapshot": 0,
+                     "emitted_cumulative": 0,
+                     "already_emitted_skipped": 0,
+                     "not_closed_watermark": 0,
+                     "watermark_second_mini": None,
+                     "watermark_second_full": None},
+            "features": {name: {"built": 0, "missing": 0,
+                                "candidate_side_present": 0}
+                         for name in models},
+            "predict": {}, "journal": {"prediction_entries": 0,
+                                       "abstention_entries": 0,
+                                       "acks": 0, "outcome_entries": 0,
+                                       "heartbeat_entries": 0},
+            "last_build_quality": None,
+            "session_window": session_window(session_date,
+                                             shift_seconds)}
         self.polls = 0
         self.pending_outcomes = {}
         for name, (manifest, pin) in models.items():
@@ -983,24 +1134,37 @@ class Mt5ShadowRunner:
         return base + sec - self.shift_seconds
 
     def _ingest(self, symbol, rows):
+        # Dedupe por MULTISET em overlap: copias identicas legitimas
+        # contam; repeticao da mesma consulta descarta exatamente as
+        # copias ja bufferizadas, excedente identico novo entra.
+        # Tick novo no mesmo ms do watermark entra (so < wm e tardio).
+        ft = self.funnel["ticks"][symbol]
         seen = Counter(self._key(r) for r in self.buffers[symbol])
         batch = Counter()
         for r in rows:
+            ft["received"] += 1
             dt = datetime.fromtimestamp(r["time"] + self.shift_seconds,
                                         tz=timezone.utc)
             if dt.date().isoformat() != self.session_date:
                 self.counters["wrong_session_ticks"] += 1
+                ft["rejected"]["wrong_session"] += 1
                 continue
             key = self._key(r)
             batch[key] += 1
             if batch[key] <= seen[key]:
                 self.counters["duplicates_discarded"] += 1
+                ft["duplicates_discarded"] += 1
+                ft["rejected"]["duplicate_overlap"] += 1
                 continue
             wm = self.watermarks_msc[symbol]
             if wm is not None and r["time_msc"] < wm:
                 self.counters["late_ticks"] += 1
+                ft["rejected"]["late_before_watermark"] += 1
                 continue
+            if wm is not None and r["time_msc"] == wm:
+                ft["same_ms_new_accepted"] += 1
             self.buffers[symbol].append(r)
+            ft["accepted"] += 1
             if wm is None or r["time_msc"] > wm:
                 self.watermarks_msc[symbol] = r["time_msc"]
         wm = self.watermarks_msc[symbol]
@@ -1011,6 +1175,7 @@ class Mt5ShadowRunner:
                                     if r["time_msc"] >= floor]
             self.counters["pruned_ticks"] += before - len(
                 self.buffers[symbol])
+        ft["buffered"] = len(self.buffers[symbol])
 
     @staticmethod
     def _key(r):
@@ -1079,6 +1244,15 @@ class Mt5ShadowRunner:
                 journal=self.journal,
                 already_logged=self._already_logged())
             self.prediction_log.extend(result["prediction_log"])
+            for _name, _d in result["funnel"]["predict"].items():
+                _agg = self.funnel["predict"].setdefault(
+                    _name, {"calls": 0, "ok": 0, "errors": 0})
+                for _k in _agg:
+                    _agg[_k] += _d.get(_k, 0)
+            for _k in ("prediction_entries", "abstention_entries",
+                       "acks"):
+                self.funnel["journal"][_k] += \
+                    result["funnel"]["journal"].get(_k, 0)
             self.records.extend(records)
             self.counters["bins_emitted"] += len(records)
             self.counters["late_predictions"] += sum(
@@ -1086,8 +1260,14 @@ class Mt5ShadowRunner:
         self._beat("inferencia")
         self._attach_outcomes()
         self._beat("desfecho")
+        self.funnel["journal"]["outcome_entries"] = sum(
+            len(v) for v in self.outcomes.values())
+        self.funnel["journal"]["heartbeat_entries"] += 1
         self.journal.append({
             "type": "heartbeat", "poll": self.polls,
+            "funnel": self._funnel_snapshot(),
+            "funnel_diagnosis": funnel_diagnosis(
+                self._funnel_snapshot()),
             "at_epoch": self.clock(),
             "connection_segment": self.connection_segment,
             "account_mode": self.provenance["account_mode"],
@@ -1100,6 +1280,9 @@ class Mt5ShadowRunner:
                 dict(self.watermarks_msc),
                 "heartbeat": dict(self.heartbeat),
                 "counters": dict(self.counters),
+                "funnel": self._funnel_snapshot(),
+                "funnel_diagnosis": funnel_diagnosis(
+                    self._funnel_snapshot()),
                 "prediction_log_entries": len(self.prediction_log),
                 "outcomes_attached": sum(len(v) for v in
                                          self.outcomes.values()),
@@ -1133,16 +1316,44 @@ class Mt5ShadowRunner:
         from qf_mt5_observable_features import TICK, _features
         sec_mini = self._session_second(self.mini)
         sec_full = self._session_second(self.full)
+        fb = self.funnel["bins"]
+        fb["watermark_second_mini"] = sec_mini
+        fb["watermark_second_full"] = sec_full
         if sec_mini is None or sec_full is None:
+            fb["blocked_reason"] = (
+                "watermark_ausente_mini" if sec_mini is None
+                else "watermark_ausente_full")
             return []
+        fb.pop("blocked_reason", None)
         watermark_sec = min(sec_mini, sec_full)
         obs_mini, obs_full, prof_mini, prof_full = self._build()
         cand = candidates(prof_mini["bins"])
+        fb["snapshot_mini"] = len(obs_mini["bins"])
+        fb["snapshot_full"] = len(obs_full["bins"])
+        fb["snapshot_paired"] = len(set(obs_mini["bins"])
+                                    & set(obs_full["bins"]))
+        fb["snapshot_profile_mini"] = len(prof_mini["bins"])
+        fb["snapshot_profile_full"] = len(prof_full["bins"])
+        fb["candidates_snapshot"] = len(cand)
+        self.funnel["last_build_quality"] = {
+            "observable_mini": obs_mini["quality"],
+            "observable_full": obs_full["quality"],
+            "profile_mini": prof_mini["quality"],
+            "profile_full": prof_full["quality"],
+            "profile_mini_rejected_by_reason":
+                prof_mini.get("structural_rejected_by_reason"),
+            "profile_full_rejected_by_reason":
+                prof_full.get("structural_rejected_by_reason")}
         records = []
         for k in sorted(obs_mini["bins"]):
-            if k in self.emitted_bins or watermark_sec < k + 10:
+            if k in self.emitted_bins:
+                fb["already_emitted_skipped"] += 1
+                continue
+            if watermark_sec < k + 10:
+                fb["not_closed_watermark"] += 1
                 continue
             self.emitted_bins.add(k)
+            fb["emitted_cumulative"] += 1
             features, sides = {}, {}
             for name, (manifest, _pin) in self.models.items():
                 if model_target(manifest) == TARGET_OBSERVABLE:
@@ -1157,6 +1368,14 @@ class Mt5ShadowRunner:
                     features[name] = vecs.get(arm)
                     if k in cand:
                         sides[name] = cand[k]
+            for _name in self.models:
+                ff = self.funnel["features"][_name]
+                if features.get(_name) is None:
+                    ff["missing"] += 1
+                else:
+                    ff["built"] += 1
+                if _name in sides:
+                    ff["candidate_side_present"] += 1
             warm = [d for d in (10, 20, 30, 60)
                     if k - d in obs_mini["bins"]]
             records.append({
@@ -1224,6 +1443,22 @@ class Mt5ShadowRunner:
                 self.journal.append(oc)
                 self.outcomes.setdefault(rec["key"], {})[target] = oc
 
+    def _funnel_snapshot(self):
+        snap = {"ticks": {}, "bins": dict(self.funnel["bins"]),
+                "features": {k: dict(v) for k, v in
+                             self.funnel["features"].items()},
+                "predict": {k: dict(v) for k, v in
+                            self.funnel["predict"].items()},
+                "journal": dict(self.funnel["journal"]),
+                "last_build_quality":
+                    self.funnel["last_build_quality"],
+                "session_window": self.funnel["session_window"]}
+        for sym, ft in self.funnel["ticks"].items():
+            snap["ticks"][sym] = dict(
+                ft, rejected=dict(ft["rejected"]),
+                buffered=len(self.buffers[sym]))
+        return snap
+
     def report(self):
         """Report do journal, SEM re-predizer (Chat 7742674637)."""
         result = journal_report(self.journal.entries)
@@ -1237,6 +1472,9 @@ class Mt5ShadowRunner:
             "watermarks_msc": dict(self.watermarks_msc),
             "heartbeat": dict(self.heartbeat),
             "counters": dict(self.counters),
+            "funnel": self._funnel_snapshot(),
+            "funnel_diagnosis": funnel_diagnosis(
+                self._funnel_snapshot()),
             "pending_outcomes": {k: dict(v) for k, v in
                                  self.pending_outcomes.items()},
             "journal_path": self.journal.path,
@@ -1373,10 +1611,142 @@ def self_test():
         check(False, "alvo_divergente_recusado")
     except ValueError:
         check(True, "alvo_divergente_recusado")
+    _funnel_tz_self_test(check, models)
     _runner_self_test(check, models)
     print("qf_mt5_calibration_shadow self-test: %d/%d OK"
           % (len(checks), len(checks)))
     return 0
+
+
+def _funnel_tz_self_test(check, models):
+    """Funil + fusos + fronteiras + dedupe (7748268822/7747057198)."""
+    # 09:15 America/Sao_Paulo = 12:15 UTC = 08:15 America/Porto_Velho
+    epoch_sp_0915 = datetime(2026, 12, 16, 12, 15,
+                             tzinfo=timezone.utc).timestamp()
+    conv = convert_epoch(epoch_sp_0915)
+    check(conv["utc"].startswith("2026-12-16T12:15")
+          and "T09:15" in conv["america_sao_paulo"]
+          and conv["america_sao_paulo"].endswith("-03:00")
+          and "T08:15" in conv["america_porto_velho"]
+          and conv["america_porto_velho"].endswith("-04:00"),
+          "conversao_utc_sp_ro_0915")
+    # 14:00 SP = 17:00 UTC = 13:00 RO; janela [09:15,14:00) exclusiva
+    win = session_window("2026-12-16", shift_seconds=0)
+    check(win["start_second"] == 33300 and win["end_second"] == 50400
+          and win["end_exclusive"]
+          and win["end_epoch_raw"] - win["start_epoch_raw"] == 17100,
+          "janela_sessao_0915_1400")
+    check(session_second_of(win["start_epoch_raw"], "2026-12-16") == 33300
+          and session_second_of(win["end_epoch_raw"] - 1,
+                                "2026-12-16") == 50399
+          and session_second_of(win["end_epoch_raw"],
+                                "2026-12-16") == 50400
+          and session_second_of(win["start_epoch_raw"] - 1,
+                                "2026-12-16") == 33299
+          and session_second_of(win["start_epoch_raw"] + 86400,
+                                "2026-12-16") is None,
+          "fronteiras_sessao_inclusiva_exclusiva")
+    # shift declarado: mesmo segundo de sessao, epoch bruto deslocado;
+    # replay e live usam a mesma semantica (sem offset duplo)
+    win_shift = session_window("2026-12-16", shift_seconds=10800)
+    check(win_shift["start_epoch_raw"] == win["start_epoch_raw"] - 10800
+          and session_second_of(win_shift["start_epoch_raw"],
+                                "2026-12-16", 10800) == 33300,
+          "shift_declarado_sem_offset_duplo")
+
+    base = int(datetime(2026, 12, 16, 9, 15,
+                        tzinfo=timezone.utc).timestamp())
+    buy = 56 | 0x500
+
+    def tick(sec, qty=300, msc_extra=0):
+        t = base + sec
+        return {"time": t, "bid": 5639.5, "ask": 5640.5, "last": 5640.0,
+                "volume": qty, "time_msc": t * 1000 + msc_extra,
+                "flags": buy, "volume_real": float(qty)}
+
+    class FakeMT5:
+        COPY_TICKS_ALL = 0
+        ACCOUNT_TRADE_MODE_DEMO = 0
+        rows = {"WDOF27": [], "DOLF27": []}
+
+        def account_info(self):
+            return type("A", (), {"login": 1, "trade_mode": 0,
+                                  "server": "ClearInvestimentos-DEMO",
+                                  "trade_allowed": True})()
+
+        def terminal_info(self):
+            return type("T", (), {"trade_allowed": True})()
+
+        def copy_ticks_range(self, symbol, frm, to, flags):
+            return list(self.rows[symbol])
+
+    # funil zero: sem ticks, diagnostico para no primeiro estagio
+    fake = FakeMT5()
+    r0 = Mt5ShadowRunner(fake, models, mini="WDOF27", full="DOLF27",
+                         session_date="2026-12-16", shift_seconds=0,
+                         hypothesis="fixture", allow_fixture=True,
+                         clock=lambda: base + 5)
+    out0 = r0.poll(from_epoch=base, to_epoch=base + 60)
+    check(out0["funnel"]["ticks"]["WDOF27"]["received"] == 0
+          and out0["funnel_diagnosis"]["stopped_at"] == "ticks_recebidos"
+          and out0["funnel"]["bins"]["blocked_reason"]
+          == "watermark_ausente_mini", "funil_zero_diagnostico")
+    r0.journal.close()
+
+    # dedupe multiset/overlap + mesmo ms + tardio
+    dup = tick(0)
+    fake.rows = {"WDOF27": [dup, dict(dup)] +
+                 [tick(s) for s in range(1, 60)],
+                 "DOLF27": [tick(s, qty=100) for s in range(0, 60)]}
+    r = Mt5ShadowRunner(fake, models, mini="WDOF27", full="DOLF27",
+                        session_date="2026-12-16", shift_seconds=0,
+                        hypothesis="fixture", allow_fixture=True,
+                        clock=lambda: base + 5)
+    out = r.poll(from_epoch=base, to_epoch=base + 60)
+    ft = out["funnel"]["ticks"]["WDOF27"]
+    check(ft["received"] == 61 and ft["accepted"] == 61
+          and ft["duplicates_discarded"] == 0,
+          "dedupe_duplicata_legitima_conta")
+    out = r.poll(from_epoch=base, to_epoch=base + 60)  # overlap total
+    ft = out["funnel"]["ticks"]["WDOF27"]
+    check(ft["received"] == 122 and ft["accepted"] == 61
+          and ft["duplicates_discarded"] == 61
+          and ft["rejected"]["duplicate_overlap"] == 61,
+          "dedupe_overlap_multiset")
+    # excedente identico novo + tick distinto no mesmo ms do watermark
+    fake.rows = {"WDOF27": [tick(59), dict(tick(59)),
+                            tick(59, qty=301)],
+                 "DOLF27": []}
+    out = r.poll(from_epoch=base, to_epoch=base + 60)
+    ft = out["funnel"]["ticks"]["WDOF27"]
+    check(ft["accepted"] == 63 and ft["same_ms_new_accepted"] >= 2,
+          "dedupe_excedente_e_mesmo_ms_aceitos")
+    # tardio atras do watermark rejeitado com motivo
+    fake.rows = {"WDOF27": [tick(10, qty=999)], "DOLF27": []}
+    out = r.poll(from_epoch=base, to_epoch=base + 60)
+    ft = out["funnel"]["ticks"]["WDOF27"]
+    check(ft["rejected"].get("late_before_watermark") == 1
+          and ft["accepted"] == 63, "tardio_rejeitado_motivo")
+    # funil completo: bins/features/predict/journal-ack coerentes
+    f = out["funnel"]
+    entries = (f["journal"]["prediction_entries"]
+               + f["journal"]["abstention_entries"])
+    check(f["bins"]["emitted_cumulative"] > 0
+          and f["bins"]["snapshot_mini"] > 0
+          and sum(v["built"] + v["missing"]
+                  for v in f["features"].values())
+          == f["bins"]["emitted_cumulative"] * len(models)
+          and sum(v["calls"] for v in f["predict"].values()) > 0
+          and entries > 0 and f["journal"]["acks"] == entries
+          and out["funnel_diagnosis"]["stopped_at"] is None,
+          "funil_completo_coerente")
+    rep = r.report()
+    check(rep["funnel"]["acks"] == entries
+          and rep["funnel"]["last_heartbeat_funnel"]["journal"]["acks"] == entries
+          and rep["runner"]["funnel_diagnosis"]["stopped_at"] is None
+          and rep["runner"]["funnel"]["session_window"]["start_second"]
+          == 33300, "funil_no_report_journal")
+    r.journal.close()
 
 
 def _runner_self_test(check, models):
