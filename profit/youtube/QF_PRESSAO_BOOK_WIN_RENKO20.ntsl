@@ -1,0 +1,37 @@
+// QFPressao20R — experimento de pressao do livro para [R] WINFUT, Renko 20.
+// Somente carteira Simulador vinculada ao Replay. Nao habilitar em conta real.
+// Entradas no codigo; saidas exclusivamente pela OCO externa (1 contrato).
+// Config OCO financeira: Gain R$60, Loss R$20, Stop Offset 30 ticks, lote 100%.
+// Corte de venda -53 e a leitura simetrica do trecho encoberto no print.
+input
+  EnviarNoSimulador(False);
+  LimiarPressao(53);
+
+var
+  CompraOfertada, VendaOfertada, Pressao : Integer;
+  QuantidadeTotal : Float;
+
+begin
+  CompraOfertada := TotalBuyQtd;
+  VendaOfertada := TotalSellQtd;
+  QuantidadeTotal := CompraOfertada + VendaOfertada;
+  Pressao := 0;
+
+  if (CompraOfertada > 0) and (VendaOfertada > 0) and (QuantidadeTotal > 0) then
+  begin
+    if CompraOfertada > VendaOfertada then
+      Pressao := Round(100.0 * CompraOfertada / QuantidadeTotal)
+    else if VendaOfertada > CompraOfertada then
+      Pressao := -Round(100.0 * VendaOfertada / QuantidadeTotal);
+  end;
+
+  Plot(Pressao);
+
+  if EnviarNoSimulador and (not HasPosition) and (not HasPendingOrders) then
+  begin
+    if Pressao > LimiarPressao then
+      BuyAtMarket(1)
+    else if Pressao < -LimiarPressao then
+      SellShortAtMarket(1);
+  end;
+end;
