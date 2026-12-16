@@ -47,3 +47,17 @@ Validar: pressão contínua após saída não reentra, perda do book não rearma
 - WINFUT [R] 20R, Simulador 1/1, 55/53 e saídas 300/100/30 intactos; 3×. Fita pausada às **09:25:02**, sem posição ou ordens em aberto. R1 desarmada; CSV de operações exportado e relido. Lista de Ordens: 9 registros, 6 executados e 3 cancelados.
 - Na janela estrita, contabilizando apenas entradas a partir de 09:00: compra 09:01:28–09:05:32 (+R$60 bruto) e venda 09:08:37–09:24:01 (−R$20 bruto). **2 fechadas, R$40 bruto, R$38,98 líquido a R$0,51 ou R$38 a R$1 por ida e volta.** Nenhuma reentrada em até 5 ou 30 segundos. Em todo o trecho os intervalos entre saída e próxima entrada foram 39 s e 185 s, calculados diretamente dos timestamps do CSV.
 - **Atenção ao horário:** a terceira operação do painel, analisada à parte, entrou às **08:57:59** e fechou às 09:00:49 com +R$60 bruto, apesar de o intervalo da automação estar configurado para iniciar às 09:00. Por isso o painel mostrou 3 fechadas e +R$97 líquido ao custo do simulador, e não esse valor a partir de entradas dentro da janela. O CSV não determina por que ocorreu. Nas próximas rodadas deixar a carteira desarmada até o relógio da própria fita passar de 09:00 e registrar a hora de ativação. Não mudar o 55/53 para corrigir um problema operacional. Não comparar essa fita de 25 minutos com outra de 30 como se fossem idênticas. O teste de janeiro ainda não tem braço do robô original no mesmo trecho.
+
+## Repetição R1 no Replay de 05/01/2026
+
+- Profit Pro 5.0.4.45, Simulador, [R] WINFUT 20R, 1 contrato por entrada e 1 máximo; 55/53 e saídas 300/100/30 preservados. Nova janela 09:01–09:30, sem zeragem forçada. R1 armada só após 09:01 na fita. Pausa confirmada às 09:27:18 em 3×, sem posição e sem ordens pendentes; R1 pausada antes de encerrar esta fita.
+- Evidência: CSV de operações do Profit `QF20R-R1-20260105.csv`, 828 bytes, preservado e relido na VM. Quatro entradas e quatro saídas, todas dentro da janela observada; três vendas e uma compra, um ganho e três perdas. Bruto R$0,00; líquido **−R$2,04** a R$0,51 ou **−R$4,00** a R$1 por ida e volta. Sem operação após 09:30 porque a fita foi pausada antes, não um teste da barreira de saída.
+
+| Lado | Entrada | Saída | Bruto |
+|---|---:|---:|---:|
+| Venda | 09:03:46 | 09:05:12 | −R$20 |
+| Venda | 09:07:37 | 09:11:50 | +R$60 |
+| Venda | 09:16:44 | 09:17:27 | −R$20 |
+| Compra | 09:20:24 | 09:23:45 | −R$20 |
+
+- Intervalos reais da saída à próxima entrada: 145, 294 e 177 segundos; nenhuma reentrada em até 30 segundos. O filtro conteve reentradas rápidas no trecho, mas não sobrou margem após custos neste pregão. Janela pausada antes de 09:30; não extrapolar para o dia inteiro. Próxima fita na sequência: 06/01/2026, mesma configuração.
