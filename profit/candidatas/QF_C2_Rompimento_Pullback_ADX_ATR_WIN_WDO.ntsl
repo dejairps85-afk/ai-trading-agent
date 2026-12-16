@@ -1,0 +1,136 @@
+// QF-C2 Rompimento/Pullback ADX/ATR WIN/WDO - SOMENTE SIMULADOR
+// Grafico M1. Rompimento do canal Donchian/manual Highest/Lowest arma setup;
+// entrada apenas no pullback que respeita EMA9 e retoma direcao, com ADX
+// minimo e ATR em faixa. Stop/alvo fixos por ativo nesta v1 causal.
+// AvgTrueRange(periodo,tipoMedia) e ADX(periodo,periodoMedia) a confirmar
+// no Editor. Travas False; nunca conta real. Nao compilado aqui.
+input
+  HabilitarSimulador(False);
+  AtivoQF(1);               // 1=WIN, 2=WDO; deve casar com grafico
+  Contratos(1);
+  MaxOperacoesDia(4);
+  PerdaMaxDiaReais(250.0);
+  HorizonteMin(20);
+  TickWIN(5.0); GanhoWIN(150.0); StopWIN(75.0); FolgaStopWIN(10.0);
+  TickWDO(0.5); GanhoWDO(15.0); StopWDO(7.5); FolgaStopWDO(1.0);
+  PeriodoCanal(20); PeriodoEMA(9);
+  PeriodoADX(14); PeriodoMediaADX(14); ADXminimo(20.0);
+  PeriodoATR(14); TipoMediaATR(2);
+  ATRminTicks(2.0); ATRmaxTicks(30.0);
+  PullbackMaxATR(0.60); EsperaMaxBarras(10);
+  InicioQF(915); FimEntradas(1345); Zerar(1400);
+
+var
+  abertura1QF, fechamento1QF, fechamentoAtualQF, maxima1QF, minima1QF : Float;
+  canalMaxQF, canalMax1QF, canalMax2QF, canalMinQF, canalMin1QF, canalMin2QF : Float;
+  emaQF, ema1QF, adxQF, adx1QF, atrQF, atr1QF, atrTicks : Float;
+  nivelRompimento : Float;
+  ladoArmado, barrasEspera : Integer;
+  data1QF, hora1QF : Integer;
+  dadosOK, rompimentoCompra, rompimentoVenda, pullbackOK, volatilidadeOK : Boolean;
+  tickQF, ganhoQF, stopQF, folgaQF, valorPontoQF : Float;
+  precoEntradaQF, resultadoDiaQF, resultadoTradeQF : Float;
+  sinal, tradesHoje, diaControle, ultimaBarraOrdem : Integer;
+  minutoAtual, minutoEntrada : Integer;
+  dataAtualQF, horaAtualQF : Integer;
+  haviaPosicao, estavaComprado, parametrosOK, perdaOK : Boolean;
+
+begin
+  dataAtualQF:=Date; data1QF:=Date[1]; horaAtualQF:=Time; hora1QF:=Time[1];
+  abertura1QF:=Open[1]; fechamento1QF:=Close[1]; fechamentoAtualQF:=Close;
+  maxima1QF:=High[1]; minima1QF:=Low[1];
+  canalMaxQF:=Highest(High, PeriodoCanal); canalMax1QF:=canalMaxQF[1]; canalMax2QF:=canalMaxQF[2];
+  canalMinQF:=Lowest(Low, PeriodoCanal); canalMin1QF:=canalMinQF[1]; canalMin2QF:=canalMinQF[2];
+  emaQF:=MediaExp(PeriodoEMA, Close); ema1QF:=emaQF[1];
+  adxQF:=ADX(PeriodoADX, PeriodoMediaADX); adx1QF:=adxQF[1];
+  atrQF:=AvgTrueRange(PeriodoATR, TipoMediaATR); atr1QF:=atrQF[1];
+  if AtivoQF = 1 then begin
+    tickQF := TickWIN; ganhoQF := GanhoWIN; stopQF := StopWIN;
+    folgaQF := FolgaStopWIN; valorPontoQF := 0.20;
+  end else begin
+    tickQF := TickWDO; ganhoQF := GanhoWDO; stopQF := StopWDO;
+    folgaQF := FolgaStopWDO; valorPontoQF := 10.0;
+  end;
+  minutoAtual := TimeToMinutes(horaAtualQF);
+  parametrosOK := ((AtivoQF=1) or (AtivoQF=2)) and (Contratos>=1) and
+    (MaxOperacoesDia>=1) and (PerdaMaxDiaReais>0) and (HorizonteMin>=1) and
+    (tickQF>0) and (ganhoQF>=tickQF) and (stopQF>=tickQF) and (folgaQF>=0) and
+    (InicioQF<FimEntradas) and (FimEntradas<Zerar);
+
+  parametrosOK:=parametrosOK and (PeriodoCanal>=5) and (PeriodoEMA>=2) and
+    (PeriodoADX>=2) and (PeriodoMediaADX>=2) and (ADXminimo>=0) and
+    (PeriodoATR>=2) and (ATRminTicks>=0) and (ATRmaxTicks>ATRminTicks) and
+    (PullbackMaxATR>0) and (EsperaMaxBarras>=1);
+  atrTicks:=0; if tickQF>0 then atrTicks:=atr1QF/tickQF;
+  sinal:=0;
+  dadosOK:=(CurrentBar>40) and (data1QF=dataAtualQF) and (hora1QF>=InicioQF) and
+    (canalMax2QF>0) and (canalMin2QF>0) and (ema1QF>0) and (atr1QF>0);
+  volatilidadeOK:=(atrTicks>=ATRminTicks) and (atrTicks<=ATRmaxTicks) and (adx1QF>=ADXminimo);
+  if diaControle<>dataAtualQF then begin ladoArmado:=0; barrasEspera:=0; nivelRompimento:=0; end;
+  if dadosOK and parametrosOK and volatilidadeOK and (not HasPosition) then begin
+    rompimentoCompra:=(fechamento1QF>canalMax2QF) and (fechamento1QF>abertura1QF);
+    rompimentoVenda:=(fechamento1QF<canalMin2QF) and (fechamento1QF<abertura1QF);
+    if ladoArmado=0 then begin
+      if rompimentoCompra then begin ladoArmado:=1; nivelRompimento:=canalMax2QF; barrasEspera:=0; end
+      else if rompimentoVenda then begin ladoArmado:=-1; nivelRompimento:=canalMin2QF; barrasEspera:=0; end;
+    end else begin
+      barrasEspera:=barrasEspera+1;
+      pullbackOK:=False;
+      if ladoArmado=1 then
+        pullbackOK:=(minima1QF<=ema1QF+PullbackMaxATR*atr1QF) and
+          (fechamento1QF>ema1QF) and (fechamento1QF>abertura1QF) and
+          (fechamento1QF>=nivelRompimento-0.25*atr1QF)
+      else if ladoArmado=-1 then
+        pullbackOK:=(maxima1QF>=ema1QF-PullbackMaxATR*atr1QF) and
+          (fechamento1QF<ema1QF) and (fechamento1QF<abertura1QF) and
+          (fechamento1QF<=nivelRompimento+0.25*atr1QF);
+      if pullbackOK and (barrasEspera>=1) then begin sinal:=ladoArmado; ladoArmado:=0; barrasEspera:=0; end
+      else if (barrasEspera>EsperaMaxBarras) or
+              ((ladoArmado=1) and (fechamento1QF<ema1QF-atr1QF)) or
+              ((ladoArmado=-1) and (fechamento1QF>ema1QF+atr1QF)) then begin
+        ladoArmado:=0; barrasEspera:=0; nivelRompimento:=0;
+      end;
+    end;
+  end;
+  Plot(sinal); Plot2(adx1QF); Plot3(atrTicks); Plot4(canalMax1QF); Plot5(canalMin1QF);
+  if diaControle <> dataAtualQF then begin
+    diaControle := dataAtualQF; tradesHoje := 0; resultadoDiaQF := 0;
+    ultimaBarraOrdem := -1; minutoEntrada := -1; precoEntradaQF := 0;
+  end;
+  if HasPosition and (not haviaPosicao) then begin
+    minutoEntrada := minutoAtual; estavaComprado := IsBought;
+    if IsBought then precoEntradaQF := BuyPrice else precoEntradaQF := SellPrice;
+  end;
+  if (not HasPosition) and haviaPosicao then begin
+    if precoEntradaQF > 0 then begin
+      if estavaComprado then resultadoTradeQF := (fechamentoAtualQF-precoEntradaQF)*valorPontoQF*Contratos
+      else resultadoTradeQF := (precoEntradaQF-fechamentoAtualQF)*valorPontoQF*Contratos;
+      resultadoDiaQF := resultadoDiaQF + resultadoTradeQF;
+    end;
+    ultimaBarraOrdem := CurrentBar; minutoEntrada := -1; precoEntradaQF := 0;
+  end;
+  haviaPosicao := HasPosition;
+  perdaOK := resultadoDiaQF > -PerdaMaxDiaReais;
+  if HabilitarSimulador and parametrosOK then begin
+    if (horaAtualQF>=Zerar) or (horaAtualQF<InicioQF) or (not perdaOK) then begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaBarraOrdem := CurrentBar;
+    end else if HasPosition then begin
+      if (minutoEntrada<0) or (minutoAtual-minutoEntrada>=HorizonteMin) then begin
+        CancelPendingOrders; ClosePosition; ultimaBarraOrdem := CurrentBar;
+      end else if IsBought then begin
+        SellToCoverLimit(BuyPrice+ganhoQF, Contratos);
+        SellToCoverStop(BuyPrice-stopQF, BuyPrice-stopQF-folgaQF, Contratos);
+      end else if IsSold then begin
+        BuyToCoverLimit(SellPrice-ganhoQF, Contratos);
+        BuyToCoverStop(SellPrice+stopQF, SellPrice+stopQF+folgaQF, Contratos);
+      end;
+    end else if (horaAtualQF>=InicioQF) and (horaAtualQF<=FimEntradas) and
+       dadosOK and perdaOK and (sinal<>0) and (tradesHoje<MaxOperacoesDia) and
+       (CurrentBar<>ultimaBarraOrdem) and (not HasPendingOrders) then begin
+      if sinal=1 then begin BuyAtMarket(Contratos); tradesHoje:=tradesHoje+1; ultimaBarraOrdem:=CurrentBar; end
+      else if sinal=-1 then begin SellShortAtMarket(Contratos); tradesHoje:=tradesHoje+1; ultimaBarraOrdem:=CurrentBar; end;
+    end;
+  end;
+end;
