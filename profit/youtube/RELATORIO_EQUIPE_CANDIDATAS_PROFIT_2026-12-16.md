@@ -1,13 +1,13 @@
 # Profit: candidatas, evidências e próximos testes
 
-**Alinhamento da equipe | 16/12/2026 | somente pesquisa e Simulador.** A prioridade de execução é a **Pressão do Book 20R**. A **Y2 WIN M5** tem o sinal mais consistente no backtest inicial, e o **Scalper 15s** é a referência de execução rápida, mas depende muito de custos. Os métodos e as amostras são diferentes: a tabela abaixo não é um ranking de rentabilidade. Nenhuma foi aprovada para conta real.
+**Alinhamento da equipe | 16/12/2026 | somente pesquisa e Simulador.** A prioridade de execução é a **Pressão do Book 20R**. A **Y2 WIN M5** foi positiva no backtest inicial, mas não passou no recorte janeiro–maio, e o **Scalper 15s** é a referência de execução rápida, mas depende muito de custos. Os métodos e as amostras são diferentes: a tabela abaixo não é um ranking de rentabilidade. Nenhuma foi aprovada para conta real.
 
 ## Comparativo de evidência
 
 | Candidata | Teste observado | Operações fechadas | Resultado e decisão |
 |---|---|---:|---|
 | [Pressão do Book 20R + saídas no código](./RESULTADO_PRESSAO_WIN_20R_2026-12-16.md) | [R] WINFUT, 15/12, só 17:15:06–18:25:19, a 3× | 4 | +R$80 bruto; **+R$76 líquido** a R$1 por ida e volta; +R$77,96 no cenário de R$0,51. Uma venda e duas proteções permaneceram abertas; +R$7,50 em aberto, fora do realizado. Alvo e cancelamento do stop observados. Não houve compra de abertura nessa amostra. |
-| [Y2 Estocástico + EMA50](./RESULTADOS_Y1_Y3_2026-12-16.md) | WINFUT M5/OHLC, operações de 19/06 a 16/12, último dia parcial | 107 | **+R$675 a 1 tick / +R$524 a 2 ticks**, ambos após R$1 por operação; R$727,43 / R$576,43 a R$0,51. DD de fechamentos R$253 a 1 tick e R$1. Falta janela nova. Y2 WDO foi negativa. |
+| [Y2 Estocástico + EMA50](./RESULTADOS_Y1_Y3_2026-12-16.md) | WINFUT M5/OHLC, operações de 19/06 a 16/12, último dia parcial | 107 | **+R$675 a 1 tick / +R$524 a 2 ticks**, ambos após R$1 por operação; R$727,43 / R$576,43 a R$0,51. DD de fechamentos R$253 a 1 tick e R$1. Reteste abaixo: janeiro–maio negativo; não seguir ao Replay. Y2 WDO foi negativa. |
 | [Scalper 15s](./RELATORIO_SCALPER_REPLAY_WINFUT_2026-12-15.md) | [R] WINFUT, entrada 09:05–17:00 de 15/12, fita a 4× até 17:15:06 | 502 | +R$427 bruto; **−R$75** no simulador a R$1; **+R$170,98** recalculados a R$0,51, cerca de R$0,34 por operação. Candidato para reteste, sem margem demonstrada para derrapagem adicional. |
 | Scalper 4R / 5R | Mesma fita e janela do 15s, carteiras separadas | 490 / 458 | −R$396 / −R$640 no simulador; −R$155,90 / −R$415,58 a R$0,51. Não priorizar. |
 | Y1 / Y3 R2 | WIN/WDO M5/OHLC | Ver relatório Y1–Y3 | Negativas no teste. Y3 original não operava por problema no estado do canal; R2 corrigiu a geração de entradas, não o desempenho. |
@@ -26,3 +26,7 @@ O **motor QuantumFlow**, o **MT5** e a **V63 original** continuam em trilhas pr�
 ### Continuação registrada em 16/12 (Rondônia)
 
 Após aprovação do operador, o Replay de 15/12 foi encerrado sem contabilizar a posição aberta como saída. Foram preservados na VM, fora do GitHub, os quatro CSVs de operações (20R, 15s, 4R, 5R) e a lista de ordens da 20R. O CSV da 20R foi reaberto: quatro linhas com fechamento e uma sem fechamento. A fita de 10/12 foi carregada às 08:55 simuladas; apenas a 20R foi armada antes da abertura. A execução a 3× foi verificada às 08:55:48 simuladas. Resultado de 10/12 pendente; 11/12 ainda não iniciado.
+
+### Atualização Y2: reteste de janeiro a setembro
+
+[Backtest executado e reconciliado](./RESULTADOS_Y1_Y3_2026-12-16.md#reteste-executado-janeiro-a-setembro-de-2026): 157 operações no WINFUT M5; líquidos a R$0,51 de +R$424,93 / +R$198,93 / +R$98,93 a 0/1/2 ticks. Janeiro–maio perdeu nos três cenários (−R$284,96 a 1 tick; −R$350,96 a 2 ticks). A parte positiva de junho–setembro inclui meses já vistos. **Y2 não passou ao Replay.** O Replay da 20R continua separado.
