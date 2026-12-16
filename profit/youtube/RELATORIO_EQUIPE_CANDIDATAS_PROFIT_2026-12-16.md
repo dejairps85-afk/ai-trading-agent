@@ -36,3 +36,8 @@ Após aprovação do operador, o Replay de 15/12 foi encerrado sem contabilizar 
 Comparar duas regras sobre a mesma sequência de operações da estratégia original: **meta +R$70** ou **meta +R$80**, ambas com **parada em −R$40**. Usar acumulado diário de operações fechadas, descontando o cenário de custo uma única vez. A parada é no primeiro fechamento que atingir ou ultrapassar um dos limites; registrar o acumulado efetivo, não arredondar para o limite. Não considerar a posição em aberto como dinheiro realizado. Os dias que não baterem alvo permanecem no comparativo. −R$40 é gatilho, não perda máxima garantida.
 
 Na amostra curta de 15/12, a sequência bruta +60, −20, +60, −20 cruzaria as duas metas na terceira saída: **+R$98,47 líquido** a R$0,51 ou **+R$97,00** no custo de R$1 do simulador. É só uma verificação retrospectiva, não um novo Replay nem evidência de meta diária sustentada. O pregão de 10/12 que já está rodando permanece inteiro como controle; seus registros permitem simular os dois limites sem rodar a fita de novo. Não alterar o código-base ou a configuração de um teste em andamento.
+
+
+### Atualização: fechamento do teste 20R de 10/12
+
+Encerrado às 12:57:13 na fita, a pedido, sem iniciar outra sessão. 62 fechadas, 189 ordens na lista e −R$31,00 realizado ao custo de R$1 ida e volta. [Relatório, comparação de custos e filtro R1](RESULTADO_PRESSAO_WIN_20R_2026-12-16.md). O R1 não foi ativado no Profit.
