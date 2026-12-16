@@ -30,3 +30,9 @@ Após aprovação do operador, o Replay de 15/12 foi encerrado sem contabilizar 
 ### Atualização Y2: reteste de janeiro a setembro
 
 [Backtest executado e reconciliado](./RESULTADOS_Y1_Y3_2026-12-16.md#reteste-executado-janeiro-a-setembro-de-2026): 157 operações no WINFUT M5; líquidos a R$0,51 de +R$424,93 / +R$198,93 / +R$98,93 a 0/1/2 ticks. Janeiro–maio perdeu nos três cenários (−R$284,96 a 1 tick; −R$350,96 a 2 ticks). A parte positiva de junho–setembro inclui meses já vistos. **Y2 não passou ao Replay.** O Replay da 20R continua separado.
+
+### Triagem com meta e limite diário: Pressão do Book 20R
+
+Comparar duas regras sobre a mesma sequência de operações da estratégia original: **meta +R$70** ou **meta +R$80**, ambas com **parada em −R$40**. Usar acumulado diário de operações fechadas, descontando o cenário de custo uma única vez. A parada é no primeiro fechamento que atingir ou ultrapassar um dos limites; registrar o acumulado efetivo, não arredondar para o limite. Não considerar a posição em aberto como dinheiro realizado. Os dias que não baterem alvo permanecem no comparativo. −R$40 é gatilho, não perda máxima garantida.
+
+Na amostra curta de 15/12, a sequência bruta +60, −20, +60, −20 cruzaria as duas metas na terceira saída: **+R$98,47 líquido** a R$0,51 ou **+R$97,00** no custo de R$1 do simulador. É só uma verificação retrospectiva, não um novo Replay nem evidência de meta diária sustentada. O pregão de 10/12 que já está rodando permanece inteiro como controle; seus registros permitem simular os dois limites sem rodar a fita de novo. Não alterar o código-base ou a configuração de um teste em andamento.
