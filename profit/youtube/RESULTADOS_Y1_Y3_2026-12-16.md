@@ -48,4 +48,18 @@ Recortes cronológicos, sem recalibrar: antes de setembro, 38 operações e +R$ 
 - **Janela candidata:** 01/01–31/05/2026. Confirmar que não foi usada para selecionar parâmetros desta Y2 e verificar cobertura por sessão e rolagem antes de qualificá-la como teste independente. Se insuficiente, registrar lacunas e usar uma janela prospectiva fechada, sem escolher datas por resultado.
 - **Fonte congelada:** [Y2 original no commit do Céu](https://github.com/dejairps85-afk/ai-trading-agent/blob/b11a609aa13c535d9989c8ff34afbf9cd9bd3d63/profit/youtube/QF_Y2_EstocasticoLento_EMA50_M5_WIN_WDO.ntsl), blob Git `945b0470412624b1f8ab026f28e063044ff2695a`, conferido idêntico em `research/qf-paper-gate`. WINFUT, M5/OHLC, conta Simulador/Editor, 1/1, alvo/stop 300/150 pontos, máximo três entradas por dia, janela 09:15–13:45 e zeragem 14:00; mesmos inputs da base. Qualquer ajuste fica numa variante posterior.
 - **Medição:** replicar cenários 0, 1 e 2 ticks do painel, sem assumir custo por perna. Comparar bruto/líquido com custos alternativos de R$0,51 e R$1 por ida e volta; lucro por sessão/mês, fator de lucro líquido, concentração e drawdown fechado, intraposição apenas se mensurável. Para passar ao Replay, exigir líquido positivo também a 2 ticks no cenário R$1 e resultado ainda positivo retirando o melhor dia. Uma janela incompleta ou já usada não aprova a Y2.
-- **Status:** reteste não executado. Preservar o Replay separado da 20R e não alterar o MT5.
+- **Status:** ver execução e decisão abaixo. Preservar o Replay separado da 20R e não alterar o MT5.
+
+## Reteste executado: janeiro a setembro de 2026
+
+A pedido de Dejair, a janela principal foi ampliada para **01/01–30/09/2026**, mantendo Y2 original, WINFUT (BMF, não Replay), M5/OHLC, 1 contrato/máximo 1, execução nos limites ligada. O Editor e o Resumo confirmaram a janela e os três valores de slippage no painel. Conta Simulador; nenhuma ativação da Y2 em Automação. O Profit exibiu custo zero; foi descontado dos CSVs **R$0,51 por contrato ida e volta**, sem duplicar a derrapagem. Primeira/última saída exportada: 05/01 e 30/09, com operações nos nove meses. Isso não certifica cada sessão, a rolagem ou a sequência intrabar. Os CSVs ficaram no servidor.
+
+| Ticks no painel | Operações | Bruto | Líquido a R$0,51 | PF líquido | DD de operações fechadas | Jan–mai, 96 operações | Jun–set, 61 operações |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 157 | R$505,00 | +R$424,93 | 1,1451 | R$722,50 | −R$94,96 | +R$519,89 |
+| 1 | 157 | R$279,00 | +R$198,93 | 1,0645 | R$795,50 | −R$284,96 | +R$483,89 |
+| 2 | 157 | R$179,00 | +R$98,93 | 1,0311 | R$834,50 | −R$350,96 | +R$449,89 |
+
+A 1 tick, acerto bruto 37,58%. Líquido mensal a R$0,51: janeiro −R$0,16; fevereiro +R$136,37; março −R$114,71; abril −R$237,22; maio −R$69,24; junho +R$17,39; julho −R$17,65; agosto +R$223,84; setembro +R$260,31. Junho–setembro inclui meses da rodada anterior, não é confirmação independente. Jan–mai, o trecho que não entrou na rodada original, ficou negativo nos três cenários, inclusive antes da tarifa (−R$46 a 0 ticks). No cenário de estresse de R$1, a rodada inteira fecha +R$348 / +R$122 / +R$22; a 2 ticks fica negativa sem o melhor dia. **Não aprovar a Y2 para Replay com este resultado.** Manter como hipótese de pesquisa sem reajustar no trecho já examinado. A 20R continuou seu Replay separado.
+
+SHA-256 dos CSVs: 0 ticks `8eb88f50398ff8c7099125faaa0a8ca7bb43cc816fbf77bb6e87ffbb7ad05e22`; 1 tick `6a7ca84c1c63619d2735678d96810f019d0226e129221ed03c43dbb0d0b8faeb`; 2 ticks `6afc1872b396f0b8bb9da17d5f1c4700b5cd243114dfe6f0e8665c54bc51d9ac`.
