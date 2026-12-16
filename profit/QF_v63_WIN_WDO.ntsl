@@ -1,0 +1,225 @@
+// QF v63 WIN/WDO - QuantumFlow - SOMENTE BACKTEST/REPLAY/SIMULADOR
+// Estrategia NTSL completa p/ ProfitChart, grafico M1, ativo explicito
+// (WIN ou WDO, contrato vigente). Sinal causal: agressao nativa somente
+// de barras FECHADAS ([1],[2],[3]); entrada na barra corrente apos o
+// fechamento da barra do sinal. Uma posicao por vez.
+// TRAVA: HabilitarSimulador e AceitarAgressaoNativa vem False. So mude
+// para True apos confirmar visualmente Backtest/Replay/conta Simulador.
+// O NTSL nao expoe aqui uma funcao confiavel p/ provar o tipo de conta;
+// a trava e manual + parametros. NUNCA associar a conta real.
+// Filtro 0 = desequilibrio da ultima barra fechada; Filtro 3 = F0 +
+// persistencia de delta nas 2 barras anteriores + deslocamento a favor.
+// Saidas: alvo, stop, tempo (HorizonteMin, avaliado por barra) e flat.
+// Perda diaria: estimativa interna por fechamento detectado (preco de
+// saida aproximado pelo Close da barra de deteccao) - nao e o PnL da
+// corretora; serve como trava conservadora de pesquisa.
+input
+  HabilitarSimulador(False);
+  AceitarAgressaoNativa(False);
+  Ativo(1);               // 1=WIN, 2=WDO (deve casar com o grafico)
+  Filtro(3);              // 0=F0, 3=F3
+  ImbalanceMin(0.20);
+  HorizonteMin(5);
+  Contratos(1);
+  MaxOperacoesDia(10);
+  PerdaMaxDiaReais(250.0);
+  // WIN: tick 5 pontos, R$0,20/ponto/contrato
+  TickWIN(5.0);
+  GanhoWIN(100.0);
+  StopWIN(50.0);
+  FolgaStopWIN(10.0);
+  // WDO: tick 0,5 ponto, R$10,00/ponto/contrato
+  TickWDO(0.5);
+  GanhoWDO(10.0);
+  StopWDO(5.0);
+  FolgaStopWDO(1.0);
+  InicioQF(915);          // 09:15 America/Sao_Paulo
+  FimEntradas(1345);      // ultima entrada 13:45
+  Zerar(1400);            // flat 14:00
+
+var
+  agC, agV, agC2, agV2, agC3, agV3 : Float;
+  abertura1QF, fechamento1QF, fechamentoAtualQF : Float;
+  total, deltaAgressao, desequilibrio : Float;
+  tickQF, ganhoQF, stopQF, folgaQF, valorPontoQF : Float;
+  precoEntradaQF, resultadoDiaQF, resultadoTradeQF : Float;
+  sinal, lado, tradesHoje, diaControle, ultimaBarraOrdem : Integer;
+  minutoAtual, minutoEntrada, barraEntrada : Integer;
+  dataAtualQF, data1QF, data2QF, data3QF : Integer;
+  horaAtualQF, hora3QF : Integer;
+  haviaPosicao, estavaComprado, dadosOK, persistente : Boolean;
+  deslocamento, parametrosOK, aquecimentoOK, perdaOK : Boolean;
+
+begin
+  // Leituras posicionais incondicionais (evita aviso posicional).
+  dataAtualQF := Date;
+  data1QF := Date[1];
+  data2QF := Date[2];
+  data3QF := Date[3];
+  horaAtualQF := Time;
+  hora3QF := Time[3];
+  agC := AgressionVolBuy[1];
+  agV := AgressionVolSell[1];
+  agC2 := AgressionVolBuy[2];
+  agV2 := AgressionVolSell[2];
+  agC3 := AgressionVolBuy[3];
+  agV3 := AgressionVolSell[3];
+  abertura1QF := Open[1];
+  fechamento1QF := Close[1];
+  fechamentoAtualQF := Close;
+
+  aquecimentoOK := CurrentBar > 4;
+
+  // Parametros por ativo.
+  if Ativo = 1 then
+  begin
+    tickQF := TickWIN; ganhoQF := GanhoWIN; stopQF := StopWIN;
+    folgaQF := FolgaStopWIN; valorPontoQF := 0.20;
+  end
+  else
+  begin
+    tickQF := TickWDO; ganhoQF := GanhoWDO; stopQF := StopWDO;
+    folgaQF := FolgaStopWDO; valorPontoQF := 10.0;
+  end;
+
+  total := agC + agV;
+  deltaAgressao := agC - agV;
+  desequilibrio := 0;
+  if total > 0 then
+    desequilibrio := deltaAgressao / total;
+
+  minutoAtual := TimeToMinutes(horaAtualQF);
+
+  sinal := 0;
+  lado := 0;
+  persistente := False;
+  deslocamento := False;
+  dadosOK := False;
+  parametrosOK := ((Ativo = 1) or (Ativo = 2)) and
+    ((Filtro = 0) or (Filtro = 3)) and
+    (ImbalanceMin > 0) and (ImbalanceMin <= 1) and
+    (HorizonteMin >= 1) and (Contratos >= 1) and
+    (MaxOperacoesDia >= 1) and (PerdaMaxDiaReais > 0) and
+    (tickQF > 0) and (ganhoQF >= tickQF) and (stopQF >= tickQF) and
+    (folgaQF >= 0) and
+    (InicioQF < FimEntradas) and (FimEntradas < Zerar);
+
+  if aquecimentoOK then
+  begin
+    dadosOK := (agC >= 0) and (agV >= 0) and (total > 0) and
+      (data1QF = data2QF) and (data2QF = data3QF) and
+      (hora3QF >= InicioQF);
+    if dadosOK and parametrosOK then
+    begin
+      if desequilibrio >= ImbalanceMin then lado := 1
+      else if desequilibrio <= -ImbalanceMin then lado := -1;
+      if lado <> 0 then
+      begin
+        persistente :=
+          (agC2 + agV2 > 0) and (agC3 + agV3 > 0) and
+          (lado * (agC2 - agV2) > 0) and
+          (lado * (agC3 - agV3) > 0);
+        deslocamento := (lado * (fechamento1QF - abertura1QF) > 0);
+        if (Filtro = 0) or
+           ((Filtro = 3) and persistente and deslocamento) then
+          sinal := lado;
+      end;
+    end;
+  end;
+
+  Plot(sinal);
+  Plot2(desequilibrio);
+  Plot3(total);
+  Plot4(tradesHoje);
+  Plot5(resultadoDiaQF);
+
+  if diaControle <> dataAtualQF then
+  begin
+    diaControle := dataAtualQF;
+    tradesHoje := 0;
+    resultadoDiaQF := 0;
+    ultimaBarraOrdem := -1;
+    barraEntrada := -1;
+    minutoEntrada := -1;
+    precoEntradaQF := 0;
+  end;
+
+  // Deteccao de abertura/fechamento p/ tempo e perda diaria estimada.
+  if HasPosition and (not haviaPosicao) then
+  begin
+    barraEntrada := CurrentBar;
+    minutoEntrada := minutoAtual;
+    estavaComprado := IsBought;
+    if IsBought then precoEntradaQF := BuyPrice
+    else precoEntradaQF := SellPrice;
+  end;
+  if (not HasPosition) and haviaPosicao then
+  begin
+    if precoEntradaQF > 0 then
+    begin
+      if estavaComprado then
+        resultadoTradeQF := (fechamentoAtualQF - precoEntradaQF) *
+          valorPontoQF * Contratos
+      else
+        resultadoTradeQF := (precoEntradaQF - fechamentoAtualQF) *
+          valorPontoQF * Contratos;
+      resultadoDiaQF := resultadoDiaQF + resultadoTradeQF;
+    end;
+    ultimaBarraOrdem := CurrentBar;
+    barraEntrada := -1;
+    minutoEntrada := -1;
+    precoEntradaQF := 0;
+  end;
+  haviaPosicao := HasPosition;
+  perdaOK := resultadoDiaQF > -PerdaMaxDiaReais;
+
+  if HabilitarSimulador and AceitarAgressaoNativa and parametrosOK then
+  begin
+    if (horaAtualQF >= Zerar) or (horaAtualQF < InicioQF) or (not perdaOK) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaBarraOrdem := CurrentBar;
+    end
+    else if HasPosition then
+    begin
+      if (minutoEntrada < 0) or
+         (minutoAtual - minutoEntrada >= HorizonteMin) then
+      begin
+        CancelPendingOrders;
+        ClosePosition;
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if IsBought then
+      begin
+        SellToCoverLimit(BuyPrice + ganhoQF, Contratos);
+        SellToCoverStop(BuyPrice - stopQF,
+                        BuyPrice - stopQF - folgaQF, Contratos);
+      end
+      else if IsSold then
+      begin
+        BuyToCoverLimit(SellPrice - ganhoQF, Contratos);
+        BuyToCoverStop(SellPrice + stopQF,
+                       SellPrice + stopQF + folgaQF, Contratos);
+      end;
+    end
+    else if (horaAtualQF >= InicioQF) and (horaAtualQF <= FimEntradas) and
+       dadosOK and perdaOK and (sinal <> 0) and
+       (tradesHoje < MaxOperacoesDia) and
+       (CurrentBar <> ultimaBarraOrdem) and (not HasPendingOrders) then
+    begin
+      if sinal = 1 then
+      begin
+        BuyAtMarket(Contratos);
+        tradesHoje := tradesHoje + 1;
+        ultimaBarraOrdem := CurrentBar;
+      end
+      else if sinal = -1 then
+      begin
+        SellShortAtMarket(Contratos);
+        tradesHoje := tradesHoje + 1;
+        ultimaBarraOrdem := CurrentBar;
+      end;
+    end;
+  end;
+end;
