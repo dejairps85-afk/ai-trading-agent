@@ -4,7 +4,7 @@ Arquivo: `QF_v63_WIN_WDO.ntsl` (M1, agressão nativa de barras fechadas).
 
 ## Antes de rodar
 1. Confirmar visualmente Backtest/Replay/conta **Simulador**. Nunca conta real.
-2. Gráfico M1 do contrato vigente; `Ativo=1` p/ WIN, `Ativo=2` p/ WDO.
+2. Gráfico M1 do contrato vigente; `AtivoQF=1` p/ WIN, `AtivoQF=2` p/ WDO.
 3. Só então `HabilitarSimulador=True` e `AceitarAgressaoNativa=True`.
 4. Compilar no Editor; registrar erros/avisos (ainda não compilado aqui).
 
@@ -35,3 +35,24 @@ Arquivo: `QF_v63_WIN_WDO.ntsl` (M1, agressão nativa de barras fechadas).
 - Saída temporal é avaliada por barra M1, pode atrasar além do horizonte.
 - Trava de simulador é manual: o código não prova o tipo de conta.
 - Sem validação econômica ainda; não é recomendação nem promoção.
+
+## Resultados Backtest OHLC — 2026-12-15
+
+Correção de compilação: o input `Ativo` é reservado no NTSL e causava
+Syntax Error; renomeado para `AtivoQF` na declaração e nos usos.
+`BuyAtMarket(Contratos)` e `SellShortAtMarket(Contratos)` restaurados.
+
+### WIN
+- Principal 10/26–12/15, slippage 1: líquido **-R$638**, PF **0,76**,
+  **342 trades**, acerto **29,5%**, drawdown intra **-R$658**,
+  taxa manual **-R$980**.
+- Sensibilidades 10/23: slippage 0 **+R$476**, slippage 1 **+R$234**,
+  slippage 2 **-R$168**.
+
+### WDO
+- 10/23–12/15, slippage 1: líquido **-R$1.365**, PF **0,83**,
+  **332 trades**, acerto **39,76%**, drawdown **-R$2.010**,
+  taxa manual **-R$2.161,80**.
+- Sensibilidades: slippage 0 **+R$875**, slippage 2 **-R$3.875**.
+
+**Consistência não atingida. Replay não rodado.**

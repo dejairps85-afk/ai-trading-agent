@@ -16,7 +16,7 @@
 input
   HabilitarSimulador(False);
   AceitarAgressaoNativa(False);
-  Ativo(1);               // 1=WIN, 2=WDO (deve casar com o grafico)
+  AtivoQF(1);               // 1=WIN, 2=WDO (deve casar com o grafico)
   Filtro(3);              // 0=F0, 3=F3
   ImbalanceMin(0.20);
   HorizonteMin(5);
@@ -71,7 +71,7 @@ begin
   aquecimentoOK := CurrentBar > 4;
 
   // Parametros por ativo.
-  if Ativo = 1 then
+  if AtivoQF = 1 then
   begin
     tickQF := TickWIN; ganhoQF := GanhoWIN; stopQF := StopWIN;
     folgaQF := FolgaStopWIN; valorPontoQF := 0.20;
@@ -95,7 +95,7 @@ begin
   persistente := False;
   deslocamento := False;
   dadosOK := False;
-  parametrosOK := ((Ativo = 1) or (Ativo = 2)) and
+  parametrosOK := ((AtivoQF = 1) or (AtivoQF = 2)) and
     ((Filtro = 0) or (Filtro = 3)) and
     (ImbalanceMin > 0) and (ImbalanceMin <= 1) and
     (HorizonteMin >= 1) and (Contratos >= 1) and
