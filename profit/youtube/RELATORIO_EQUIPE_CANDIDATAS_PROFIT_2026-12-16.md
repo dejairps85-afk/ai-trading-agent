@@ -22,3 +22,7 @@
 6. **Padrão de relatório:** por pregão e carteira, contar só linhas com saída como realizadas. Separar bruto, custos, líquido, posição/ordens abertas e drawdown entre fechamentos versus intraposição. Guardar compilação, Perfil de Desempenho, Lista de Ordens e eventos. Exportar e verificar o backup antes de encerrar uma fita. Guardar detalhes brutos fora do repositório quando contiverem dados de conta ou de mercado não destinados à publicação.
 
 O **motor QuantumFlow**, o **MT5** e a **V63 original** continuam em trilhas próprias. Não usar os resultados das candidatas Profit como validação desses componentes. Este relatório é o ponto de partida da equipe; as datas novas ainda não têm resultados.
+
+### Continuação registrada em 16/12 (Rondônia)
+
+Após aprovação do operador, o Replay de 15/12 foi encerrado sem contabilizar a posição aberta como saída. Foram preservados na VM, fora do GitHub, os quatro CSVs de operações (20R, 15s, 4R, 5R) e a lista de ordens da 20R. O CSV da 20R foi reaberto: quatro linhas com fechamento e uma sem fechamento. A fita de 10/12 foi carregada às 08:55 simuladas; apenas a 20R foi armada antes da abertura. A execução a 3× foi verificada às 08:55:48 simuladas. Resultado de 10/12 pendente; 11/12 ainda não iniciado.
