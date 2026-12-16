@@ -40,3 +40,20 @@ O painel indicava **16/06–16/12/2026**, com a última sessão ainda em andamen
 - **Não chamar uma aproximação de paridade.** Na V63, a sequência de negócios usada para o delta original não é recuperável de OHLCV sozinho; agressão nativa é outra entrada. Repetir ordens congeladas prova que o Editor registra aquelas ordens, não que a estratégia gera novos sinais. Audite a primeira divergência antes de comparar desempenho.
 - **No MT5, separar feed, relógio, modelo e execução.** A paridade de inferência com os mesmos vetores não valida o feed nem ordens. Reconcilie timestamps/semântica dos flags por fonte, preserve conflitos para auditoria e só compare a janela efetivamente coberta. Dados brutos, credenciais e modelos privados não entram em reporte público.
 - **Não otimizar para resgatar um resultado negativo visto.** Use o scalper simples como referência de execução, depois teste hipóteses separadas: horários; stop ATR versus stop fixo com mesma entrada; rompimento versus reversão. Se o experimento falhou, preserve o negativo e a configuração que o gerou.
+
+## Resultado auditado: scalper no Replay do WINFUT de 15/12/2026
+
+Profit Pro 5.0.4.45, somente **Simulador**, três carteiras independentes em paralelo na mesma fita [R] WINFUT, um contrato por ordem e por posição. Fita iniciada às 08:55; configuração de execução 09:05–17:00, ao satisfazer a condição, múltiplos envios na barra, sem esperar fechamento inicial e sem zeragem automática. Alvo 30 pontos, gatilho de stop 100 pontos, folga stop-limit 100 pontos. Velocidade observada após configuração: 4×. Relógio pausado às **17:15:06** da fita, sem forçar encerramentos. Não é o WINQ26 do vídeo.
+
+| Gráfico | Operações fechadas | Vencedoras | P&L antes do custo | Custo no simulador | P&L líquido |
+|---|---:|---:|---:|---:|---:|
+| 15 segundos | 502 | 79,88% | +R$427,00 | R$502,00 | **−R$75,00** |
+| Renko 4 | 490 | 77,35% | +R$94,00 | R$490,00 | **−R$396,00** |
+| Renko 5 | 458 | 75,11% | −R$182,00 | R$458,00 | **−R$640,00** |
+| Total aritmético (mesma fita) | 1.450 | — | +R$339,00 | R$1.450,00 | **−R$1.111,00** |
+
+Fontes observadas no Profit: Performance Profile → Operations, Summary individual e Order List → Rejected (filtro de 14 a 16/12). O Profile já aplicou **R$1 por operação fechada**, com R$0 na coluna separada de comissões; não descontar novamente. No instante da captura, as três carteiras tinham zero posições e zero ordens abertas. O agregado inclui saídas após o corte, sem novas entradas pós-corte verificadas em detalhe: no 4R, a última saída registrada ocorreu às 17:00:09. Portanto o agregado acima é realizado até a pausa, não um balanço pontual exatamente às 17:00.
+
+Nenhuma rejeição apareceu no filtro consultado das três carteiras. O 5R exibiu 458 cancelamentos no filtro específico; no 4R os eventos finais mostram cancelamento do stop após execução do alvo. Não foi apurado o total de alterações, o volume por minuto, cancelamentos das outras duas carteiras nem eventual limite compartilhado. A ausência de rejeições listadas não comprova ausência de throttling. Ver [limites de ordens](https://ajuda.nelogica.com.br/hc/pt-br/articles/4415261192987) e [fila de execução no simulador](https://ajuda.nelogica.com.br/hc/pt-br/articles/49763577970203).
+
+**Decisão:** nenhuma variante merece promoção com base neste teste. Os 15 s perderam menos neste único pregão, mas os R$502 de custo consumiram o ganho bruto. O resultado não estabelece superioridade de um gráfico nem equivalência de execução com conta real. Sem ordens reais, sem mudança na main e sem tocar na coleta MT5.
