@@ -61,3 +61,9 @@ Validar: pressão contínua após saída não reentra, perda do book não rearma
 | Compra | 09:20:24 | 09:23:45 | −R$20 |
 
 - Intervalos reais da saída à próxima entrada: 145, 294 e 177 segundos; nenhuma reentrada em até 30 segundos. O filtro conteve reentradas rápidas no trecho, mas não sobrou margem após custos neste pregão. Janela pausada antes de 09:30; não extrapolar para o dia inteiro. Próxima fita na sequência: 06/01/2026, mesma configuração.
+
+## Repetição R1 no Replay de 06/01/2026
+
+- Mesmo Profit Pro, Simulador [R] WINFUT 20R, 1/1, 55/53, saídas 300/100/30, janela habilitada 09:01–09:30 sem zeragem. R1 acionada às 09:02:46 (confirmação às 09:02:56); não foi testado o trecho entre 09:01 e o acionamento. Fita pausada às **09:24:37**, em 3×, zerada e sem ordens pendentes. R1 desarmada antes de encerrar o Replay.
+- CSV `QF20R-R1-20260106.csv`, 525 bytes, preservado e relido na VM: **2 operações fechadas**, ambas compras (09:03:07–09:05:24, +R$60 bruto; 09:06:13–09:06:24, −R$20 bruto). Nenhuma operação aberta e nenhuma entrada fora do trecho observado. **R$40 bruto, R$38,98 líquido a R$0,51 ou R$38,00 a R$1** por ida e volta. Intervalo da primeira saída à nova compra: **49 s**, sem reentrada em até 30 s. Não é resultado de pregão inteiro.
+- Balanço exploratório estrito de 02, 05 e 06/01: oito operações fechadas, sem reentradas em até 30 s; R$80 bruto, **R$75,92** a R$0,51 ou **R$72,00** a R$1, excluída a entrada antes do horário do dia 02. As janelas efetivamente observadas foram diferentes; este agregado não é um backtest mensal e não valida rentabilidade.
