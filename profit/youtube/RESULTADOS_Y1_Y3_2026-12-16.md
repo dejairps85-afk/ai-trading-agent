@@ -63,3 +63,25 @@ A pedido de Dejair, a janela principal foi ampliada para **01/01–30/09/2026**,
 A 1 tick, acerto bruto 37,58%. Líquido mensal a R$0,51: janeiro −R$0,16; fevereiro +R$136,37; março −R$114,71; abril −R$237,22; maio −R$69,24; junho +R$17,39; julho −R$17,65; agosto +R$223,84; setembro +R$260,31. Junho–setembro inclui meses da rodada anterior, não é confirmação independente. Jan–mai, o trecho que não entrou na rodada original, ficou negativo nos três cenários, inclusive antes da tarifa (−R$46 a 0 ticks). No cenário de estresse de R$1, a rodada inteira fecha +R$348 / +R$122 / +R$22; a 2 ticks fica negativa sem o melhor dia. **Não aprovar a Y2 para Replay com este resultado.** Manter como hipótese de pesquisa sem reajustar no trecho já examinado. A 20R continuou seu Replay separado.
 
 SHA-256 dos CSVs: 0 ticks `8eb88f50398ff8c7099125faaa0a8ca7bb43cc816fbf77bb6e87ffbb7ad05e22`; 1 tick `6a7ca84c1c63619d2735678d96810f019d0226e129221ed03c43dbb0d0b8faeb`; 2 ticks `6afc1872b396f0b8bb9da17d5f1c4700b5cd243114dfe6f0e8665c54bc51d9ac`.
+
+## Y2 em Renko nativo: 10R, 16R e 20R
+
+WINFUT série contínua (BMF, sem prefixo Replay), Profit Pro 5.0.4.45, OHLC, 1 contrato/máximo 1, 1 tick de slippage no painel, execução nos limites ligada, Y2 original intacta, alvo 300 e stop 150 pontos. Custos do painel em zero, então o líquido abaixo desconta R$0,51 uma vez por contrato e operação completa. Sem ativar a Y2 no Simulador em tempo real. A Pressão do Book 20R é outra estratégia e seu Replay permaneceu rodando.
+
+**Tentativa na janela de 01/01–30/09/2026:** o Profit manteve aviso de início de base nos três gráficos, mesmo após ampliar o zoom e percorrer a barra do gráfico até datas anteriores. Os pontos abaixo são os mais antigos visualizados, não certificação da primeira barra da série. Os resultados parciais não são comparáveis entre si:
+
+| Renko | Barras antigas visualizadas | Operações mostradas | Bruto | Líquido após R$0,51 |
+|---|---|---:|---:|---:|
+| 10R | 22/10, posterior ao fim pedido | 0 | — | **Sem cobertura útil da janela; não é resultado zero** |
+| 16R | 26/06 | 88 | −R$544,00 | −R$588,88 |
+| 20R | 20/02 | 279 | −R$96,00 | −R$238,29 |
+
+**Controle na janela comum de 16/11–16/12/2026:** o painel não exibiu aviso de início tardio, mas 16/12 ainda era parcial. Não é validação de cobertura pregão a pregão nem comparação com a janela M5 de janeiro a setembro.
+
+| Renko | Operações (painel) | Acerto bruto | PF bruto | Bruto | Líquido após R$0,51 |
+|---|---:|---:|---:|---:|---:|
+| 10R | 66 | 36,36% | 1,11 | +R$142,00 | **+R$108,34** |
+| 16R | 61 | 32,79% | 0,95 | −R$69,00 | **−R$100,11** |
+| 20R | 51 | 23,53% | 0,60 | −R$489,00 | **−R$515,01** |
+
+A [Nelogica documenta os limites de histórico](https://ajuda.nelogica.com.br/hc/pt-br/articles/360060298951-Limite-de-visualiza%C3%A7%C3%A3o-de-candles) e a influência da volatilidade e do tipo de gráfico. Não foi contratado nenhum recurso. A leitura do estocástico e da EMA passa a usar tijolos, não minutos; OHLC não valida sequência intrabar. Só 10R ficou positivo no controle recente, sem base para aprovação ou extrapolação a janeiro–setembro.
