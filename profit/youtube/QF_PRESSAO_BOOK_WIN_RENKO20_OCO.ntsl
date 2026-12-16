@@ -1,0 +1,44 @@
+// QFPressao20ROCO. Backtest e Simulador; nao combinar com OCO externa.
+input
+  EnviarNoSimulador(False);
+  LimiarPressao(53);
+  AlvoPontos(300);
+  StopPontos(100);
+  OffsetTicks(30);
+var
+  CompraOfertada, VendaOfertada, Pressao : Integer;
+  QuantidadeTotal : Float;
+begin
+  CompraOfertada := TotalBuyQtd;
+  VendaOfertada := TotalSellQtd;
+  QuantidadeTotal := CompraOfertada + VendaOfertada;
+  Pressao := 0;
+  if (CompraOfertada > 0) and (VendaOfertada > 0) and (QuantidadeTotal > 0) then
+  begin
+    if CompraOfertada > VendaOfertada then
+      Pressao := Round(100.0 * CompraOfertada / QuantidadeTotal)
+    else if VendaOfertada > CompraOfertada then
+      Pressao := -Round(100.0 * VendaOfertada / QuantidadeTotal);
+  end;
+  Plot(Pressao);
+  if EnviarNoSimulador then
+  begin
+    if IsBought then
+    begin
+      SellToCoverLimit(BuyPrice + AlvoPontos, 1);
+      SellToCoverStop(BuyPrice - StopPontos,
+                      BuyPrice - StopPontos - OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if IsSold then
+    begin
+      BuyToCoverLimit(SellPrice - AlvoPontos, 1);
+      BuyToCoverStop(SellPrice + StopPontos,
+                     SellPrice + StopPontos + OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if (not HasPosition) and (not HasPendingOrders) then
+    begin
+      if Pressao > LimiarPressao then BuyAtMarket(1)
+      else if Pressao < -LimiarPressao then SellShortAtMarket(1);
+    end;
+  end;
+end;
