@@ -1,0 +1,10 @@
+// Diagnostico sem ordens: use no replay WINFUT 20R e compare com Times & Trades.
+var
+  AgrCompra, AgrVenda : Float;
+begin
+  AgrCompra := AgressionVolBuy;
+  AgrVenda := AgressionVolSell;
+  Plot(AgrCompra - AgrVenda);
+  Plot2(AgrCompra);
+  Plot3(AgrVenda);
+end;
