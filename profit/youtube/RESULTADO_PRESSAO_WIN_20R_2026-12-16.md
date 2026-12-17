@@ -235,3 +235,20 @@ Mesma configuração de 07/01: [R] WINFUT 20R, Simulador a 3×, 1 contrato por v
 Por carteira: **−R$40 bruto, R$2 de custos e −R$42 líquidos no Profit** (−R$41,02 no cenário de R$0,51 por ida e volta). Não houve evidência de mudança das saídas nesta fita: o log nativo confirma as duas execuções nos gatilhos dos stops iniciais, 163.975 e 164.080. Não inferimos que o gatilho de proteção tenha sido alcançado ou não a partir dos preenchimentos.
 
 Evidências preservadas: painel de operações por carteira, CSV original com SHA-256 `012DAC331742770BE88A688C821DFDD12398174CC81C220BA4592063F2563008` e log nativo com SHA-256 `98171A59C2231BEB16A1F3E1C217C607A962336FB9BC41496164B9191EB4DE10`. O log nativo também contém o replay anterior e foi filtrado pela data desta sessão. Não foi isolado um CSV separado das operações da cópia; seus preenchimentos foram confirmados no painel e no log. As duas versões já iniciaram 09/01, zeradas antes de 08:56 da fita e a 3×. Nenhuma ordem real.
+
+### 09/01/2026: R1 original × saída nativa com Auto Breakeven 40/20
+
+Simulador Profit, [R] WINFUT 20R, 1 contrato, 3×, meta diária R$70 e perda-limite R$40, sem corte às 09:30. Ambas pausaram por risco, sem posição ou ordens pendentes.
+
+| Versão | Lado | Entrada → saída (horário do extrato) | Preço entrada → saída | Bruto |
+|---|---|---|---|---:|
+| Original | Compra | 09:01:01 → 09:01:07 | 165.590 → 165.490 | −R$20 |
+| Original | Venda | 09:01:52 → 09:01:56 | 165.275 → 165.375 | −R$20 |
+| Nativa 40/20 | Compra | 09:00:58 → 09:01:07 | 165.590 → 165.490 | −R$20 |
+| Nativa 40/20 | Venda | 09:01:52 → 09:01:56 | 165.275 → 165.375 | −R$20 |
+
+Cada carteira: **2 operações, 0 ganhos, −R$40 bruto, R$2 de custos, −R$42 líquido no Profit** (−R$41,02 no cenário R$0,51 por contrato fechado). O log nativo confirmou saídas aos preços dos stops iniciais e bloqueio por perda às 09:01:57.079; não mostrou alteração de stop entre os eventos revisados. Os horários do log não são os mesmos campos do extrato: na compra o log de preenchimento marcou 09:01:02.104 e 09:01:07.735; na venda, 09:01:53.338 e 09:01:57.073. Não tratar a diferença como latência.
+
+Evidências no servidor: extrato original `R1A0109.csv` SHA-256 `FDD8CD867C89B10305F3280DC8D5E2C5AAA4A9B9DBB59EDA5545EB71C8C5305B`; extrato nativo `R1B0109.csv` SHA-256 `D21A5DB9EBA3EFD0B5CB448291725428C1CE770F177B57D30D440B92046EB7C4`; eventos nativos `R1E0109.csv` SHA-256 `0F191A346CDD16E81BFF859258C02DF17528BF2D70D1687F72C250FE7C06F65F`.
+
+Acumulado dos três pregões arquivados (07, 08 e 09/01): original 6 operações, −R$120 bruto, −R$126 líquido Profit e −R$123,06 no cenário R$0,51; nativa 8 operações, −R$120 bruto, −R$128 líquido Profit e −R$124,08 no cenário. O modo de execução da saída também muda: esses resultados não isolam o efeito do Auto Breakeven. Iniciado 12/01 com as duas versões zeradas antes de 08:56 da fita e a 3×. Nenhuma ordem real.
