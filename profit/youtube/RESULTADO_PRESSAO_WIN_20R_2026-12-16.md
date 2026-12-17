@@ -159,3 +159,26 @@ Profit Pro Simulador, Replay [R] WINFUT 20R a 3×, um contrato, sem corte 09:30.
 - Na A1, o log mostrou aviso de stop acima do mercado às 09:23:13 da fita; houve saída registrada em 163.185. Não se conclui só pelo aviso que uma posição ficou desprotegida.
 - SHA-256 dos arquivos: R1 `C5C7D775D224BC27CA0DAB93196D23C5F63787804ABB94B225F820712179EF7D`; A1 `D14CE951C410CA2AA237FF30A2F97A38D16128028409AB1950DA183A4F3F581F`.
 - **06/01:** as duas carteiras foram armadas antes de 09:01 da fita, saldos zerados e 3× confirmado. Resultado pendente. Sem ordens reais; duas metas diferentes não constituem A/B isolado.
+
+### 06/01/2026 — A1 na meta; R1 encerrada manualmente
+
+Replay do WINFUT 20R no Simulador, a 3×, um contrato por operação, sem corte às 09:30. O replay foi pausado às 10:42:40 da fita a pedido do usuário. A R1 estava sem posição ou ordens abertas e não atingiu meta nem stop até esse ponto. A A1 entrou em pausa por meta às 09:06:17 (log); o preenchimento de saída está às 09:06:18. Posição zerada e proteções canceladas.
+
+| Carteira | Lado | Entrada | Saída | Preços | Bruto |
+|---|---|---|---|---|---:|
+| R1 e A1 (uma em cada) | Compra | 09:03:07 | 09:05:24 | 164.575 → 164.875 | +R$60,00 por carteira |
+| R1 | Compra | 09:06:13 | 09:06:24 | 164.815 → 164.715 | −R$20,00 |
+| A1 | Compra | 09:06:13 | 09:06:18 | 164.815 → 164.810 | −R$1,00 |
+
+- R1: 2 operações, 1 ganho e 1 perda; +R$40 bruto, R$2 em custos, +R$38 líquido no Profit, +R$38,98 reestimado.
+- A1: 2 operações, 1 ganho e 1 perda; +R$59 bruto, R$2 em custos, +R$57 líquido no Profit, +R$57,98 reestimado.
+- SHA-256 dos CSVs: R1 `11E26B38E7AA7453BCB7FBC717509865FB6EC636EDBDA15D80D57BDFBFA53973`; A1 `B015FB878255304F1397F12064F513BF4ADDC6723CF7F9EE34ED0889AFECB9F8`.
+
+### Consolidado inicial (02/01, 05/01 e 06/01)
+
+| Carteira | Operações | Bruto | Custo Profit | Líquido Profit | Líquido reestimado (R$0,51 ida e volta) | Encerramentos |
+|---|---:|---:|---:|---:|---:|---|
+| R1 | 10 | +R$74,00 | R$10,00 | +R$64,00 | +R$68,90 | 1 meta, 1 stop, 1 manual |
+| A1 | 10 | +R$83,00 | R$10,00 | +R$73,00 | +R$77,90 | 2 metas, 1 stop |
+
+No líquido do Profit: R1 4 ganhos e 6 perdas; A1 3 ganhos, 6 perdas e 1 empate. A R1 tem uma sessão truncada manualmente e as metas são diferentes; esta amostra não prova superioridade de uma carteira nem valida rentabilidade futura.
