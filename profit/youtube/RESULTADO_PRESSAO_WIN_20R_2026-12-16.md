@@ -279,3 +279,19 @@ Na segunda operação, a mesma compra terminou a +R$20 bruto na versão protegid
 Evidências na VM, SHA-256: `R1A0112.csv` `3511E18B3C73B130916D7AF324BA5C1F56E51E5FEC5B1FE6EBE39C1C5612F497`; `R1B0112.csv` `EAFB445F5894E8AEA70B0A6A8C2E683561708FB5F1AF374A994078AF86FA67CA`; `R1E0112.csv` `7BA5A0A98359337602C7FC57081B89090CE55F11CF2094C79D36586CFB9F9CFA`.
 
 Acumulado 07, 08, 09 e 12/01: **original** 8 operações, −R$160 bruto, −R$168 líquido Profit, −R$164,08 a R$0,51; **nativa** 16 operações, −R$41 bruto, −R$57 líquido Profit, −R$49,16 a R$0,51. Ambas ainda negativas apesar da diferença favorável à nativa. O replay de 13/01 iniciou com ambas as versões em execução, zeradas às 08:55:51 de fita e a 3×. Nenhuma ordem real.
+
+### 13/01/2026: ambas atingiram a meta no Replay
+
+Simulador, [R] WINFUT 20R, um contrato, 3×, +R$70/−R$40, sem corte às 09:30. Original e nativa 40/20 pausaram pela meta, sem posição nem ordens pendentes. Em cada versão: **3 operações (2 ganhos, 1 perda), +R$74 bruto, R$3 de custos e +R$71 líquido Profit**. A R$0,51 por contrato fechado: +R$72,47 para cada.
+
+| Lado | Entrada → saída (extratos) | Preço de entrada → saída | Bruto por versão |
+|---|---|---|---:|
+| Compra | 09:02:59 → 09:04:01 | 165.520 → 165.420 | −R$20 |
+| Venda | 09:06:59 → 09:16:06 | 165.280 → 164.980 | +R$60 |
+| Venda | 09:20:59 → 09:26:26 | 164.805 → 164.635 | +R$34 |
+
+Os dois extratos coincidiram nos horários registrados, preços e P&L. No log nativo, a zeragem ocorreu às 09:26:26.524 e a desativação por meta às 09:26:27.086. Não houve diferença de resultado nesta fita; a zeragem pela meta não foi contada como saída pelo Auto Breakeven.
+
+Evidências da VM, SHA-256: `R1A0113.csv` `2F039F366A02271EF8EC5E8926C40C502C76773751A1032DE332CDF0BE420CED`; `R1B0113.csv` `864E4A1AC9A24E6444A0BF6711C01639EBBE6A09A10D1EDA2F2F2B73385ED507`; `R1E0113.csv` `1A771B8C4AFFAB1823BA1CC51FF8A5C39BBEB7A07408A52087457AA4BD990151`.
+
+Acumulado de cinco pregões (07, 08, 09, 12, 13/01): **original** 11 operações, −R$86 bruto, −R$97 líquido Profit, −R$91,61 a R$0,51; **nativa** 19 operações, +R$33 bruto, +R$14 líquido Profit, +R$23,31 no mesmo cenário. A amostra é curta e a diferença inclui a mudança de motor de saída, não só o Auto Breakeven. Próxima fita selecionada: 14/01. Nenhuma ordem real.
