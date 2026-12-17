@@ -376,3 +376,18 @@ Replay no Simulador, [R] WINFUT 20R, 1 contrato, 3×. Ambas ficaram **Paused/Ris
 Preços idênticos e saídas no stop inicial. O limite de perda foi registrado às 09:02:45.977 na original e às 09:02:45.944 na nativa. Evidência: painel da automação e CSVs de eventos, pois o Perfil de Desempenho da versão nativa não mostrou as operações nessa consulta. SHA-256: `R1F0119.csv` `468F1521EC8BD194BF5B8D0930440CD8DC42CE8A641B37B7E7F559BA633C192E`; `R1E0119.csv` `8176F0AF0B08D0E30249FC8F80CCF21C4111D1000B63D1BCC88051F9A4F68E37`.
 
 **Acumulado de 8 pregões completos, excluindo 16/01:** original, 19 operações (4 ganhos, 15 perdas), −R$95 bruto, −R$114 líquido Profit, −R$104,69 a R$0,51; nativa, 34 (13 ganhos, 21 perdas), +R$31 bruto, −R$3 líquido Profit, +R$13,66 a R$0,51. Metas: 2/8 original e 3/8 nativa. A diferença não isola o Auto Breakeven. A fita de 20/01 começou com ambas as versões zeradas e a 3× antes da abertura. Nenhuma ordem real.
+
+### 20/01/2026: ambas atingiram o limite de perda
+
+Replay no Simulador, [R] WINFUT 20R, um contrato, 3×. Ambas ficaram Paused/Risk, zeradas e sem ordens pendentes, com **2 operações, ambas perdedoras** por versão: **−R$40 bruto, −R$42 líquido Profit**, ou **−R$41,02** no cenário de R$0,51 por contrato fechado.
+
+| Versão | Lado | Entrada → saída (relógio da fita) | Preços | Bruto |
+|---|---|---|---|---:|
+| Original | Venda | 09:01:23.382 → 09:02:43.897 | 165.605 → 165.705 | −R$20 |
+| Original | Compra | 09:03:29.623 → 09:03:58.095 | 166.005 → 165.905 | −R$20 |
+| Nativa | Venda | 09:01:23.316 → 09:02:43.897 | 165.605 → 165.705 | −R$20 |
+| Nativa | Compra | 09:03:29.623 → 09:03:58.095 | 166.005 → 165.905 | −R$20 |
+
+Os dois pares de preços foram idênticos; nenhuma saída favorável atribuível à proteção neste pregão. Limite registrado às 09:03:58.005 na original e 09:03:57.981 na nativa. Evidência: painel e eventos exportados; SHA-256 da original `R1F0120.csv` `A5FB6008F9A783DEE9687E3888D5DB05D3620483522F4384BF492E71B51C41F8`; nativa `R1E0120.csv` `7F52EF272D1372B516ECE9210961677ED52821F417B4EB867D5095E3BAEB5FCF`. Nenhuma ordem real.
+
+**Acumulado de 9 pregões completos, excluindo 16/01:** original, 21 operações (4 ganhos, 17 perdas), −R$135 bruto, −R$156 líquido Profit e −R$145,71 a R$0,51; nativa, 36 operações (13 ganhos, 23 perdas), −R$9 bruto, −R$45 líquido Profit e −R$27,36 a R$0,51. Metas: 2/9 original e 3/9 nativa. A comparação ainda não isola o Auto Breakeven.
