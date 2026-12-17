@@ -198,3 +198,26 @@ Por carteira: 2 operações, 0 ganhos, 2 perdas, 0 empates; −R$40,00 bruto, R$
 SHA-256 dos CSVs exportados: R1 `7878A423D3375316AE901B3D779FA6CE5724BAC92EAA3E2518B7293708A52C67`; A1 `BB688F874BD7BA9EB9E693C57162BE371CF12931E7ADBBFCB519B6F0A8100504`.
 
 **Experimento separado:** [R1 40/20](QF_PRESSAO_BOOK_WIN_RENKO20_R1_PROTECAO40_20.ntsl) e [A1 40/20](QF_PRESSAO_BOOK_WIN_RENKO20_A1_PROTECAO40_20.ntsl), originais intactos. Arquivos preparados, ainda não validados no compilador/replay. Para cada estratégia, comparar com ela própria na mesma fita e com mesmos custos/limites. A modificação precisa ser observada intratijolo, incluindo cancelamento/substituição e execução efetiva. Não inferir fills a partir do pico ou de OHLC.
+
+
+### Reexecução de 07/01/2026 — R1 original × R1 com Auto Breakeven nativo
+
+[R] WINFUT 20R no Simulador do Profit Pro, replay 3×, 1 contrato, ambas iniciadas antes de 09:01. Mesma lógica de entrada, sem corte às 09:30 e com parâmetros diários de +R$70 / −R$40. O controle manteve as saídas NTSL. A cópia usou OCO nativa do Profit (alvo 60 ticks, stop inicial 20, offset 30, 100%) e Auto Breakeven nativo (gatilho +40 ticks, reposicionamento para +20 ticks, sem trailing). A OCO nativa substitui as saídas NTSL; portanto este não é um teste isolado da proteção. Não confundir com a rodada R1/A1 acima.
+
+| Versão | Lado | Entrada (fita) | Saída (fita) | Preço entrada → saída | Bruto |
+|---|---|---|---|---|---:|
+| Original | Venda | 09:04:12 | 09:20:19 | 165.945 → 166.045 | −R$20 |
+| Original | Compra | 09:30:12 | 09:33:25 | 165.980 → 165.880 | −R$20 |
+| OCO + Auto Breakeven | Venda | 09:04:12 | 09:07:34 | 165.945 → 165.845 | +R$20 |
+| OCO + Auto Breakeven | Compra | 09:16:37 | 09:22:55 | 165.965 → 165.865 | −R$20 |
+| OCO + Auto Breakeven | Venda | 09:36:01 | 09:41:16 | 165.670 → 165.770 | −R$20 |
+| OCO + Auto Breakeven | Compra | 10:07:30 | 10:08:11 | 165.670 → 165.570 | −R$20 |
+
+| Versão | Encerradas (ganhos/perdas) | Bruto | Custos Profit | Líquido Profit | Reestimado a R$0,51 por ida e volta |
+|---|---:|---:|---:|---:|---:|
+| Original | 2 (0/2) | −R$40 | R$2 | **−R$42,00** | −R$41,02 |
+| OCO + Auto Breakeven | 4 (1/3) | −R$40 | R$4 | **−R$44,00** | −R$42,04 |
+
+Ambas pararam no limite de perda, zeradas e sem ordens pendentes. O valor configurado não é garantia de teto líquido. O evento da cópia às 10:08:11 lista o limite de perda e aviso temporário de conexão, com reconexão registrada às 10:08:12. A primeira execução da cópia é compatível com proteção em +R$20, mas a confirmação do evento exato de alteração do stop ainda não integra este relatório. A proteção ajudou na primeira operação, porém a carteira fez mais operações e não terminou com resultado diário melhor. Para isolar seu efeito, comparar OCO nativa idêntica com o recurso ligado e desligado em outras fitas.
+
+CSV das operações, SHA-256: original `C0DDA4CB9B9BD866FDA3F55254D18655ACA4993139D97924DC12E5448349DE09`; OCO + proteção `8F134953DEC55D13CA763BF57B5D20F18295FA5B3B2D7078AA999A367C033E57`. Extrato final de eventos preservado na VM. Próximo replay: 08/01/2026, as duas carteiras confirmadas ativas e sem posição antes de 08:56 da fita, a 3×. Nenhuma ordem real.
