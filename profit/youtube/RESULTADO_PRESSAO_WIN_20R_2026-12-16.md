@@ -328,3 +328,18 @@ Na compra de 09:55:45, a versão protegida saiu mais cedo com +R$20, contra +R$5
 SHA-256: `R1A0114.csv` `D5098AFFF13D0C1BB7FFAC1FACD779948239B942CB220AAC3C37BC171D2FF19D`; `R1B0114.csv` `551C7C9E6C3C17D03BF09906D1B85907942FE83B88E38F3AA6F50CA65BE4FA94`; `R1E0114.csv` `3FCCD868823148D09EE121CA62E2EAFFC23D97ED7C5AAA9799E49582A77DDDF3`.
 
 Acumulado de seis pregões: **original** 15 operações (4 ganhos, 11 perdas), −R$15 bruto, −R$30 líquido Profit, −R$22,65 a R$0,51; **nativa** 30 operações (13 ganhos, 17 perdas), +R$111 bruto, +R$81 líquido Profit, +R$95,70 no mesmo cenário. Metas alcançadas em 2/6 e 3/6, respectivamente. O comparativo não isola o Auto Breakeven, e o dobro de operações da nativa pede atenção a custos e execução. A próxima fita, 15/01, iniciou nas duas carteiras zeradas antes de 08:56 e a 3×. Nenhuma ordem real.
+
+### 15/01/2026: ambas interrompidas pelo limite de perda
+
+No Simulador, [R] WINFUT 20R, um contrato, 3× e mesmos limites, as duas carteiras fizeram **2 compras perdedoras cada**, com preços e horários idênticos nos extratos. Ambas pausaram pelo limite, sem posição ou ordens. Por versão: **−R$40 bruto, R$2 de custos e −R$42 líquido Profit**; a R$0,51 por contrato fechado, −R$41,02.
+
+| Entrada → saída | Preços | Bruto por versão |
+|---|---|---:|
+| 09:03:01 → 09:03:18 | 166.930 → 166.830 | −R$20 |
+| 09:04:44 → 09:05:45 | 167.000 → 166.900 | −R$20 |
+
+O log nativo registra o limite às 09:05:45.244. As duas saídas ocorreram no nível do stop inicial, sem diferença observada entre as versões.
+
+SHA-256 na VM: `R1A0115.csv` `9EF5D8FA9BEB1DC8812421986D7B54E6B067AD7A413C42DF009DCC967E6A35D6`; `R1B0115.csv` `A8273DBA137251273F3BADE54DF6F086605B2E989F74ACD7077C367927C3DAED`; `R1E0115.csv` `6DA8FA8C1F6F488B78C4D96E254340D7F97E7A77A12FF96FAE307300590EB168`.
+
+Acumulado de sete pregões: **original**, 17 operações (4 ganhos, 13 perdas), −R$55 bruto, −R$72 líquido Profit, −R$63,67 a R$0,51; **nativa**, 32 (13 ganhos, 19 perdas), +R$71 bruto, +R$39 líquido Profit, +R$54,68 no mesmo cenário. Metas em 2/7 e 3/7, respectivamente. Ainda não é um teste isolado de Auto Breakeven. A fita de 16/01 iniciou com as duas carteiras em execução, zeradas antes de 08:56 e a 3×. Nenhuma ordem real.
