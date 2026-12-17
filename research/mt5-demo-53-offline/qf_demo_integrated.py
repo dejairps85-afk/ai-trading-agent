@@ -1,23 +1,24 @@
-"""QuantumFlow Clear Demo integrated runner.
+"""QuantumFlow Clear Demo integrated runner (demo only).
 
-Signal journal (JSONL, append-only) -> Dispatcher -> supervisor -> journal.
-Demo only: Dispatcher enforces exact ClearInvestimentos-DEMO account, login,
-terminal path, session, freshness, 1 contract and SL/TP. This module never
-imports MetaTrader5 unless --armed-demo is explicitly passed on the VM.
+Native shadow journal (hash-chained JSONL: header + type=prediction +
+type=prediction_persisted ack linked by ref_seq) -> Dispatcher ->
+supervisor bound to position ticket -> exit deal confirmed in history
+-> reconciled flat. Diagnostic/non-prospective records are rejected;
+side/timestamps/eligibility are never fabricated. The paired feature
+cutoff (mini+full bins closed at cutoff) is the input timestamp for
+both sources; clock verification is an explicit operator assertion
+(--clock-verified), never inferred from the journal.
 
-Journal event schema (one JSON object/line):
-{"event":"prediction","key":"...","model":"paired_original",
- "target":"candidate_side_correct_vwap_k11_k21","side":1,
- "probability":0.53,"persisted_utc":..., "deadline_utc":...,
- "mini_input_utc":..., "full_input_utc":..., "clock_verified":true,
- "causal_integrity":true}
-Only the newest eligible event is considered; stale/duplicate/uncertain
-events never send. State is persistent SQLite; uncertain send blocks all
-new entries until reconciled flat by supervisor.
+SQLite connections are explicitly closed (Windows WinError 32 fix).
+Terminal executable path (mt5.initialize) is separate from terminal
+data path (terminal_info.path verification). Continuous loop with
+safe shutdown; restart only reconciles, never resends.
 """
 from __future__ import annotations
-import argparse, json, sqlite3, time
+import argparse, hashlib, json, sqlite3, time
+from contextlib import closing
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from demo_dispatch import Dispatcher, Inputs, MAGIC, MINI, SERVER
@@ -31,139 +32,320 @@ CREATE TABLE IF NOT EXISTS integrated_state(
 CREATE TABLE IF NOT EXISTS integrated_journal(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc REAL NOT NULL,
  signal_key TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS integrated_processed(
+ signal_key TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts_utc REAL NOT NULL);
 """
+TERMINAL_PHASES = ("closed_reconciled_flat",)
+WAITING_PHASES = ("waiting_signal",) + TERMINAL_PHASES
+
+
+def _canon_sha(obj):
+    return hashlib.sha256(json.dumps(
+        obj, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+
+
+def _db(path):
+    return closing(sqlite3.connect(path))
+
 
 class IntegratedRunner:
-    def __init__(self, api, *, login, ledger, terminal_path, clock=time.time,
-                 armed=False, poll_seconds=1.0, max_supervise_seconds=900):
-        self.api=api; self.ledger=str(ledger); self.clock=clock
-        self.poll=poll_seconds; self.max_supervise=max_supervise_seconds
-        self.dispatcher=Dispatcher(api, login, ledger, clock,
-                                   terminal_path=terminal_path, armed=armed)
-        with sqlite3.connect(self.ledger) as db:
-            db.execute("PRAGMA synchronous=FULL"); db.executescript(SCHEMA)
+    def __init__(self, api, *, login, ledger, terminal_data_path=None,
+                 terminal_path=None, clock=time.time, armed=False,
+                 clock_verified=False, poll_seconds=1.0,
+                 max_supervise_seconds=900):
+        data_path = terminal_data_path or terminal_path
+        if not data_path:
+            raise ValueError("terminal_data_path required (terminal_info.path)")
+        self.api = api; self.ledger = str(ledger); self.clock = clock
+        self.poll = poll_seconds; self.max_supervise = max_supervise_seconds
+        self.clock_verified = clock_verified is True
+        self.dispatcher = Dispatcher(api, login, ledger, clock,
+                                     terminal_path=data_path, armed=armed)
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.executescript(SCHEMA)
 
     def _log(self, key, event, detail):
-        with sqlite3.connect(self.ledger) as db:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("INSERT INTO integrated_journal(ts_utc,signal_key,event,detail) VALUES(?,?,?,?)",
-                       (self.clock(), key, event, json.dumps(detail, sort_keys=True, default=str)))
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute(
+                    "INSERT INTO integrated_journal(ts_utc,signal_key,event,detail)"
+                    " VALUES(?,?,?,?)",
+                    (self.clock(), key, event,
+                     json.dumps(detail, sort_keys=True, default=str)))
 
     def _state(self):
-        with sqlite3.connect(self.ledger) as db:
-            row=db.execute("SELECT signal_key,phase,order_id,deal_id,position_id,detail FROM integrated_state WHERE id=1").fetchone()
-        return row
+        with _db(self.ledger) as db:
+            return db.execute(
+                "SELECT signal_key,phase,order_id,deal_id,position_id,detail"
+                " FROM integrated_state WHERE id=1").fetchone()
 
-    def _set_state(self, key, phase, order=None, deal=None, position=None, detail=""):
-        with sqlite3.connect(self.ledger) as db:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("INSERT OR REPLACE INTO integrated_state VALUES(1,?,?,?,?,?,?,?)",
-                       (key, phase, order, deal, position, detail, self.clock()))
-        self._log(key, phase, {"order":order,"deal":deal,"position":position,"detail":detail})
+    def _set_state(self, key, phase, order=None, deal=None, position=None,
+                   detail=""):
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("INSERT OR REPLACE INTO integrated_state"
+                           " VALUES(1,?,?,?,?,?,?,?)",
+                           (key, phase, order, deal, position, detail,
+                            self.clock()))
+        self._log(key, phase, {"order": order, "deal": deal,
+                               "position": position, "detail": detail})
 
+    def _processed(self, key):
+        with _db(self.ledger) as db:
+            return db.execute(
+                "SELECT outcome FROM integrated_processed WHERE signal_key=?",
+                (key,)).fetchone() is not None
+
+    def _mark_processed(self, key, outcome):
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("INSERT OR IGNORE INTO integrated_processed"
+                           " VALUES(?,?,?)", (key, outcome, self.clock()))
+
+    # ---- native journal reader ----
     @staticmethod
-    def read_latest_signal(path):
-        latest=None
+    def _read_entries(path):
+        entries = []
         for line in Path(path).read_text(encoding="utf-8").splitlines():
-            if not line.strip(): continue
-            e=json.loads(line)
-            if e.get("event") in ("prediction","signal"): latest=e
-        if not latest: raise ValueError("no prediction event in journal")
-        sig=Signal(str(latest["key"]), str(latest["model"]), str(latest["target"]),
-                   int(latest["side"]), float(latest["probability"]),
-                   float(latest["persisted_utc"]), float(latest["deadline_utc"]),
-                   latest.get("causal_integrity") is True)
-        return Inputs(sig, float(latest["mini_input_utc"]),
-                      float(latest["full_input_utc"]),
-                      latest.get("clock_verified") is True)
+            if line.strip():
+                entries.append(json.loads(line))
+        if not entries:
+            raise ValueError("no prediction event in journal")
+        # Verify hash chain when present (native journal always has it).
+        if any("entry_hash" in e for e in entries):
+            prev = None
+            for i, e in enumerate(entries):
+                if e.get("seq") != i or e.get("prev_hash") != prev:
+                    raise ValueError("journal_chain_divergent")
+                body = {k: v for k, v in e.items() if k != "entry_hash"}
+                if _canon_sha(body) != e.get("entry_hash"):
+                    raise ValueError("journal_hash_divergent")
+                prev = e["entry_hash"]
+        return entries
+
+    @classmethod
+    def read_latest_signal(cls, path, clock_verified=False):
+        entries = cls._read_entries(path)
+        # Legacy single-event schema (fixture/back-compat), strict fields.
+        if entries and entries[-1].get("event") in ("prediction", "signal") \
+                and not any(e.get("type") == "prediction" for e in entries):
+            e = [x for x in entries
+                 if x.get("event") in ("prediction", "signal")][-1]
+            sig = Signal(str(e["key"]), str(e["model"]), str(e["target"]),
+                         int(e["side"]), float(e["probability"]),
+                         float(e["persisted_utc"]), float(e["deadline_utc"]),
+                         e.get("causal_integrity") is True)
+            return Inputs(sig, float(e["mini_input_utc"]),
+                          float(e["full_input_utc"]),
+                          clock_verified is True
+                          or e.get("clock_verified") is True)
+        header = entries[0] if entries[0].get("type") == "header" else None
+        if header is None or header.get("prospective") is not True:
+            raise ValueError("journal_not_prospective")
+        acks = {e["ref_seq"]: e for e in entries
+                if e.get("type") == "prediction_persisted"
+                and isinstance(e.get("ref_seq"), int)}
+        preds = [e for e in entries if e.get("type") == "prediction"
+                 and e.get("model") == DIRECTIONAL_MODEL]
+        if not preds:
+            raise ValueError("no prediction event in journal")
+        e = preds[-1]
+        ack = acks.get(e.get("seq"))
+        if ack is None or ack.get("key") != e.get("key") \
+                or ack.get("model") != e.get("model") \
+                or ack.get("ref_type") != "prediction":
+            raise ValueError("prediction_without_persistence_ack")
+        if e.get("prospective") is not True \
+                or ack.get("eligible") is not True \
+                or ack.get("logged_before_outcome") is not True:
+            raise ValueError("prediction_not_eligible_prospective")
+        side = e.get("candidate_side")
+        if side not in (1, -1) or e.get("target") != DIRECTIONAL_TARGET:
+            raise ValueError("prediction_side_or_target_invalid")
+        cutoff = float(e["feature_cutoff_epoch"])
+        inference = float(e["inference_completed_at_epoch"])
+        persisted = float(ack["persisted_at_epoch"])
+        target_start = float(e["target_start_epoch"])
+        deadline = float(e["target_deadline_epoch"])
+        if not (cutoff <= inference <= persisted <= target_start < deadline):
+            raise ValueError("prediction_causal_order_invalid")
+        key = f"{e['key']}|{DIRECTIONAL_MODEL}|seq{e['seq']}"
+        sig = Signal(key, DIRECTIONAL_MODEL, DIRECTIONAL_TARGET, int(side),
+                     float(e["probability"]), persisted, target_start, True)
+        # Paired features require mini+full bins closed at cutoff: the
+        # cutoff is the proven input timestamp for both sources.
+        return Inputs(sig, cutoff, cutoff, clock_verified is True)
 
     def _positions(self):
-        p=self.api.positions_get(); o=self.api.orders_get()
-        if p is None or o is None: return None,None
-        return list(p),list(o)
+        p, o = self.api.positions_get(), self.api.orders_get()
+        if p is None or o is None:
+            return None, None
+        return list(p), list(o)
 
-    def supervise(self, key):
-        """Confirm protected position, wait exit, reconcile flat. Fail closed."""
-        deadline=self.clock()+self.max_supervise
-        seen_position=False; polls=0
-        max_polls=max(1,int(self.max_supervise/max(self.poll,0.001))+2)
+    def _exit_deal_confirmed(self, position_ticket):
+        now = self.clock()
+        start = datetime.fromtimestamp(now, timezone.utc) - timedelta(days=1)
+        deals = self.api.history_deals_get(
+            start, datetime.fromtimestamp(now + 60, timezone.utc))
+        if deals is None:
+            return None
+        for d in deals:
+            if getattr(d, "magic", None) == MAGIC \
+                    and getattr(d, "symbol", None) == MINI \
+                    and getattr(d, "entry", None) in (1, 2, 3) \
+                    and float(getattr(d, "volume", 0)) == 1.0 \
+                    and (position_ticket is None
+                         or getattr(d, "position_id", None) == position_ticket):
+                return d
+        return False
+
+    def supervise(self, key, position_ticket=None):
+        deadline = self.clock() + self.max_supervise
+        seen_ticket = position_ticket
+        polls = 0
+        max_polls = max(1, int(self.max_supervise / max(self.poll, 0.001)) + 2)
         while True:
-            polls+=1
-            if polls>max_polls:
-                self._set_state(key,"uncertain_supervise_timeout")
+            polls += 1
+            if polls > max_polls or self.clock() > deadline:
+                self._set_state(key, "uncertain_supervise_timeout",
+                                position=seen_ticket)
                 return "uncertain_supervise_timeout"
-            # Re-verify demo account/connection every poll.
-            try: self.dispatcher._account()
+            try:
+                self.dispatcher._account()
             except Exception as exc:
-                self._set_state(key,"uncertain_disconnected",detail=str(exc))
+                self._set_state(key, "uncertain_disconnected",
+                                position=seen_ticket, detail=str(exc))
                 return "uncertain_disconnected"
-            pos,orders=self._positions()
+            pos, orders = self._positions()
             if pos is None:
-                self._set_state(key,"uncertain_state_unknown")
+                self._set_state(key, "uncertain_state_unknown",
+                                position=seen_ticket)
                 return "uncertain_state_unknown"
-            ours=[p for p in pos if getattr(p,"magic",None)==MAGIC and getattr(p,"symbol",None)==MINI]
-            if len(pos)>1 or len(ours)!=len(pos):
-                self._set_state(key,"uncertain_foreign_position")
+            ours = [p for p in pos if getattr(p, "magic", None) == MAGIC
+                    and getattr(p, "symbol", None) == MINI]
+            if len(pos) > 1 or len(ours) != len(pos):
+                self._set_state(key, "uncertain_foreign_position",
+                                position=seen_ticket)
                 return "uncertain_foreign_position"
             if ours:
-                seen_position=True; p=ours[0]
-                if not (getattr(p,"sl",0)>0 and getattr(p,"tp",0)>0 and float(getattr(p,"volume",0))==1.0):
-                    self._set_state(key,"uncertain_unprotected_position",position=getattr(p,"ticket",None))
+                p = ours[0]
+                if seen_ticket is not None \
+                        and getattr(p, "ticket", None) != seen_ticket:
+                    self._set_state(key, "uncertain_ticket_changed",
+                                    position=getattr(p, "ticket", None))
+                    return "uncertain_ticket_changed"
+                seen_ticket = getattr(p, "ticket", None)
+                if not (getattr(p, "sl", 0) > 0 and getattr(p, "tp", 0) > 0
+                        and float(getattr(p, "volume", 0)) == 1.0):
+                    self._set_state(key, "uncertain_unprotected_position",
+                                    position=seen_ticket)
                     return "uncertain_unprotected_position"
-                self._set_state(key,"position_protected",position=getattr(p,"ticket",None),
+                self._set_state(key, "position_protected",
+                                position=seen_ticket,
                                 detail=f"sl={p.sl} tp={p.tp}")
-            elif seen_position and not orders:
-                self._set_state(key,"closed_reconciled_flat")
-                return "closed_reconciled_flat"
-            elif not seen_position and not orders and self.clock()>deadline:
-                self._set_state(key,"uncertain_no_position_seen")
-                return "uncertain_no_position_seen"
-            if self.clock()>deadline:
-                self._set_state(key,"uncertain_supervise_timeout")
-                return "uncertain_supervise_timeout"
+            elif seen_ticket is not None and not orders:
+                exit_deal = self._exit_deal_confirmed(seen_ticket)
+                if exit_deal:
+                    self._mark_processed(key, "closed_reconciled_flat")
+                    self._set_state(
+                        key, "closed_reconciled_flat", position=seen_ticket,
+                        detail=f"exit_deal={getattr(exit_deal,'ticket',None)}")
+                    return "closed_reconciled_flat"
+                if exit_deal is None:
+                    self._set_state(key, "uncertain_history_unavailable",
+                                    position=seen_ticket)
+                    return "uncertain_history_unavailable"
+                # Flat but no exit deal yet: keep waiting until deadline.
             time.sleep(self.poll)
 
     def run_once(self, signal_journal):
-        state=self._state()
-        if state and state[1] not in ("closed_reconciled_flat",):
-            # Restart recovery: only supervise/reconcile, never new entry.
-            return self.supervise(state[0])
-        inputs=self.read_latest_signal(signal_journal)
-        sig=inputs.signal
-        if sig.model!=DIRECTIONAL_MODEL or sig.target!=DIRECTIONAL_TARGET or sig.probability<EXPERIMENT_CUT:
-            self._log(sig.key,"abstain_below_cut_or_unpinned",asdict(sig)); return "abstain"
-        self._set_state(sig.key,"signal_persisted",detail=f"p={sig.probability} side={sig.side}")
-        result=self.dispatcher.submit(inputs)
-        self._log(sig.key,"dispatch_result",result._asdict())
-        if result.status=="broker_reply_reconcile" and result.retcode==10009:
-            self._set_state(sig.key,"order_sent",result.order,result.deal)
+        state = self._state()
+        if state and state[1] not in WAITING_PHASES:
+            return self.supervise(state[0], position_ticket=state[4])
+        try:
+            inputs = self.read_latest_signal(
+                signal_journal, clock_verified=self.clock_verified)
+        except (ValueError, KeyError, TypeError) as exc:
+            self._log(None, "waiting_no_eligible_signal", {"error": str(exc)})
+            return "waiting_no_eligible_signal"
+        sig = inputs.signal
+        if self._processed(sig.key):
+            return "waiting_duplicate_signal"
+        if sig.model != DIRECTIONAL_MODEL \
+                or sig.target != DIRECTIONAL_TARGET \
+                or sig.probability < EXPERIMENT_CUT:
+            self._log(sig.key, "abstain_below_cut_or_unpinned", asdict(sig))
+            self._mark_processed(sig.key, "abstain")
+            return "abstain"
+        self._set_state(sig.key, "signal_persisted",
+                        detail=f"p={sig.probability} side={sig.side}")
+        result = self.dispatcher.submit(inputs)
+        self._log(sig.key, "dispatch_result", result._asdict())
+        if result.status == "broker_reply_reconcile" and result.retcode == 10009:
+            self._set_state(sig.key, "order_sent", result.order, result.deal)
             return self.supervise(sig.key)
-        if result.status in ("send_unknown_do_not_retry",):
-            self._set_state(sig.key,"uncertain_send_unknown")
+        if result.status == "send_unknown_do_not_retry":
+            self._set_state(sig.key, "uncertain_send_unknown")
             return self.supervise(sig.key)
-        # Blocked/rejected before send: terminal for this pilot slot in
-        # Dispatcher ledger if reserved; record explicit no-entry.
-        self._set_state(sig.key,"no_entry_"+result.status,detail=str(result.retcode))
-        return "no_entry_"+result.status
+        # Blocked/rejected before send: mark processed, keep loop alive
+        # for the next eligible event (pilot slot not consumed pre-send).
+        self._mark_processed(sig.key, "no_entry_" + result.status)
+        self._set_state(sig.key, "waiting_signal",
+                        detail="no_entry_" + result.status)
+        return "no_entry_" + result.status
+
+    def run_forever(self, signal_journal, *, max_iterations=None,
+                    stop=None, sleep=time.sleep):
+        """Continuous loop until closed/uncertain or stop/max reached."""
+        iteration = 0
+        while True:
+            if stop is not None and stop():
+                return "stopped"
+            iteration += 1
+            outcome = self.run_once(signal_journal)
+            if outcome in TERMINAL_PHASES or outcome.startswith("uncertain"):
+                return outcome
+            if max_iterations is not None and iteration >= max_iterations:
+                return outcome
+            sleep(self.poll)
+
 
 def main():
-    ap=argparse.ArgumentParser(description="QuantumFlow Clear Demo integrated runner (demo only)")
-    ap.add_argument("--signal-journal",required=True)
-    ap.add_argument("--ledger",required=True)
-    ap.add_argument("--terminal-path",required=True)
-    ap.add_argument("--login",required=True,type=int)
-    ap.add_argument("--armed-demo",action="store_true",
-                    help="explicitly arm Clear Demo dispatch; default is disabled/shadow")
-    a=ap.parse_args()
+    ap = argparse.ArgumentParser(
+        description="QuantumFlow Clear Demo integrated runner (demo only)")
+    ap.add_argument("--signal-journal", required=True)
+    ap.add_argument("--ledger", required=True)
+    ap.add_argument("--terminal-executable", required=True,
+                    help="terminal64.exe path for mt5.initialize only")
+    ap.add_argument("--terminal-data-path", required=True,
+                    help="expected terminal_info.path (data folder)")
+    ap.add_argument("--login", required=True, type=int)
+    ap.add_argument("--clock-verified", action="store_true",
+                    help="operator assertion: session clock independently verified")
+    ap.add_argument("--armed-demo", action="store_true",
+                    help="explicitly arm Clear Demo dispatch; default shadow")
+    ap.add_argument("--poll-seconds", type=float, default=1.0)
+    a = ap.parse_args()
     import MetaTrader5 as mt5  # VM only; never imported in fixture tests
-    if not mt5.initialize(path=a.terminal_path):
+    if not mt5.initialize(path=a.terminal_executable):
         raise SystemExit(f"MT5 initialize failed: {mt5.last_error()}")
     try:
-        runner=IntegratedRunner(mt5,login=a.login,ledger=a.ledger,
-                                terminal_path=a.terminal_path,armed=a.armed_demo)
-        print(runner.run_once(a.signal_journal))
+        runner = IntegratedRunner(
+            mt5, login=a.login, ledger=a.ledger,
+            terminal_data_path=a.terminal_data_path, armed=a.armed_demo,
+            clock_verified=a.clock_verified, poll_seconds=a.poll_seconds)
+        print(runner.run_forever(a.signal_journal), flush=True)
+    except KeyboardInterrupt:
+        print("stopped_by_operator", flush=True)
     finally:
         mt5.shutdown()
 
-if __name__=="__main__":
+
+if __name__ == "__main__":
     main()

@@ -1,6 +1,7 @@
 """Offline proof of concept. No MT5 import and no network/broker adapter."""
 from dataclasses import dataclass
 from math import isfinite
+from contextlib import closing
 from sqlite3 import connect
 
 REFERENCE_CUT = 0.60
@@ -72,11 +73,13 @@ def dispatch_offline(path, snapshot, sig, executor, cut=EXPERIMENT_CUT):
         raise TypeError("only in-process test executor allowed")
     reason = reject(snapshot, sig, cut)
     if reason: return reason
-    with connect(path) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS attempts(signal_key TEXT PRIMARY KEY, state TEXT NOT NULL)")
-        row = db.execute("INSERT OR IGNORE INTO attempts VALUES (?,?)", (sig.key, "uncertain"))
-        if row.rowcount != 1: return "duplicate_or_uncertain"
+    with closing(connect(path)) as db:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS attempts(signal_key TEXT PRIMARY KEY, state TEXT NOT NULL)")
+            row = db.execute("INSERT OR IGNORE INTO attempts VALUES (?,?)", (sig.key, "uncertain"))
+            if row.rowcount != 1: return "duplicate_or_uncertain"
     state = executor.simulate({"side": "buy" if sig.side == 1 else "sell", "contracts": 1})
-    with connect(path) as db:
-        db.execute("UPDATE attempts SET state=? WHERE signal_key=?", (state, sig.key))
+    with closing(connect(path)) as db:
+        with db:
+            db.execute("UPDATE attempts SET state=? WHERE signal_key=?", (state, sig.key))
     return state

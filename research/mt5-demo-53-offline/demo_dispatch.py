@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR
 from math import isfinite
 from pathlib import PureWindowsPath
+from contextlib import closing
 from sqlite3 import connect
 from typing import NamedTuple
 
@@ -133,13 +134,14 @@ class Dispatcher:
             chk = self.api.order_check(request)
             if chk is None or chk.retcode != 0:
                 return Result("order_check_rejected", getattr(chk, "retcode", None))
-            with connect(self.ledger) as db:
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("CREATE TABLE IF NOT EXISTS demo_pilot (slot INTEGER PRIMARY KEY CHECK(slot=1), signal_key TEXT NOT NULL, state TEXT NOT NULL)")
-                cur = db.execute("INSERT OR IGNORE INTO demo_pilot VALUES (1, ?, 'reserved')",
-                                 (inputs.signal.key,))
-                if not cur.rowcount:
-                    return Result("already_reserved")
+            with closing(connect(self.ledger)) as db:
+                with db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("CREATE TABLE IF NOT EXISTS demo_pilot (slot INTEGER PRIMARY KEY CHECK(slot=1), signal_key TEXT NOT NULL, state TEXT NOT NULL)")
+                    cur = db.execute("INSERT OR IGNORE INTO demo_pilot VALUES (1, ?, 'reserved')",
+                                     (inputs.signal.key,))
+                    if not cur.rowcount:
+                        return Result("already_reserved")
             try:
                 fresh = self._ready(inputs)
                 if (fresh.bid, fresh.ask) != (q.bid, q.ask):
@@ -153,14 +155,16 @@ class Dispatcher:
                     raise Blocked("expired_before_send")
             except Blocked:
                 # In this branch the code has not called the broker's send.
-                with connect(self.ledger) as db:
-                    db.execute("DELETE FROM demo_pilot WHERE slot=1 AND state='reserved'")
+                with closing(connect(self.ledger)) as db:
+                    with db:
+                        db.execute("DELETE FROM demo_pilot WHERE slot=1 AND state='reserved'")
                 raise
             reply = self.api.order_send(request)
             if reply is None:
                 return Result("send_unknown_do_not_retry")
-            with connect(self.ledger) as db:
-                db.execute("UPDATE demo_pilot SET state=? WHERE slot=1", (str(reply.retcode),))
+            with closing(connect(self.ledger)) as db:
+                with db:
+                    db.execute("UPDATE demo_pilot SET state=? WHERE slot=1", (str(reply.retcode),))
             return Result("broker_reply_reconcile", reply.retcode, reply.order, reply.deal)
         except Blocked as exc:
             return Result(str(exc))

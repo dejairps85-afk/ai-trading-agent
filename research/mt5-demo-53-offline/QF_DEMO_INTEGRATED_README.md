@@ -3,27 +3,34 @@
 Arquivos: `qf_demo_integrated.py`, `demo_dispatch.py`, `gate.py`,
 `test_qf_demo_integrated.py`, `test_demo_dispatch.py`, `test_gate.py`.
 
-Fluxo: diário JSONL de previsão persistida causal do `paired_original`
-(probabilidade, lado, timestamps, freshness mini/full, relógio verificado)
-→ gates fail-closed (conta ClearInvestimentos-DEMO exata/login/terminal,
-sessão, sinal/cotação ≤2s, 1 contrato, posição única, perda diária,
-SL/TP) → `order_check` → reserva idempotente SQLite → `order_send`
-→ supervisor confirma posição protegida SL/TP, acompanha saída e só
-fecha como `closed_reconciled_flat` com 0 posições/0 pendências.
-Retorno incerto/desconexão/estado desconhecido bloqueia novas entradas;
-restart só reconcilia, nunca reenvia. Sem `--armed-demo`, não envia.
+Correções 7809558635/7809599322: fechamento explícito SQLite
+(Windows WinError 32), `--terminal-executable` separado de
+`--terminal-data-path` (`terminal_info.path`), leitor do diário
+nativo hash-chain `header` prospectivo + `type=prediction` +
+`type=prediction_persisted` (`ref_seq`/key/model, `eligible`,
+`logged_before_outcome`), ordem causal
+cutoff ≤ inferência ≤ persistência ≤ target_start, lado real
+`candidate_side`, diagnóstico/não-prospectivo recusado, loop
+contínuo com shutdown seguro (Ctrl+C), supervisor vinculado ao
+ticket da posição e `closed_reconciled_flat` só com deal de saída
+(`entry` 1/2/3, magic/símbolo/volume, `position_id`=ticket) no
+histórico. Cutoff pareado é o timestamp provado dos inputs
+mini+full; relógio verificado é asserção explícita do operador
+(`--clock-verified`), nunca inferido. Duplicidade/restart nunca
+reenvia; incerto/desconexão bloqueia novas entradas.
 
 Testes fixture: `python -m unittest -q test_gate test_demo_dispatch test_qf_demo_integrated`
-— 35 testes OK (sinal→ordem→posição→saída→diário, restart sem duplicar,
-conta real bloqueada, stale, abaixo de 53%, retorno incerto).
+— 39 testes OK (diário nativo, diagnóstico recusado, loop múltiplos
+eventos, restart/duplicidade, conta real, stale causal, abaixo de
+53%, retorno incerto, flat sem deal de saída não reconcilia,
+SQLite fechado/renomeável).
 
-Comando VM (Galego, após smoke test e gates; preencher login/paths reais
-da VM, nunca conta real):
+Comando VM (Galego, após smoke/gates; paths/login reais da VM):
 
 ```powershell
-python qf_demo_integrated.py --signal-journal C:\QuantumFlow\diario\previsoes.jsonl --ledger C:\QuantumFlow\estado\qf_demo_integrated.sqlite --terminal-path "C:\QuantumFlow\mt5-clear-demo\terminal64.exe" --login <LOGIN_DEMO> --armed-demo
+python qf_demo_integrated.py --signal-journal C:\QuantumFlow\diario\shadow.jsonl --ledger C:\QuantumFlow\estado\qf_demo_integrated.sqlite --terminal-executable "C:\QuantumFlow\mt5-clear-demo\terminal64.exe" --terminal-data-path "C:\QuantumFlow\mt5-clear-demo" --login <LOGIN_DEMO> --clock-verified --armed-demo
 ```
 
-Sem `--armed-demo` é shadow/desabilitado. Não repetir ciclo mecânico já
-comprovado; validar ciclo autônomo e reportar PID/modo/primeira decisão,
-retcode/fill ou bloqueio exato. Somente Clear Demo, sem ordens reais.
+Sem `--armed-demo` é shadow. Não repetir ciclo mecânico; reportar
+PID/modo/primeira decisão elegível, retcode/fill/proteção/deal de
+saída/reconciliação ou bloqueio exato. Somente Clear Demo.
