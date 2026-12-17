@@ -1158,10 +1158,18 @@ class Mt5ShadowRunner:
         return rows
 
     def _session_epoch(self, sec):
-        """Epoch real do segundo de sessao (shift declarado)."""
+        """Epoch UTC real do segundo de sessao.
+
+        Galego 7810626386: base ja e meia-noite America/Sao_Paulo,
+        logo base+sec e o instante UTC real comparado com ack/
+        freshness. O shift do rotulo bruto do feed NAO entra aqui;
+        ele so desloca limites brutos de consulta (session_window)
+        e a leitura dos ticks. Subtrair shift aqui atrasava
+        event/cutoff/target/deadline em shift_seconds (10800 s).
+        """
         base = datetime.strptime(self.session_date, "%Y-%m-%d") \
             .replace(tzinfo=_tz(TZ_SAO_PAULO)).timestamp()
-        return base + sec - self.shift_seconds
+        return base + sec
 
     def _ingest(self, symbol, rows):
         # Dedupe por MULTISET em overlap: copias identicas legitimas
@@ -1711,6 +1719,20 @@ def _funnel_tz_self_test(check, models):
           and session_second_of(win_shift["start_epoch_raw"],
                                 "2026-12-16", 10800) == 33300,
           "shift_declarado_sem_offset_duplo")
+    # Galego 7810626386: prazos gravados sao UTC real (sem subtrair
+    # shift); bin 12:14:10 BRT em 2026-12-17 -> alvo 12:14:21 BRT
+    # = 1797520461, ack 1 s antes do alvo elegivel (delay -1, nao
+    # +10799). Limite bruto de consulta continua deslocado.
+    _probe = Mt5ShadowRunner.__new__(Mt5ShadowRunner)
+    _probe.session_date, _probe.shift_seconds = "2026-12-17", 10800
+    _k = 12 * 3600 + 14 * 60 + 10
+    check(_probe._session_epoch(_k + 11) == 1797520461
+          and _probe._session_epoch(_k + 10) == 1797520460
+          and _probe._session_epoch(_k + 22) == 1797520472
+          and (1797520460 - _probe._session_epoch(_k + 11)) == -1
+          and session_window("2026-12-17", 10800)["start_epoch_raw"]
+          == session_window("2026-12-17", 0)["start_epoch_raw"] - 10800,
+          "prazos_utc_real_sem_subtrair_shift_10800")
 
     base = int(datetime(2026, 12, 16, 12, 15,
                         tzinfo=timezone.utc).timestamp())
