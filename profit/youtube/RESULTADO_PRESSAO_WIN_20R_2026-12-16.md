@@ -252,3 +252,30 @@ Cada carteira: **2 operações, 0 ganhos, −R$40 bruto, R$2 de custos, −R$42 
 Evidências no servidor: extrato original `R1A0109.csv` SHA-256 `FDD8CD867C89B10305F3280DC8D5E2C5AAA4A9B9DBB59EDA5545EB71C8C5305B`; extrato nativo `R1B0109.csv` SHA-256 `D21A5DB9EBA3EFD0B5CB448291725428C1CE770F177B57D30D440B92046EB7C4`; eventos nativos `R1E0109.csv` SHA-256 `0F191A346CDD16E81BFF859258C02DF17528BF2D70D1687F72C250FE7C06F65F`.
 
 Acumulado dos três pregões arquivados (07, 08 e 09/01): original 6 operações, −R$120 bruto, −R$126 líquido Profit e −R$123,06 no cenário R$0,51; nativa 8 operações, −R$120 bruto, −R$128 líquido Profit e −R$124,08 no cenário. O modo de execução da saída também muda: esses resultados não isolam o efeito do Auto Breakeven. Iniciado 12/01 com as duas versões zeradas antes de 08:56 da fita e a 3×. Nenhuma ordem real.
+
+### 12/01/2026: R1 original × saída nativa com Auto Breakeven 40/20
+
+Simulador, [R] WINFUT 20R, 1 contrato, 3×, meta de R$70, limite de perda de R$40, sem corte às 09:30. Ambas pausaram por risco e acabaram sem posições ou ordens.
+
+| Versão | Operações (ganhos/perdas) | Bruto | Custos Profit | Líquido Profit | Líquido a R$0,51 | Motivo |
+|---|---:|---:|---:|---:|---:|---|
+| Original | 2 (0/2) | −R$40 | R$2 | −R$42 | −R$41,02 | Limite de perda |
+| Nativa 40/20 | 8 (4/4) | +R$79 | R$8 | +R$71 | +R$74,92 | Meta atingida, 10:42:24.291 |
+
+| Versão | Lado | Horário de entrada → saída (extrato) | Preço de entrada → saída | Bruto |
+|---|---|---|---|---:|
+| Ambas | Venda | 09:05:06 → 09:10:00 | 165.285 → 165.385 | −R$20 cada |
+| Original | Compra | 09:11:37 → 09:31:58 | 165.545 → 165.445 | −R$20 |
+| Nativa | Compra | 09:11:37 → 09:18:05 | 165.545 → 165.645 | +R$20 |
+| Nativa | Venda | 09:30:00 → 09:33:37 | 165.465 → 165.565 | −R$20 |
+| Nativa | Venda | 09:54:53 → 10:00:07 | 165.110 → 164.810 | +R$60 |
+| Nativa | Venda | 10:11:35 → 10:11:56 | 164.825 → 164.925 | −R$20 |
+| Nativa | Venda | 10:15:18 → 10:17:18 | 164.825 → 164.925 | −R$20 |
+| Nativa | Venda | 10:21:31 → 10:27:23 | 165.135 → 164.835 | +R$60 |
+| Nativa | Venda | 10:40:39 → 10:42:24 | 164.925 → 164.830 | +R$19 |
+
+Na segunda operação, a mesma compra terminou a +R$20 bruto na versão protegida e a −R$20 na original. O log nativo registrou stop inicial 165.445, alvo inicial 165.845, execução em 165.645 e cancelamento da ordem irmã. Isso é compatível com a proteção de +20 ticks, mas o evento explícito de alteração não apareceu no trecho conferido. A última saída, +R$19, foi pela zeragem ligada à meta: o log registrou desativação às 10:42:24.291, cancelamento das duas ordens OCO e posição −1 → 0. Não contar essa saída como breakeven. A diferença de R$113 líquidos neste dia não isola a proteção; o motor de saída também muda.
+
+Evidências na VM, SHA-256: `R1A0112.csv` `3511E18B3C73B130916D7AF324BA5C1F56E51E5FEC5B1FE6EBE39C1C5612F497`; `R1B0112.csv` `EAFB445F5894E8AEA70B0A6A8C2E683561708FB5F1AF374A994078AF86FA67CA`; `R1E0112.csv` `7BA5A0A98359337602C7FC57081B89090CE55F11CF2094C79D36586CFB9F9CFA`.
+
+Acumulado 07, 08, 09 e 12/01: **original** 8 operações, −R$160 bruto, −R$168 líquido Profit, −R$164,08 a R$0,51; **nativa** 16 operações, −R$41 bruto, −R$57 líquido Profit, −R$49,16 a R$0,51. Ambas ainda negativas apesar da diferença favorável à nativa. O replay de 13/01 iniciou com ambas as versões em execução, zeradas às 08:55:51 de fita e a 3×. Nenhuma ordem real.
