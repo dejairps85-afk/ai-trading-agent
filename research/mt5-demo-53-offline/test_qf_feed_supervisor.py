@@ -5,8 +5,9 @@ from qf_feed_supervisor import (FeedSupervisor, GlobalHealth, ModelSpec,
 MODELS = [ModelSpec("mini", ("WIN",)), ModelSpec("pareado", ("WIN", "DOL"))]
 
 
-def ok(sym, t):
-    return SymbolHealth(sym, t, True, True)
+def ok(sym, t, cov=None):
+    return SymbolHealth(sym, t, True, True, "",
+                        t if cov is None else cov)
 
 
 def stale(sym, t, reason="stale_feed"):
@@ -50,7 +51,8 @@ class TestFeedSupervisor(unittest.TestCase):
         self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
         # Fresh but coverage not proven: still suspended, no warmup credit.
         d = self.decide(1, {"WIN": ok("WIN", 1),
-                            "DOL": SymbolHealth("DOL", 1, True, False)})
+                            "DOL": SymbolHealth("DOL", 1, True, False,
+                                                "", 1)})
         self.assertFalse(d["pareado"].allowed)
         self.assertEqual(self.sup.symbol_status("DOL"), SymbolStatus.STALE)
         for t in (2, 3):
@@ -97,6 +99,88 @@ class TestFeedSupervisor(unittest.TestCase):
         self.assertEqual(par["suspended"], 232)
         self.assertEqual(par["allowed"], 1800 - 232)
         self.assertEqual(sup.symbol_status("DOL"), SymbolStatus.ACTIVE)
+
+    def test_repeated_coverage_same_query_time_never_recovers(self):
+        self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
+        for _ in range(5):
+            d = self.decide(1000, {"WIN": ok("WIN", 1000),
+                                   "DOL": ok("DOL", 1000, cov=1000)})
+            self.assertFalse(d["pareado"].allowed)
+            self.assertTrue(d["mini"].allowed)
+        self.assertNotEqual(self.sup.symbol_status("DOL"),
+                            SymbolStatus.ACTIVE)
+
+    def test_repeated_coverage_advancing_query_time_never_recovers(self):
+        self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
+        # First distinct window earns 1/3; re-querying it later earns 0.
+        d = self.decide(1000, {"WIN": ok("WIN", 1000),
+                               "DOL": ok("DOL", 1000, cov=1000)})
+        self.assertFalse(d["pareado"].allowed)
+        for t in (2000, 3000, 4000, 5000):
+            d = self.decide(t, {"WIN": ok("WIN", t),
+                                "DOL": ok("DOL", t, cov=1000)})
+            self.assertFalse(d["pareado"].allowed)
+            self.assertIn("coverage_not_progressing", d["pareado"].reason)
+
+    def test_coverage_regression_and_absence_interrupt_warmup(self):
+        self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
+        self.decide(1000, {"WIN": ok("WIN", 1000),
+                           "DOL": ok("DOL", 1000, cov=1000)})
+        self.decide(2000, {"WIN": ok("WIN", 2000),
+                           "DOL": ok("DOL", 2000, cov=2000)})
+        # Watermark goes backwards: warmup interrupted.
+        d = self.decide(3000, {"WIN": ok("WIN", 3000),
+                               "DOL": ok("DOL", 3000, cov=1500)})
+        self.assertFalse(d["pareado"].allowed)
+        self.assertIn("coverage_regression", d["pareado"].reason)
+        self.assertEqual(self.sup.symbol_status("DOL"), SymbolStatus.STALE)
+        # Two distinct windows, then evidence absent: interrupted again.
+        self.decide(4000, {"WIN": ok("WIN", 4000),
+                           "DOL": ok("DOL", 4000, cov=4000)})
+        self.decide(5000, {"WIN": ok("WIN", 5000),
+                           "DOL": ok("DOL", 5000, cov=5000)})
+        d = self.decide(6000, {"WIN": ok("WIN", 6000)})
+        self.assertFalse(d["pareado"].allowed)
+        self.assertTrue(d["mini"].allowed)
+        d = self.decide(7000, {"WIN": ok("WIN", 7000),
+                               "DOL": ok("DOL", 7000, cov=7000)})
+        self.assertFalse(d["pareado"].allowed)  # restarted at 1/3
+
+    def test_global_failure_mid_warmup_earns_no_credit(self):
+        self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
+        self.decide(1000, {"WIN": ok("WIN", 1000),
+                           "DOL": ok("DOL", 1000, cov=1000)})
+        self.decide(2000, {"WIN": ok("WIN", 2000),
+                           "DOL": ok("DOL", 2000, cov=2000)})
+        d = self.decide(3000, {"WIN": ok("WIN", 3000),
+                               "DOL": ok("DOL", 3000, cov=3000)},
+                        GlobalHealth(connection_ok=False))
+        self.assertFalse(d["pareado"].allowed)
+        self.assertFalse(d["mini"].allowed)
+        # Window seen during the global failure cannot be replayed.
+        d = self.decide(4000, {"WIN": ok("WIN", 4000),
+                               "DOL": ok("DOL", 4000, cov=3000)})
+        self.assertFalse(d["pareado"].allowed)
+        self.assertIn("coverage_not_progressing", d["pareado"].reason)
+        # Fresh distinct windows restart and complete the warmup.
+        for t in (5000, 6000):
+            d = self.decide(t, {"WIN": ok("WIN", t), "DOL": ok("DOL", t)})
+            self.assertFalse(d["pareado"].allowed)
+        d = self.decide(7000, {"WIN": ok("WIN", 7000),
+                               "DOL": ok("DOL", 7000)})
+        self.assertTrue(d["pareado"].allowed)
+
+    def test_recovery_with_distinct_progressing_windows(self):
+        self.decide(0, {"WIN": ok("WIN", 0), "DOL": stale("DOL", 0)})
+        for t in (1000, 2000):
+            d = self.decide(t, {"WIN": ok("WIN", t),
+                                "DOL": ok("DOL", t, cov=t)})
+            self.assertFalse(d["pareado"].allowed)
+            self.assertTrue(d["mini"].allowed)
+        d = self.decide(3000, {"WIN": ok("WIN", 3000),
+                               "DOL": ok("DOL", 3000, cov=3000)})
+        self.assertTrue(d["pareado"].allowed)
+        self.assertEqual(self.sup.symbol_status("DOL"), SymbolStatus.ACTIVE)
 
 
 if __name__ == "__main__":
