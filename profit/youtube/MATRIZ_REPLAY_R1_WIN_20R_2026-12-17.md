@@ -17,3 +17,28 @@ Ambas ficam negativas em todos os cenários. Isso não mede a probabilidade de u
 3. Repetir no mesmo conjunto de fitas para comparação e em pregões ainda não usados para escolha. Não aprovar por um dia positivo. Não usar histórico OHLC para fingir que o livro foi reproduzido.
 
 Verificação feita por comparação estática: trecho de entrada e rearme preservado integralmente, bloqueio por posição/pendências preservado e nenhum comando de saída no código novo. Configuração inicial desativada. **Não compilado no Editor, não iniciado no Simulador e sem ordens.** Não habilitar sem verificar OCO nativa antes. Não alterar as carteiras existentes.
+
+## Alvos menores e filtro mais rigoroso — triagem de 17/12
+
+O pedido é reduzir o **alvo por operação**, não a meta diária. Em todas as configurações abaixo: WINFUT [R] 20R nativo, 1 contrato, stop inicial 100 pontos (20 ticks, R$20 brutos), mesmo offset, mesma OCO nativa, +R$70/−R$40 por dia, rearme 53, sem corte 09h30. Proteção 40/20 desligada nesta rodada: a variante de 150 pontos sairia antes de +R$40, e a de 200 concorre com esse mesmo gatilho.
+
+| Alvo por operação | Bruto | Acerto para empatar com taxa R$0,51 | Com 1 tick extra por operação | Fechamentos históricos nesse lucro ou acima, original / nativa |
+|---:|---:|---:|---:|---:|
+| 300 pts (60 ticks) | R$60 | 25,64% | 26,89% | 2/21 e 4/36 |
+| 250 pts (50 ticks) | R$50 | 29,30% | 30,73% | 3/21 e 4/36 |
+| 200 pts (40 ticks) | R$40 | 34,18% | 35,85% | 3/21 e 4/36 |
+| 150 pts (30 ticks) | R$30 | 41,02% | 43,02% | 4/21 e 6/36 |
+
+A taxa de empate supõe ganhos sempre no alvo e perdas sempre no stop; não é previsão de acerto. Os fechamentos vêm dos nove pregões arquivados: original 4 ganhos (60, 34, 60, 51) e 17 perdas de R$20; nativa 13 ganhos (20, 20, 60, 60, 19, 60, 34, 60, 20, 20, 20, 20, 38) e 23 perdas de R$20, reconciliados aos brutos −R$135 e −R$9. Encerramento acima do alvo apenas prova o nível de saída realizado; não prova o momento nem o preenchimento de uma hipotética ordem menor. Os extratos não contêm o caminho intraposição nem a pressão do livro; não estimam quais perdedoras teriam virado ganhadoras ou quais entradas o filtro suprimiria.
+
+### Ordem das configurações no Replay
+
+| Prioridade | Alvo (pontos) | Limiar de pressão / rearme | O que compara |
+|---|---:|---:|---|
+| 1 — controle | 300 | 55/53 | Âncora |
+| 2 — filtro isolado | 300 | 57/53 | Quanto o filtro reduz operações e entradas seguidas |
+| 3 — alvo isolado | 200 | 55/53 | Efeito de encurtar o alvo sem alterar entradas |
+| 4 — combinação pedida | 200 | 57/53 | Efeito combinado; comparar com 2 e 3 |
+| 5–6 — sensibilidade | 250 e 150, separadamente | 57/53 | Ver se somente um valor funciona, sem escolher pela melhor fita |
+
+Começar com as primeiras quatro, uma execução por vez na mesma fita, sem mudar carteira original. Repetir em fitas previamente escolhidas, incluindo dias de perda e ganho, e reservar fitas não usadas para confirmação. Só subir a 60 se 57 continuar com entradas demais, numa rodada separada. Medir operações, reentradas ≤30s, líquido por sessão, perdas entre fechamentos e dias sem operações; distinguir zero sinal de livro indisponível. Esta foi uma **triagem offline**, não um resultado de novos replays.
