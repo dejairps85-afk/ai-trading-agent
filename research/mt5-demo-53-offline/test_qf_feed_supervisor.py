@@ -100,6 +100,32 @@ class TestFeedSupervisor(unittest.TestCase):
                     self.assertTrue(d["mini"].allowed)
                     self.assertEqual(d["pareado"].allowed, i == 2)
 
+    def test_proof_without_endpoint_cannot_keep_active_dependency(self):
+        self.decide(900, {"WIN": ok("WIN", 900), "DOL": ok("DOL", 900)})
+        d = self.decide(1000, {
+            "WIN": ok("WIN", 1000),
+            "DOL": SymbolHealth("DOL", 1000, True, True),
+        })
+        self.assertTrue(d["mini"].allowed)
+        self.assertFalse(d["pareado"].allowed)
+        self.assertIn("coverage_progress_missing", d["pareado"].reason)
+
+    def test_unproven_endpoint_cannot_delay_valid_recovery(self):
+        self.decide(900, {"WIN": ok("WIN", 900), "DOL": ok("DOL", 900)})
+        d = self.decide(1100, {
+            "WIN": ok("WIN", 1100),
+            "DOL": SymbolHealth("DOL", 1100, True, False,
+                                coverage_until_msc=1100),
+        })
+        self.assertTrue(d["mini"].allowed)
+        self.assertFalse(d["pareado"].allowed)
+        for i, cov in enumerate((1000, 1001, 1002)):
+            t = 1101 + i
+            d = self.decide(t, {"WIN": ok("WIN", t),
+                                "DOL": ok("DOL", t, cov=cov)})
+            self.assertTrue(d["mini"].allowed)
+            self.assertEqual(d["pareado"].allowed, i == 2)
+
     def test_missing_health_evidence_suspends_dependent_only(self):
         d = self.decide(0, {"WIN": ok("WIN", 0)})
         self.assertTrue(d["mini"].allowed)

@@ -109,7 +109,8 @@ class FeedSupervisor:
                 st.status, st.warmup_ok = SymbolStatus.STALE, 0
                 st.last_reason = "future_health_evidence"
                 continue
-            cov = h.coverage_until_msc
+            # A reported endpoint is not a watermark without proof.
+            cov = h.coverage_until_msc if h.coverage_proven else None
             if cov is not None and cov > h.observed_msc:
                 st.status, st.warmup_ok = SymbolStatus.STALE, 0
                 st.last_reason = "future_coverage_evidence"
@@ -131,14 +132,17 @@ class FeedSupervisor:
             if st.last_observed_msc is None or \
                     h.observed_msc > st.last_observed_msc:
                 st.last_observed_msc = h.observed_msc
-            valid = h.fresh and h.coverage_proven
+            valid = h.fresh and h.coverage_proven and cov is not None
             if regressed:
                 st.status, st.warmup_ok = SymbolStatus.STALE, 0
                 st.last_reason = "coverage_regression"
                 continue
             if not valid:
-                reason = h.reason or ("stale_feed" if not h.fresh
-                                      else "coverage_not_proven")
+                if h.fresh and h.coverage_proven:
+                    reason = "coverage_progress_missing"
+                else:
+                    reason = h.reason or ("stale_feed" if not h.fresh
+                                          else "coverage_not_proven")
                 if st.status is not SymbolStatus.STALE:
                     self.events.append((now_msc, symbol, "stale", reason))
                 st.status, st.warmup_ok, st.last_reason = (
@@ -151,9 +155,6 @@ class FeedSupervisor:
                     st.last_reason = "warmup_interrupted_global_failure"
             elif st.status is SymbolStatus.ACTIVE:
                 st.last_reason = ""
-            elif cov is None:
-                st.status, st.warmup_ok = SymbolStatus.STALE, 0
-                st.last_reason = "coverage_progress_missing"
             elif not progressing:
                 # Same coverage window re-queried: never counts, even
                 # if the query clock advanced.
