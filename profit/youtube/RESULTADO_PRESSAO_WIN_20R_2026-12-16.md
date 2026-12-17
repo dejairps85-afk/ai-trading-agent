@@ -140,3 +140,22 @@ R1: evento `Gain objective reached` e zeragem 09:09:31. A1: evento 09:11:47, zer
 
 - Conferência dos CSVs: a compra foi das 09:01:28 às 09:05:32 nas duas carteiras. Venda da R1 das 09:08:36 às 09:09:31. Venda da A1 das 09:11:35 às 09:11:48. SHA-256 R1 `a97ce67641a98d4738840809dbff6ac25e69397fc7a16c2559ae0bfab0c394a6`; A1 `f072c933b04df098a742fe67487a9f8b86e133cb3311a91ed211f2caea91af12`.
 - **05/01:** próxima fita carregada às 08:55; ambas as carteiras de risco em execução e saldos zerados antes de 09:01 de mercado. 3× confirmado. Sem corte 09:30; resultados pendentes.
+
+### 05/01/2026 — stop diário nas duas carteiras
+
+Profit Pro Simulador, Replay [R] WINFUT 20R a 3×, um contrato, sem corte 09:30. Os dois CSVs registraram os mesmos lados, horários exportados e preços (uma diferença de 1 s na coluna de duração da terceira operação).
+
+| Lado | Entrada (CSV) | Saída (CSV) | Preço entrada → saída | Bruto por carteira |
+|---|---|---|---|---:|
+| Venda | 09:03:47 | 09:05:11 | 163.255 → 163.355 | −R$20,00 |
+| Venda | 09:07:37 | 09:11:50 | 163.295 → 162.995 | +R$60,00 |
+| Venda | 09:16:44 | 09:17:20 | 162.805 → 162.905 | −R$20,00 |
+| Compra | 09:20:40 | 09:23:12 | 163.285 → 163.185 | −R$20,00 |
+| Compra | 09:34:08 | 09:41:14 | 163.550 → 163.450 | −R$20,00 |
+| Venda | 09:42:33 | 09:43:06 | 163.290 → 163.375 | −R$17,00 |
+
+- **Por carteira:** 6 operações (4 vendas / 2 compras), 1 ganho, 5 perdas, nenhum empate (16,67% de acerto). Ganhos R$60, perdas R$97, bruto −R$37; custos do Profit R$6, líquido −R$43. Recalculado a R$0,51 por contrato ida e volta: −R$40,06.
+- As duas atingiram a trava de perda às 09:43:06 pelo log; a atualização de posição, o preenchimento de saída e o cancelamento das ordens de proteção apareceram às 09:43:07. O CSV marca a saída final às 09:43:06. Nenhuma posição remanescente. A trava é um gatilho, não garantia de perda final exata. A fita foi pausada às 09:49:44, depois das duas travas.
+- Na A1, o log mostrou aviso de stop acima do mercado às 09:23:13 da fita; houve saída registrada em 163.185. Não se conclui só pelo aviso que uma posição ficou desprotegida.
+- SHA-256 dos arquivos: R1 `C5C7D775D224BC27CA0DAB93196D23C5F63787804ABB94B225F820712179EF7D`; A1 `D14CE951C410CA2AA237FF30A2F97A38D16128028409AB1950DA183A4F3F581F`.
+- **06/01:** as duas carteiras foram armadas antes de 09:01 da fita, saldos zerados e 3× confirmado. Resultado pendente. Sem ordens reais; duas metas diferentes não constituem A/B isolado.
