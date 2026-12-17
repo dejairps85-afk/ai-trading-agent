@@ -137,3 +137,6 @@ Fita pausada às 09:22:57, após as duas pausas de risco anteriores. Ambas ficar
 | A1 | 2, ambas positivas no bruto | 164.435 → 164.735 (+R$60) | 164.255 → 164.250 (+R$1) | R$61,00 | R$59,00 | R$59,98 |
 
 R1: evento `Gain objective reached` e zeragem 09:09:31. A1: evento 09:11:47, zeragem 09:11:48. Cada operação foi de 1 contrato; custo exibido pelo Profit R$2,00 por carteira para as duas operações. Após esses custos, a segunda operação da A1 fica no zero, não é um segundo ganho líquido pelo custo do painel. Total bruto R$132,00 e líquido de R$128,00 no painel ou R$129,96 ao custo de R$0,51. Dois CSVs exportados com confirmação: `QF20R-R1-RISCO-FITA-20260102.csv` e `QF20R-A1-RISCO-FITA-20260102.csv`. O gatilho de meta e o resultado final são coisas distintas. Nenhum teste do stop diário neste dia. Não é evidência de rentabilidade nem A/B isolado.
+
+- Conferência dos CSVs: a compra foi das 09:01:28 às 09:05:32 nas duas carteiras. Venda da R1 das 09:08:36 às 09:09:31. Venda da A1 das 09:11:35 às 09:11:48. SHA-256 R1 `a97ce67641a98d4738840809dbff6ac25e69397fc7a16c2559ae0bfab0c394a6`; A1 `f072c933b04df098a742fe67487a9f8b86e133cb3311a91ed211f2caea91af12`.
+- **05/01:** próxima fita carregada às 08:55; ambas as carteiras de risco em execução e saldos zerados antes de 09:01 de mercado. 3× confirmado. Sem corte 09:30; resultados pendentes.
