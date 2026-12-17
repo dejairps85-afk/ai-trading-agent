@@ -182,3 +182,19 @@ Replay do WINFUT 20R no Simulador, a 3×, um contrato por operação, sem corte 
 | A1 | 10 | +R$83,00 | R$10,00 | +R$73,00 | +R$77,90 | 2 metas, 1 stop |
 
 No líquido do Profit: R1 4 ganhos e 6 perdas; A1 3 ganhos, 6 perdas e 1 empate. A R1 tem uma sessão truncada manualmente e as metas são diferentes; esta amostra não prova superioridade de uma carteira nem valida rentabilidade futura.
+
+
+### Replay de 07/01/2026 — R1 e A1 sem proteção 40/20
+
+[R] WINFUT 20R, Simulador 3×, 1 contrato por carteira, sem corte às 09:30. Ao tocar o limite diário de R$40 de perda, ambas pausaram e zeraram às 09:33:26 no painel de eventos; houve cancelamento da ordem remanescente. O CSV marca a última execução às 09:33:25. Não ficaram posições nem ordens pendentes.
+
+| Carteira | Lado | Entrada (fita) | Saída (fita) | Preço entrada → saída | Bruto por carteira |
+|---|---|---|---|---|---:|
+| R1 e A1 | Venda | 09:04:12 | 09:20:19 | 165.950 → 166.050 | −R$20,00 |
+| R1 e A1 | Compra | 09:30:12 | 09:33:25 | 165.975 → 165.875 | −R$20,00 |
+
+Por carteira: 2 operações, 0 ganhos, 2 perdas, 0 empates; −R$40,00 bruto, R$2,00 de custos e **−R$42,00 líquido no Profit**. Com custo hipotético de R$0,51 por ida e volta, −R$41,02. O pico flutuante de aproximadamente +R$47 na primeira posição foi observado pelo usuário e não consta nos extratos; não é lucro realizado nem prova de execução alternativa.
+
+SHA-256 dos CSVs exportados: R1 `7878A423D3375316AE901B3D779FA6CE5724BAC92EAA3E2518B7293708A52C67`; A1 `BB688F874BD7BA9EB9E693C57162BE371CF12931E7ADBBFCB519B6F0A8100504`.
+
+**Experimento separado:** [R1 40/20](QF_PRESSAO_BOOK_WIN_RENKO20_R1_PROTECAO40_20.ntsl) e [A1 40/20](QF_PRESSAO_BOOK_WIN_RENKO20_A1_PROTECAO40_20.ntsl), originais intactos. Arquivos preparados, ainda não validados no compilador/replay. Para cada estratégia, comparar com ela própria na mesma fita e com mesmos custos/limites. A modificação precisa ser observada intratijolo, incluindo cancelamento/substituição e execução efetiva. Não inferir fills a partir do pico ou de OHLC.
