@@ -1,0 +1,92 @@
+// Candidata A1 rearme pos-saida. Somente Replay no Simulador; OCO no codigo.
+// Entradas apenas no ultimo tijolo. Rodar desativado ate validar no Profit.
+input
+  EnviarNoSimulador(False);
+  LimiarPressao(55);
+  LimiarRearme(53);
+  AlvoPontos(300);
+  StopPontos(100);
+  OffsetTicks(30);
+var
+  CompraOfertada, VendaOfertada, Pressao : Integer;
+  QuantidadeTotal, AgrCompra, AgrVenda : Float;
+  AgrValida : Boolean;
+  BookValido, Armado, EstavaOcupado : Boolean;
+  BarraBloqueada, BarraNeutra : Integer;
+begin
+  CompraOfertada := TotalBuyQtd;
+  VendaOfertada := TotalSellQtd;
+  QuantidadeTotal := CompraOfertada + VendaOfertada;
+  Pressao := 0;
+  BookValido := (CompraOfertada > 0) and (VendaOfertada > 0) and (QuantidadeTotal > 0);
+  if BookValido then
+  begin
+    if CompraOfertada > VendaOfertada then
+      Pressao := Round(100.0 * CompraOfertada / QuantidadeTotal)
+    else if VendaOfertada > CompraOfertada then
+      Pressao := -Round(100.0 * VendaOfertada / QuantidadeTotal);
+  end;
+  Plot(Pressao);
+  AgrCompra := AgressionVolBuy;
+  AgrVenda := AgressionVolSell;
+  AgrValida := (AgrCompra >= 0) and (AgrVenda >= 0)
+    and ((AgrCompra + AgrVenda) > 0);
+  if EnviarNoSimulador then
+  begin
+    // A primeira avaliacao sem posicao nem pendencias bloqueia o tijolo da saida.
+    if LastBarOnChart then
+    begin
+      if HasPosition or HasPendingOrders then
+      begin
+        EstavaOcupado := True;
+        Armado := False;
+        BarraBloqueada := CurrentBar;
+      end
+      else if EstavaOcupado then
+      begin
+        EstavaOcupado := False;
+        Armado := False;
+        BarraBloqueada := CurrentBar;
+      end;
+    end;
+    if IsBought then
+    begin
+      SellToCoverLimit(BuyPrice + AlvoPontos, 1);
+      SellToCoverStop(BuyPrice - StopPontos,
+                      BuyPrice - StopPontos - OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if IsSold then
+    begin
+      BuyToCoverLimit(SellPrice - AlvoPontos, 1);
+      BuyToCoverStop(SellPrice + StopPontos,
+                     SellPrice + StopPontos + OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if LastBarOnChart and (CurrentBar > BarraBloqueada)
+      and (not HasPosition) and (not HasPendingOrders)
+      and (LimiarRearme >= 50) and (LimiarRearme < LimiarPressao) then
+    begin
+      if not BookValido then
+        Armado := False
+      else if not Armado then
+      begin
+        if (Pressao >= -LimiarRearme) and (Pressao <= LimiarRearme) then
+        begin
+          BarraNeutra := CurrentBar;
+          Armado := True;
+        end;
+      end
+      else if (CurrentBar > BarraNeutra) and
+        ((Pressao > LimiarPressao) or (Pressao < -LimiarPressao)) then
+      begin
+        Armado := False;
+        BarraBloqueada := CurrentBar;
+        // Um sinal vetado consome o rearme; nao entra atrasado no mesmo movimento.
+        if AgrValida then
+        begin
+          if (Pressao > LimiarPressao) and (AgrCompra > AgrVenda) then BuyAtMarket(1)
+          else if (Pressao < -LimiarPressao) and (AgrVenda > AgrCompra) then SellShortAtMarket(1);
+        end;
+      end;
+    end;
+  end;
+end;
