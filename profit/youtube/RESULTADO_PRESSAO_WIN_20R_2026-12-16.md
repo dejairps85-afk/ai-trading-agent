@@ -221,3 +221,17 @@ SHA-256 dos CSVs exportados: R1 `7878A423D3375316AE901B3D779FA6CE5724BAC92EAA3E2
 Ambas pararam no limite de perda, zeradas e sem ordens pendentes. O valor configurado não é garantia de teto líquido. O evento da cópia às 10:08:11 lista o limite de perda e aviso temporário de conexão, com reconexão registrada às 10:08:12. Na primeira venda, o log registra alvo original em 165.645 e gatilho de stop original em 166.045 às 09:04:13.406; a saída de compra foi preenchida em 165.845 às 09:07:34.958, com a outra ordem cancelada na mesma fração de segundo. O resultado é compatível com proteção em +R$20, mas o instante exato do remanejamento do stop não aparece no extrato de eventos consultado. A primeira operação melhorou na cópia, porém a carteira fez mais operações e não terminou com resultado diário melhor. Para isolar seu efeito, comparar OCO nativa idêntica com o recurso ligado e desligado em outras fitas.
 
 CSV das operações, SHA-256: original `C0DDA4CB9B9BD866FDA3F55254D18655ACA4993139D97924DC12E5448349DE09`; OCO + proteção `8F134953DEC55D13CA763BF57B5D20F18295FA5B3B2D7078AA999A367C033E57`. Extrato final de eventos preservado na VM, SHA-256 `C78B5B4A4CD5FBE02EE11306B60DD3289AC4A168ACA61EB41012E0C54795E121`. Próximo replay: 08/01/2026, as duas carteiras confirmadas ativas e sem posição antes de 08:56 da fita, a 3×. Nenhuma ordem real.
+
+
+### Replay de 08/01/2026 — R1 original × R1 com Auto Breakeven nativo
+
+Mesma configuração de 07/01: [R] WINFUT 20R, Simulador a 3×, 1 contrato por vez e mesma lógica de entrada; sem corte às 09:30. As duas carteiras fizeram duas vendas, ambas perdedoras, e pararam por risco, sem posição nem ordens pendentes.
+
+| Versões | Entrada/saída original (CSV, relógio da fita) | Entrada/saída com OCO (log de execução) | Preços | Bruto por carteira |
+|---|---|---|---|---:|
+| Ambas, venda 1 | 09:03:51 → 09:04:15 | 09:03:52.570 → 09:04:16.546 | 163.875 → 163.975 | −R$20 |
+| Ambas, venda 2 | 09:13:00 → 09:15:06 | 09:13:00.224 → 09:15:06.541 | 163.980 → 164.080 | −R$20 |
+
+Por carteira: **−R$40 bruto, R$2 de custos e −R$42 líquidos no Profit** (−R$41,02 no cenário de R$0,51 por ida e volta). Não houve evidência de mudança das saídas nesta fita: o log nativo confirma as duas execuções nos gatilhos dos stops iniciais, 163.975 e 164.080. Não inferimos que o gatilho de proteção tenha sido alcançado ou não a partir dos preenchimentos.
+
+Evidências preservadas: painel de operações por carteira, CSV original com SHA-256 `012DAC331742770BE88A688C821DFDD12398174CC81C220BA4592063F2563008` e log nativo com SHA-256 `98171A59C2231BEB16A1F3E1C217C607A962336FB9BC41496164B9191EB4DE10`. O log nativo também contém o replay anterior e foi filtrado pela data desta sessão. Não foi isolado um CSV separado das operações da cópia; seus preenchimentos foram confirmados no painel e no log. As duas versões já iniciaram 09/01, zeradas antes de 08:56 da fita e a 3×. Nenhuma ordem real.
