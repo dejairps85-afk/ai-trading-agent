@@ -126,3 +126,14 @@ Validar: pressão contínua após saída não reentra, perda do book não rearma
 ### Novo protocolo: janeiro em ordem, sem recorte às 09h30
 
 O resultado de 13/01 acima é um recorte separado. Por solicitação do usuário, a nova sequência voltou a 02/01 (primeiro pregão testado no mês), mantendo início às 09:01 e estendendo a janela até o fim da fita (23:59 no painel), sem pausa às 09:30. Duas carteiras Sim do `[R] WINFUT` 20R, 1/1, em 3×: `QFR1Meta70Stop40` (+R$70/−R$40) e `QFA1Meta60Stop40` (+R$60/−R$40), com a opção de zerar e pausar nos dois limites por carteira. Ambas confirmadas em execução antes das 09:01 da fita de 02/01. Originais mantidas pausadas. A fita só troca depois de ambas concluídas e com evidência preservada; metas diferentes impedem atribuir o resultado somente à diferença de sinal. Resultados ainda pendentes.
+
+### 02/01/2026 — as duas metas dispararam no Profit
+
+Fita pausada às 09:22:57, após as duas pausas de risco anteriores. Ambas ficaram sem posição; eventos registraram o cancelamento das ordens de proteção que sobraram.
+
+| Carteira | Operações fechadas | Compra: entrada → saída | Venda: entrada → saída | Bruto | Líquido Profit | Líquido a R$0,51/op. |
+|---|---:|---|---|---:|---:|---:|
+| R1 | 2, ambas positivas no bruto | 164.435 → 164.735 (+R$60) | 164.415 → 164.360 (+R$11) | R$71,00 | R$69,00 | R$69,98 |
+| A1 | 2, ambas positivas no bruto | 164.435 → 164.735 (+R$60) | 164.255 → 164.250 (+R$1) | R$61,00 | R$59,00 | R$59,98 |
+
+R1: evento `Gain objective reached` e zeragem 09:09:31. A1: evento 09:11:47, zeragem 09:11:48. Cada operação foi de 1 contrato; custo exibido pelo Profit R$2,00 por carteira para as duas operações. Após esses custos, a segunda operação da A1 fica no zero, não é um segundo ganho líquido pelo custo do painel. Total bruto R$132,00 e líquido de R$128,00 no painel ou R$129,96 ao custo de R$0,51. Dois CSVs exportados com confirmação: `QF20R-R1-RISCO-FITA-20260102.csv` e `QF20R-A1-RISCO-FITA-20260102.csv`. O gatilho de meta e o resultado final são coisas distintas. Nenhum teste do stop diário neste dia. Não é evidência de rentabilidade nem A/B isolado.
