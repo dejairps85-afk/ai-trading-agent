@@ -1,0 +1,166 @@
+"""Clear Demo order dispatch for a single autonomous pilot attempt.
+
+No process starts when imported. Caller must supply a fresh, persisted inference,
+a configured exact demo binding, and an independently verified session clock.
+An uncertain attempt is not retried, even with a new signal or after a restart.
+Position lifecycle/recovery belongs to the integrating process.
+"""
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_FLOOR
+from math import isfinite
+from pathlib import PureWindowsPath
+from sqlite3 import connect
+from typing import NamedTuple
+
+from gate import Context, reject
+
+MINI = "WDOF27"
+FULL = "DOLF27"
+SERVER = "ClearInvestimentos-DEMO"
+CLOCK_SHIFT = 10800
+PEG = timezone(timedelta(hours=-3))  # Valid only for pinned session below.
+SESSION = "2026-12-17"
+MAGIC = 26121755
+# Conservative reservation includes stop distance, spread, estimated fees and
+# extra price movement. It is not a guarantee against gaps or slippage.
+RISK_CENT = 6500
+
+
+class Result(NamedTuple):
+    status: str
+    retcode: int | None = None
+    order: int | None = None
+    deal: int | None = None
+
+
+@dataclass(frozen=True)
+class Inputs:
+    signal: object
+    mini_input_utc: float
+    full_input_utc: float
+    clock_verified: bool
+
+
+class Blocked(Exception):
+    pass
+
+
+class Dispatcher:
+    def __init__(self, api, login, ledger, clock, *, terminal_path, armed=False):
+        if type(login) is not int or login <= 0 or str(ledger) in ("", ":memory:"):
+            raise ValueError("exact demo login and persistent ledger required")
+        self.api, self.login, self.ledger, self.clock = api, login, ledger, clock
+        self.terminal_path = PureWindowsPath(terminal_path)
+        if not self.terminal_path.is_absolute():
+            raise ValueError("dedicated terminal path required")
+        self.armed = armed is True
+
+    def _account(self):
+        a, t = self.api.account_info(), self.api.terminal_info()
+        if not a or not t or not t.connected:
+            raise Blocked("disconnected")
+        if (a.server.casefold() != SERVER.casefold() or a.trade_mode != 0
+                or a.login != self.login or a.currency != "BRL"
+                or PureWindowsPath(t.path) != self.terminal_path):
+            raise Blocked("not_verified_demo")
+        if not (a.trade_allowed and a.trade_expert and t.trade_allowed) or t.tradeapi_disabled:
+            raise Blocked("trade_disabled")
+
+    def _ready(self, inputs):
+        self._account()
+        p, o = self.api.positions_get(), self.api.orders_get()
+        if p is None or o is None:
+            raise Blocked("state_unknown")
+        if p or o:
+            raise Blocked("not_flat")
+        now = self.clock()
+        if not isfinite(now):
+            raise Blocked("bad_clock")
+        local = datetime.fromtimestamp(now, PEG)
+        if local.date().isoformat() != SESSION or not 9 * 60 + 15 <= local.hour * 60 + local.minute < 13 * 60 + 55:
+            raise Blocked("outside_authorized_session")
+        if inputs.clock_verified is not True:
+            raise Blocked("unverified_clock")
+        for s, stamp in ((MINI, inputs.mini_input_utc), (FULL, inputs.full_input_utc)):
+            if not isfinite(stamp) or not 0 <= now - stamp <= 2:
+                raise Blocked("stale_input_" + s)
+        q = self.api.symbol_info_tick(MINI)
+        if not q or not all(isfinite(n) and n > 0 for n in (q.bid, q.ask)):
+            raise Blocked("invalid_quote")
+        if not 0 <= q.ask - q.bid <= 1 or any(round(n * 2) != n * 2 for n in (q.bid, q.ask)):
+            raise Blocked("invalid_spread_or_grid")
+        m = self.api.symbol_info(MINI)
+        if (not m or not m.visible or m.trade_mode != 4 or m.trade_tick_size != .5
+                or m.trade_stops_level * m.point > 4 or not m.filling_mode & 1
+                or m.order_mode & 49 != 49
+                or not m.volume_min <= 1 <= m.volume_max or m.volume_step != 1):
+            raise Blocked("broker_protection_or_contract_unverified")
+        start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        deals = self.api.history_deals_get(start, datetime.fromtimestamp(now, timezone.utc))
+        if deals is None:
+            raise Blocked("daily_history_unavailable")
+        # Never count cash credits as strategy profit. Reserve extra costs on each
+        # closed deal for the admission gate only; this is not a P&L report.
+        daily = Decimal(0)
+        for d in deals:
+            if d.type in (0, 1):
+                for n in (d.profit, d.commission, d.swap, d.fee):
+                    if not isfinite(n):
+                        raise Blocked("invalid_daily_history")
+                    daily += Decimal(str(n))
+                if d.entry != 0:
+                    daily -= Decimal("2.40")
+        daily_cents = int((daily * 100).to_integral_value(rounding=ROUND_FLOOR))
+        reason = reject(Context(True, True, True, now, q.time_msc / 1000 + CLOCK_SHIFT,
+                                0, 0, daily_cents, RISK_CENT, True, True), inputs.signal)
+        if reason:
+            raise Blocked(reason)
+        return q
+
+    def submit(self, inputs):
+        if not self.armed:
+            return Result("disabled")
+        try:
+            q = self._ready(inputs)
+            buy = inputs.signal.side == 1
+            request = dict(action=self.api.TRADE_ACTION_DEAL, symbol=MINI, volume=1.0,
+                           type=self.api.ORDER_TYPE_BUY if buy else self.api.ORDER_TYPE_SELL,
+                           price=q.ask if buy else q.bid, sl=q.bid-4 if buy else q.ask+4,
+                           tp=q.ask+4 if buy else q.bid-4, deviation=0,
+                           type_filling=self.api.ORDER_FILLING_FOK,
+                           type_time=self.api.ORDER_TIME_DAY, magic=MAGIC, comment="qf_demo_53")
+            chk = self.api.order_check(request)
+            if chk is None or chk.retcode != 0:
+                return Result("order_check_rejected", getattr(chk, "retcode", None))
+            with connect(self.ledger) as db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE IF NOT EXISTS demo_pilot (slot INTEGER PRIMARY KEY CHECK(slot=1), signal_key TEXT NOT NULL, state TEXT NOT NULL)")
+                cur = db.execute("INSERT OR IGNORE INTO demo_pilot VALUES (1, ?, 'reserved')",
+                                 (inputs.signal.key,))
+                if not cur.rowcount:
+                    return Result("already_reserved")
+            try:
+                fresh = self._ready(inputs)
+                if (fresh.bid, fresh.ask) != (q.bid, q.ask):
+                    raise Blocked("quote_changed_after_check")
+                self._account()
+                now = self.clock()
+                if not all(isfinite(t) and 0 <= now-t <= 2 for t in
+                           (fresh.time_msc/1000+CLOCK_SHIFT, inputs.mini_input_utc,
+                            inputs.full_input_utc, inputs.signal.persisted_utc)
+                           ) or not now < inputs.signal.deadline_utc:
+                    raise Blocked("expired_before_send")
+            except Blocked:
+                # In this branch the code has not called the broker's send.
+                with connect(self.ledger) as db:
+                    db.execute("DELETE FROM demo_pilot WHERE slot=1 AND state='reserved'")
+                raise
+            reply = self.api.order_send(request)
+            if reply is None:
+                return Result("send_unknown_do_not_retry")
+            with connect(self.ledger) as db:
+                db.execute("UPDATE demo_pilot SET state=? WHERE slot=1", (str(reply.retcode),))
+            return Result("broker_reply_reconcile", reply.retcode, reply.order, reply.deal)
+        except Blocked as exc:
+            return Result(str(exc))
