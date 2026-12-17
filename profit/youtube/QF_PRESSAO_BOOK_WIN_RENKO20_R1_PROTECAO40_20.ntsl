@@ -1,0 +1,88 @@
+// Variante experimental WINFUT, 1 contrato, somente Replay no Simulador.
+// +200 pontos brutos arma protecao de +100 pontos brutos; sem OCO externa.
+// QFPressao20RFiltro R1. Replay no Simulador; nao combinar com OCO externa.
+// Entradas apenas no ultimo tijolo. Rodar desativado ate validar no Profit.
+input
+  EnviarNoSimulador(False);
+  LimiarPressao(55);
+  LimiarRearme(53);
+  AlvoPontos(300);
+  StopPontos(100);
+  OffsetTicks(30);
+  UsarProtecaoLucro(True);
+  GatilhoLucroPontos(200);
+  PisoLucroPontos(100);
+var
+  CompraOfertada, VendaOfertada, Pressao : Integer;
+  QuantidadeTotal : Float;
+  BookValido, Armado : Boolean;
+  BarraBloqueada, BarraNeutra : Integer;
+  ProtecaoArmada, ProtecaoValida : Boolean;
+  StopAtual : Float;
+begin
+  CompraOfertada := TotalBuyQtd;
+  VendaOfertada := TotalSellQtd;
+  QuantidadeTotal := CompraOfertada + VendaOfertada;
+  Pressao := 0;
+  BookValido := (CompraOfertada > 0) and (VendaOfertada > 0) and (QuantidadeTotal > 0);
+  if BookValido then
+  begin
+    if CompraOfertada > VendaOfertada then
+      Pressao := Round(100.0 * CompraOfertada / QuantidadeTotal)
+    else if VendaOfertada > CompraOfertada then
+      Pressao := -Round(100.0 * VendaOfertada / QuantidadeTotal);
+  end;
+  Plot(Pressao);
+  ProtecaoValida := UsarProtecaoLucro and (PisoLucroPontos > 0)
+    and (PisoLucroPontos < GatilhoLucroPontos) and (GatilhoLucroPontos < AlvoPontos);
+  if EnviarNoSimulador then
+  begin
+    if not HasPosition then ProtecaoArmada := False;
+    if HasPosition or HasPendingOrders then
+    begin
+      Armado := False;
+      BarraBloqueada := CurrentBar;
+    end;
+    if IsBought then
+    begin
+      SellToCoverLimit(BuyPrice + AlvoPontos, 1);
+      if ProtecaoValida and (Close >= BuyPrice + GatilhoLucroPontos) then
+        ProtecaoArmada := True;
+      StopAtual := BuyPrice - StopPontos;
+      if ProtecaoArmada then StopAtual := BuyPrice + PisoLucroPontos;
+      SellToCoverStop(StopAtual, StopAtual - OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if IsSold then
+    begin
+      BuyToCoverLimit(SellPrice - AlvoPontos, 1);
+      if ProtecaoValida and (Close <= SellPrice - GatilhoLucroPontos) then
+        ProtecaoArmada := True;
+      StopAtual := SellPrice + StopPontos;
+      if ProtecaoArmada then StopAtual := SellPrice - PisoLucroPontos;
+      BuyToCoverStop(StopAtual, StopAtual + OffsetTicks * MinPriceIncrement, 1);
+    end
+    else if LastBarOnChart and (CurrentBar > BarraBloqueada)
+      and (not HasPosition) and (not HasPendingOrders)
+      and (LimiarRearme >= 50) and (LimiarRearme < LimiarPressao) then
+    begin
+      if not BookValido then
+        Armado := False
+      else if not Armado then
+      begin
+        if (Pressao >= -LimiarRearme) and (Pressao <= LimiarRearme) then
+        begin
+          BarraNeutra := CurrentBar;
+          Armado := True;
+        end;
+      end
+      else if (CurrentBar > BarraNeutra) and
+        ((Pressao > LimiarPressao) or (Pressao < -LimiarPressao)) then
+      begin
+        Armado := False;
+        BarraBloqueada := CurrentBar;
+        if Pressao > LimiarPressao then BuyAtMarket(1)
+        else SellShortAtMarket(1);
+      end;
+    end;
+  end;
+end;
