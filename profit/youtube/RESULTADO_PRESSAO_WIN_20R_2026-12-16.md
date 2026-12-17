@@ -361,3 +361,18 @@ No Simulador [R] WINFUT 20R, 1 contrato e Replay a 3×, a R1 original bateu a me
 - Nativa: **3 operações identificadas (2 ganhos, 1 perda)**, +R$60 bruto, **+R$57 estimados** a R$1 por operação ou **+R$58,47 recalculados** a R$0,51. Não são saldos finais do painel. A primeira saída de +R$20 é compatível com a proteção; não comprova isoladamente seu efeito.
 - Evidência: eventos exportados e conferidos por SHA-256: original `R1F0116.csv` `D9B4DAB138ADED9C9A3B6AD356B3D57B5C465B1641F65AF1637254E3ED117DC2`; nativa `R1E0116.csv` `CA10F3038026DC11C7C94E2FA8991D9D05203DC5E808622A808EF7E9BA59E10F`.
 - A data fica **fora do acumulado pareado de pregões completos**. Nenhuma ordem real.
+
+### 19/01/2026: ambas atingiram o limite de perda
+
+Replay no Simulador, [R] WINFUT 20R, 1 contrato, 3×. Ambas ficaram **Paused/Risk e zeradas, sem ordens**, após **2 operações perdedoras cada**. Em cada versão: **−R$40 bruto, R$2 de custos e −R$42 líquido Profit**, ou −R$41,02 a R$0,51 por contrato fechado.
+
+| Versão | Lado | Entrada → saída (horário da fita) | Preços | Bruto |
+|---|---|---|---|---:|
+| Original | Compra | 09:01:04.973 → 09:01:39.215 | 166.115 → 166.015 | −R$20 |
+| Original | Venda | 09:02:24.737 → 09:02:45.974 | 165.730 → 165.830 | −R$20 |
+| Nativa | Compra | 09:01:05.111 → 09:01:39.215 | 166.115 → 166.015 | −R$20 |
+| Nativa | Venda | 09:02:24.905 → 09:02:45.938 | 165.730 → 165.830 | −R$20 |
+
+Preços idênticos e saídas no stop inicial. O limite de perda foi registrado às 09:02:45.977 na original e às 09:02:45.944 na nativa. Evidência: painel da automação e CSVs de eventos, pois o Perfil de Desempenho da versão nativa não mostrou as operações nessa consulta. SHA-256: `R1F0119.csv` `468F1521EC8BD194BF5B8D0930440CD8DC42CE8A641B37B7E7F559BA633C192E`; `R1E0119.csv` `8176F0AF0B08D0E30249FC8F80CCF21C4111D1000B63D1BCC88051F9A4F68E37`.
+
+**Acumulado de 8 pregões completos, excluindo 16/01:** original, 19 operações (4 ganhos, 15 perdas), −R$95 bruto, −R$114 líquido Profit, −R$104,69 a R$0,51; nativa, 34 (13 ganhos, 21 perdas), +R$31 bruto, −R$3 líquido Profit, +R$13,66 a R$0,51. Metas: 2/8 original e 3/8 nativa. A diferença não isola o Auto Breakeven. A fita de 20/01 começou com ambas as versões zeradas e a 3× antes da abertura. Nenhuma ordem real.
