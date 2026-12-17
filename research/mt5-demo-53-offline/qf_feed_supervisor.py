@@ -32,11 +32,11 @@ class ModelSpec:
 @dataclass(frozen=True)
 class SymbolHealth:
     symbol: str
-    observed_msc: int        # when this health evidence was observed
+    observed_msc: int        # observation timestamp (UTC epoch ms)
     fresh: bool              # own inputs within freshness at cutoff
     coverage_proven: bool    # documented coverage proof up to cutoff
     reason: str = ""
-    coverage_until_msc: int = None  # watermark: coverage proven until here
+    coverage_until_msc: int = None  # UTC epoch ms, no later than observation
 
 
 @dataclass(frozen=True)
@@ -93,7 +93,8 @@ class FeedSupervisor:
         """Causal gate decision at now_msc.
 
         health: dict symbol -> SymbolHealth. Evidence observed after
-        now_msc is future data and is refused for that symbol.
+        now_msc, or coverage ending after its observation, is refused
+        for that symbol. All timestamps share the same UTC epoch.
         """
         gfail = global_health.failure()
         # Absence of evidence interrupts any warmup in progress.
@@ -109,6 +110,10 @@ class FeedSupervisor:
                 st.last_reason = "future_health_evidence"
                 continue
             cov = h.coverage_until_msc
+            if cov is not None and cov > h.observed_msc:
+                st.status, st.warmup_ok = SymbolStatus.STALE, 0
+                st.last_reason = "future_coverage_evidence"
+                continue
             regressed = (
                 cov is not None and st.max_coverage_until_msc is not None
                 and cov < st.max_coverage_until_msc) or (

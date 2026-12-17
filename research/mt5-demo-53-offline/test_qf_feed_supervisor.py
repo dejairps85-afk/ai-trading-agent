@@ -78,6 +78,28 @@ class TestFeedSupervisor(unittest.TestCase):
         self.assertIn("future_health_evidence", d["pareado"].reason)
         self.assertTrue(d["mini"].allowed)
 
+    def test_future_coverage_isolated_and_cannot_poison_recovery(self):
+        for decision_time in (1000, 1500):
+            with self.subTest(decision_time=decision_time):
+                self.sup = FeedSupervisor(MODELS, warmup_checks=3)
+                self.decide(900, {"WIN": ok("WIN", 900),
+                                  "DOL": ok("DOL", 900)})
+                d = self.decide(decision_time, {
+                    "WIN": ok("WIN", decision_time),
+                    "DOL": ok("DOL", 1000, cov=1001),
+                })
+                self.assertFalse(d["pareado"].allowed)
+                self.assertTrue(d["mini"].allowed)
+                self.assertIn("future_coverage_evidence", d["pareado"].reason)
+                # The first legitimate coverage ends before the rejected
+                # watermark. All three legitimate windows must count.
+                for i, cov in enumerate((1000, 1001, 1002)):
+                    t = decision_time + i + 1
+                    d = self.decide(t, {"WIN": ok("WIN", t),
+                                        "DOL": ok("DOL", t, cov=cov)})
+                    self.assertTrue(d["mini"].allowed)
+                    self.assertEqual(d["pareado"].allowed, i == 2)
+
     def test_missing_health_evidence_suspends_dependent_only(self):
         d = self.decide(0, {"WIN": ok("WIN", 0)})
         self.assertTrue(d["mini"].allowed)
