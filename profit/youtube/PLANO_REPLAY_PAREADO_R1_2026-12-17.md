@@ -11,3 +11,7 @@ O acumulado de [9 pregões completos até 20/01/2026](https://github.com/dejairp
 - R$20 é um nível de stop, não lucro garantido. Não promover com um pregão positivo ou com encerramento não verificado.
 
 Planejamento verificado contra os relatórios existentes. **Neste registro não houve novo Replay, alteração de código ou ordem.**
+
+## Conferência dos arquivos antes de montar as carteiras
+
+O [arquivo genérico de OCO externa](./QF_PRESSAO_BOOK_WIN_RENKO20.ntsl) não é a R1: usa limiar 53 e não tem o rearme 55/53. Já a [R1 com filtro](./QF_PRESSAO_BOOK_WIN_RENKO20_FILTRO_R1.ntsl) e a [variante NTSL 40/20](./QF_PRESSAO_BOOK_WIN_RENKO20_R1_PROTECAO40_20.ntsl) enviam alvo/stop no código. Nenhum desses três arquivos deve ser usado, sem adaptação e conferência, como R1 de entrada pura com OCO nativa. No Profit, conferir se já existe a cópia R1 de entrada pura usada no comparativo anterior. Se não existir, preparar cópia isolada, preservar integralmente entradas/rearme e validar no Editor antes de iniciar as duas carteiras. Usar essa **mesma** cópia nas duas. Esta revisão foi estática; não implica que o Profit tenha compilado ou executado a variante.
