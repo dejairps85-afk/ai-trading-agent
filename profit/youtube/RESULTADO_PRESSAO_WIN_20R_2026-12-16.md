@@ -343,3 +343,21 @@ O log nativo registra o limite às 09:05:45.244. As duas saídas ocorreram no n�
 SHA-256 na VM: `R1A0115.csv` `9EF5D8FA9BEB1DC8812421986D7B54E6B067AD7A413C42DF009DCC967E6A35D6`; `R1B0115.csv` `A8273DBA137251273F3BADE54DF6F086605B2E989F74ACD7077C367927C3DAED`; `R1E0115.csv` `6DA8FA8C1F6F488B78C4D96E254340D7F97E7A77A12FF96FAE307300590EB168`.
 
 Acumulado de sete pregões: **original**, 17 operações (4 ganhos, 13 perdas), −R$55 bruto, −R$72 líquido Profit, −R$63,67 a R$0,51; **nativa**, 32 (13 ganhos, 19 perdas), +R$71 bruto, +R$39 líquido Profit, +R$54,68 no mesmo cenário. Metas em 2/7 e 3/7, respectivamente. Ainda não é um teste isolado de Auto Breakeven. A fita de 16/01 iniciou com as duas carteiras em execução, zeradas antes de 08:56 e a 3×. Nenhuma ordem real.
+
+### 16/01/2026: meta da original confirmada; comparativo interrompido
+
+No Simulador [R] WINFUT 20R, 1 contrato e Replay a 3×, a R1 original bateu a meta, zerou e exibiu **+R$65 líquido Profit**. A versão com OCO nativa e Auto Breakeven 40/20 ainda rodava na mesma consulta. Na reconexão seguinte, o Profit já mostrava a fita descarregada, as duas carteiras pausadas e o painel de operações zerado. Não foi possível confirmar a causa do encerramento nem meta/stop da nativa. Os eventos exportados preservaram três entradas e três saídas por versão.
+
+| Versão | Lado | Entrada → saída (horário da fita) | Preços | Bruto |
+|---|---|---|---|---:|
+| Original | Compra | 09:03:57.324 → 09:15:13.371 | 167.685 → 167.985 | +R$60 |
+| Original | Venda | 10:09:53.221 → 10:10:47.800 | 167.380 → 167.480 | −R$20 |
+| Original | Venda | 10:55:06.580 → 10:56:41.362 | 166.950 → 166.810 | +R$28 |
+| Nativa | Compra | 09:03:57.207 → 09:09:57.144 | 167.685 → 167.785 | +R$20 |
+| Nativa | Venda | 10:09:53.221 → 10:10:47.800 | 167.380 → 167.480 | −R$20 |
+| Nativa | Venda | 10:55:06.559 → 11:01:19.626 | 166.950 → 166.650 | +R$60 |
+
+- Original: **3 operações (2 ganhos, 1 perda)**, +R$68 bruto, R$3 de custos no painel, +R$65 líquido Profit e +R$66,47 a R$0,51. Meta registrada às 10:56:40.873.
+- Nativa: **3 operações identificadas (2 ganhos, 1 perda)**, +R$60 bruto, **+R$57 estimados** a R$1 por operação ou **+R$58,47 recalculados** a R$0,51. Não são saldos finais do painel. A primeira saída de +R$20 é compatível com a proteção; não comprova isoladamente seu efeito.
+- Evidência: eventos exportados e conferidos por SHA-256: original `R1F0116.csv` `D9B4DAB138ADED9C9A3B6AD356B3D57B5C465B1641F65AF1637254E3ED117DC2`; nativa `R1E0116.csv` `CA10F3038026DC11C7C94E2FA8991D9D05203DC5E808622A808EF7E9BA59E10F`.
+- A data fica **fora do acumulado pareado de pregões completos**. Nenhuma ordem real.
