@@ -21,7 +21,8 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from demo_dispatch import Dispatcher, Inputs, MAGIC, MINI, SERVER
+from demo_dispatch import (Dispatcher, Inputs, MAGIC, MINI, SERVER,
+                           parse_authorized_session)
 from gate import Signal, DIRECTIONAL_MODEL, DIRECTIONAL_TARGET, EXPERIMENT_CUT
 
 SCHEMA = """
@@ -339,8 +340,8 @@ def main():
                          "no default session exists")
     ap.add_argument("--poll-seconds", type=float, default=1.0)
     a = ap.parse_args()
-    if a.armed_demo and not a.authorized_session:
-        ap.error("--authorized-session YYYY-MM-DD is required with "
+    if a.armed_demo and parse_authorized_session(a.authorized_session) is None:
+        ap.error("--authorized-session YYYY-MM-DD in the reviewed B3 pilot calendar is required with "
                  "--armed-demo (fail-closed: no default session)")
     import MetaTrader5 as mt5  # VM only; never imported in fixture tests
     if not mt5.initialize(path=a.terminal_executable):
