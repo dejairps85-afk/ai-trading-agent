@@ -1,0 +1,119 @@
+"""Attach causal coverage checks to the MT5 producer before inference.
+
+No broker calls. A caller must supply documented coverage evidence; a tick,
+empty query, or local clock is not that evidence. Each record is handled
+once by the producer. Start with a fresh prospective journal.
+"""
+from dataclasses import dataclass, field
+from math import isfinite
+
+from qf_dol_watermark import CoverageProof, evaluate
+from qf_feed_supervisor import FeedSupervisor, GlobalHealth, ModelSpec, SymbolHealth
+
+
+@dataclass(frozen=True)
+class CoverageSnapshot:
+    global_health: GlobalHealth
+    proofs: dict = field(default_factory=dict)
+    ticks: dict = field(default_factory=dict)
+    latest_event_msc: dict = field(default_factory=dict)
+
+
+def install_feed_gate(runner, *, model_dependencies, snapshot,
+                      warmup_checks=3):
+    """Wrap the exact record hook called by Mt5ShadowRunner.poll().
+
+    snapshot(cutoff_msc, decision_msc) must return provenance-backed
+    evidence available as of decision_msc, using the independently
+    verified UTC timebase, including per-symbol recent tick timestamps.
+    """
+    if runner.prospective is not True:
+        raise ValueError("prospective_runner_required")
+    if getattr(runner, "_qf_feed_gate_installed", False):
+        raise ValueError("feed_gate_already_installed")
+    if set(model_dependencies) != set(runner.models) or any(
+        not deps or not set(deps) <= {runner.mini, runner.full}
+        for deps in model_dependencies.values()
+    ):
+        raise ValueError("explicit_dependencies_required_for_every_model")
+    models = [ModelSpec(name, tuple(deps))
+              for name, deps in model_dependencies.items()]
+    symbols = {symbol for model in models for symbol in model.depends_on}
+    supervisor = FeedSupervisor(models, warmup_checks=warmup_checks)
+    original = runner._closed_bin_records
+    prior_segment = runner.connection_segment
+
+    def checked():
+        nonlocal supervisor, prior_segment
+        records = original()
+        if runner.connection_segment != prior_segment:
+            # Do not grant a reconnect a clean ACTIVE state.
+            supervisor.evaluate(0, {
+                s: SymbolHealth(s, 0, False, False, "new_connection_segment", None)
+                for s in symbols
+            }, GlobalHealth(connection_ok=False))
+            prior_segment = runner.connection_segment
+        for record in records:
+            reasons = {}
+            try:
+                now = runner.clock()
+                cutoff = record["feature_cutoff_epoch"]
+                target = record["target_start_epoch"]
+                if not all(isfinite(t) for t in (now, cutoff, target)):
+                    raise ValueError("invalid_timestamps")
+                now_ms, cutoff_ms = int(now * 1000), int(cutoff * 1000)
+                if not cutoff <= now < target:
+                    supervisor.evaluate(now_ms, {}, GlobalHealth(clock_ok=False))
+                    reasons = {m.name: "outside_causal_window" for m in models}
+                else:
+                    view = snapshot(cutoff_ms, now_ms)
+                    if not isinstance(view, CoverageSnapshot) or not isinstance(
+                        view.global_health, GlobalHealth
+                    ):
+                        raise ValueError("invalid_coverage_snapshot")
+                    health = {}
+                    for symbol in symbols:
+                        proof = view.proofs.get(symbol)
+                        if proof is not None and (
+                            not isinstance(proof, CoverageProof)
+                            or type(proof.covered_until_msc) is not int
+                            or type(proof.received_msc) is not int
+                            or not 0 < proof.covered_until_msc <= proof.received_msc
+                            or not proof.source
+                            or proof.guarantee_documented is not True
+                        ):
+                            proof = None
+                        wd = evaluate(symbol, cutoff_ms - 1, now_ms,
+                                      view.ticks.get(symbol, ()), proof)
+                        # Require coverage through the complete half-open bin.
+                        if proof is not None and proof.covered_until_msc < cutoff_ms:
+                            wd.ready, wd.reason = False, "coverage_gap_before_cutoff"
+                        stamp = view.latest_event_msc.get(symbol)
+                        fresh = type(stamp) is int and 0 <= now_ms - stamp <= 2000
+                        good = wd.ready and fresh
+                        health[symbol] = SymbolHealth(
+                            symbol, proof.received_msc if good else now_ms,
+                            fresh, wd.ready,
+                            "stale_input" if wd.ready and not fresh else wd.reason,
+                            proof.covered_until_msc if good else None)
+                    for choice in supervisor.evaluate(now_ms, health, view.global_health):
+                        if not choice.allowed:
+                            reasons[choice.model] = choice.reason
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+                supervisor.evaluate(0, {}, GlobalHealth(connection_ok=False))
+                reasons = {m.name: "coverage_evidence_unavailable" for m in models}
+            features = dict(record.get("features") or {})
+            for model in reasons:
+                features[model] = None
+            record["features"] = features
+            record["quality"] = dict(record.get("quality") or {}, feed_gate={
+                name: {"allowed": name not in reasons,
+                       "reason": reasons.get(name, "ok")}
+                for name in model_dependencies
+            })
+        return records
+
+    runner._closed_bin_records = checked
+    runner._qf_feed_gate_installed = True
+    return runner
+
