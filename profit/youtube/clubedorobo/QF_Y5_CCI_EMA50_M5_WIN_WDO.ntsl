@@ -1,0 +1,89 @@
+// QF-Y5 CCI gatilhos + EMA50 M5 WIN/WDO (conceito generico, CCI manual)
+// SOMENTE SIMULADOR - HabilitarSimulador(False) por padrao.
+// Grafico M5 WIN/WDO. Sinal em barra fechada [1], entrada a mercado na barra seguinte.
+// Regras genericas proprias inspiradas em conceitos publicos; sem codigo protegido.
+
+input
+  HabilitarSimulador(False);
+  AtivoQF(1); Contratos(1); MaxOperacoesDia(3);
+  PerdaMaxDiaReais(250.0); HorizonteMin(60);
+  TickWIN(5.0); GanhoWIN(300); StopWIN(150); FolgaStopWIN(10.0);
+  TickWDO(0.5); GanhoWDO(15); StopWDO(7.5); FolgaStopWDO(1.0);
+  PeriodoCCI(14); GatilhoCCI(100.0); PeriodoTendencia(50);
+  InicioQF(915); FimEntradas(1345); Zerar(1400);
+
+var
+  fechamento1QF, fechamentoAtualQF, maxima1QF, minima1QF : Float;
+  tickQF, ganhoQF, stopQF, folgaQF, valorPontoQF : Float;
+  precoEntradaQF, resultadoDiaQF, resultadoTradeQF : Float;
+  sinal, tradesHoje, diaControle, ultimaBarraOrdem : Integer;
+  minutoAtual, minutoEntrada, dataAtualQF, horaAtualQF, data1QF, hora1QF : Integer;
+  haviaPosicao, estavaComprado, parametrosOK, perdaOK, dadosOK : Boolean;
+  emaTendQF, emaTend1QF, tpQF, mediaTpQF, desvioQF, cciQF, cci1QF, cci2QF, somaQF : Float;
+
+begin
+  dataAtualQF:=Date; data1QF:=Date[1]; horaAtualQF:=Time; hora1QF:=Time[1];
+  fechamento1QF:=Close[1]; fechamentoAtualQF:=Close;
+  maxima1QF:=High[1]; minima1QF:=Low[1];
+  if AtivoQF=1 then begin tickQF:=TickWIN; ganhoQF:=GanhoWIN; stopQF:=StopWIN; folgaQF:=FolgaStopWIN; valorPontoQF:=0.20; end
+  else begin tickQF:=TickWDO; ganhoQF:=GanhoWDO; stopQF:=StopWDO; folgaQF:=FolgaStopWDO; valorPontoQF:=10.0; end;
+  minutoAtual:=TimeToMinutes(horaAtualQF); sinal:=0; dadosOK:=False;
+  parametrosOK:=((AtivoQF=1) or (AtivoQF=2)) and (Contratos>=1) and (MaxOperacoesDia>=1) and (PerdaMaxDiaReais>0) and (HorizonteMin>=1) and (tickQF>0) and (ganhoQF>=tickQF) and (stopQF>=tickQF) and (folgaQF>=0) and (InicioQF<FimEntradas) and (FimEntradas<Zerar);
+  emaTendQF:=MediaExp(PeriodoTendencia,Close); emaTend1QF:=emaTendQF[1];
+  // CCI manual: TP=(H+L+C)/3; CCI=(TP-mediaTP14)/(0.015*desvioMedio14)
+  tpQF:=(High+Low+Close)/3.0;
+  somaQF:=tpQF[1]+tpQF[2]+tpQF[3]+tpQF[4]+tpQF[5]+tpQF[6]+tpQF[7]+tpQF[8]+tpQF[9]+tpQF[10]+tpQF[11]+tpQF[12]+tpQF[13]+tpQF[14];
+  mediaTpQF:=somaQF/14.0;
+  desvioQF:=(Abs(tpQF[1]-mediaTpQF)+Abs(tpQF[2]-mediaTpQF)+Abs(tpQF[3]-mediaTpQF)+Abs(tpQF[4]-mediaTpQF)+Abs(tpQF[5]-mediaTpQF)+Abs(tpQF[6]-mediaTpQF)+Abs(tpQF[7]-mediaTpQF)+Abs(tpQF[8]-mediaTpQF)+Abs(tpQF[9]-mediaTpQF)+Abs(tpQF[10]-mediaTpQF)+Abs(tpQF[11]-mediaTpQF)+Abs(tpQF[12]-mediaTpQF)+Abs(tpQF[13]-mediaTpQF)+Abs(tpQF[14]-mediaTpQF))/14.0;
+  if desvioQF>0 then cci1QF:=(tpQF[1]-mediaTpQF)/(0.015*desvioQF) else cci1QF:=0;
+  somaQF:=tpQF[2]+tpQF[3]+tpQF[4]+tpQF[5]+tpQF[6]+tpQF[7]+tpQF[8]+tpQF[9]+tpQF[10]+tpQF[11]+tpQF[12]+tpQF[13]+tpQF[14]+tpQF[15];
+  mediaTpQF:=somaQF/14.0;
+  desvioQF:=(Abs(tpQF[2]-mediaTpQF)+Abs(tpQF[3]-mediaTpQF)+Abs(tpQF[4]-mediaTpQF)+Abs(tpQF[5]-mediaTpQF)+Abs(tpQF[6]-mediaTpQF)+Abs(tpQF[7]-mediaTpQF)+Abs(tpQF[8]-mediaTpQF)+Abs(tpQF[9]-mediaTpQF)+Abs(tpQF[10]-mediaTpQF)+Abs(tpQF[11]-mediaTpQF)+Abs(tpQF[12]-mediaTpQF)+Abs(tpQF[13]-mediaTpQF)+Abs(tpQF[14]-mediaTpQF)+Abs(tpQF[15]-mediaTpQF))/14.0;
+  if desvioQF>0 then cci2QF:=(tpQF[2]-mediaTpQF)/(0.015*desvioQF) else cci2QF:=0;
+  cciQF:=cci1QF;
+  dadosOK:=(CurrentBar>80) and (data1QF=dataAtualQF) and (hora1QF>=InicioQF) and (emaTend1QF>0);
+  // Gatilho: CCI sai de -100 para cima acima da EMA50; espelho em +100 abaixo.
+  if dadosOK and parametrosOK then begin
+    if (cci2QF<=-GatilhoCCI) and (cci1QF>-GatilhoCCI) and (fechamento1QF>emaTend1QF) then sinal:=1
+    else if (cci2QF>=GatilhoCCI) and (cci1QF<GatilhoCCI) and (fechamento1QF<emaTend1QF) then sinal:=-1;
+  end;
+
+  Plot(sinal); Plot2(cci1QF); Plot3(emaTend1QF); Plot4(tradesHoje); Plot5(resultadoDiaQF);
+  if diaControle <> dataAtualQF then begin
+    diaControle:=dataAtualQF; tradesHoje:=0; resultadoDiaQF:=0;
+    ultimaBarraOrdem:=-1; minutoEntrada:=-1; precoEntradaQF:=0;
+  end;
+  if HasPosition and (not haviaPosicao) then begin
+    minutoEntrada:=minutoAtual; estavaComprado:=IsBought;
+    if IsBought then precoEntradaQF:=BuyPrice else precoEntradaQF:=SellPrice;
+  end;
+  if (not HasPosition) and haviaPosicao then begin
+    if precoEntradaQF>0 then begin
+      if estavaComprado then resultadoTradeQF:=(fechamentoAtualQF-precoEntradaQF)*valorPontoQF*Contratos
+      else resultadoTradeQF:=(precoEntradaQF-fechamentoAtualQF)*valorPontoQF*Contratos;
+      resultadoDiaQF:=resultadoDiaQF+resultadoTradeQF;
+    end;
+    ultimaBarraOrdem:=CurrentBar; minutoEntrada:=-1; precoEntradaQF:=0;
+  end;
+  haviaPosicao:=HasPosition; perdaOK:=resultadoDiaQF>-PerdaMaxDiaReais;
+  if HabilitarSimulador and parametrosOK then begin
+    if (horaAtualQF>=Zerar) or (horaAtualQF<InicioQF) or (not perdaOK) then begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+      ultimaBarraOrdem:=CurrentBar;
+    end else if HasPosition then begin
+      if (minutoEntrada<0) or (minutoAtual-minutoEntrada>=HorizonteMin) then begin
+        CancelPendingOrders; ClosePosition; ultimaBarraOrdem:=CurrentBar;
+      end else if IsBought then begin
+        SellToCoverLimit(BuyPrice+ganhoQF,Contratos);
+        SellToCoverStop(BuyPrice-stopQF,BuyPrice-stopQF-folgaQF,Contratos);
+      end else if IsSold then begin
+        BuyToCoverLimit(SellPrice-ganhoQF,Contratos);
+        BuyToCoverStop(SellPrice+stopQF,SellPrice+stopQF+folgaQF,Contratos);
+      end;
+    end else if (horaAtualQF>=InicioQF) and (horaAtualQF<=FimEntradas) and dadosOK and perdaOK and (sinal<>0) and (tradesHoje<MaxOperacoesDia) and (CurrentBar<>ultimaBarraOrdem) and (not HasPendingOrders) then begin
+      if sinal=1 then begin BuyAtMarket(Contratos); tradesHoje:=tradesHoje+1; ultimaBarraOrdem:=CurrentBar; end
+      else if sinal=-1 then begin SellShortAtMarket(Contratos); tradesHoje:=tradesHoje+1; ultimaBarraOrdem:=CurrentBar; end;
+    end;
+  end;
+end;
