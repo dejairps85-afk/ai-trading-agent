@@ -1,12 +1,16 @@
 """Clear Demo order dispatch for a single autonomous pilot attempt.
 
 No process starts when imported. Caller must supply a fresh, persisted inference,
-a configured exact demo binding, and an independently verified session clock.
+a configured exact demo binding, an explicitly authorized session date
+(``authorized_session``, America/Sao_Paulo) and an independently verified
+session clock. There is no default or hardcoded session: a missing, invalid,
+weekend or non-matching authorized date blocks dispatch (fail-closed).
 An uncertain attempt is not retried, even with a new signal or after a restart.
 Position lifecycle/recovery belongs to the integrating process.
 """
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_FLOOR
 from math import isfinite
 from pathlib import PureWindowsPath
@@ -20,8 +24,7 @@ MINI = "WDOF27"
 FULL = "DOLF27"
 SERVER = "ClearInvestimentos-DEMO"
 CLOCK_SHIFT = 10800
-PEG = timezone(timedelta(hours=-3))  # Valid only for pinned session below.
-SESSION = "2026-12-17"
+SESSION_TZ = ZoneInfo("America/Sao_Paulo")
 MAGIC = 26121755
 # Conservative reservation includes stop distance, spread, estimated fees and
 # extra price movement. It is not a guarantee against gaps or slippage.
@@ -47,11 +50,36 @@ class Blocked(Exception):
     pass
 
 
+def parse_authorized_session(value):
+    """Return the authorized session date, or None when not authorizable.
+
+    Accepts a ``datetime.date`` (not ``datetime``) or a strict ISO
+    ``YYYY-MM-DD`` string. Missing/invalid values and weekend dates return
+    None so dispatch stays blocked instead of guessing a session.
+    """
+    if type(value) is date:
+        parsed = value
+    elif type(value) is str:
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.isoformat() != value:
+            return None
+    else:
+        return None
+    if parsed.weekday() >= 5:  # Saturday/Sunday: no B3 session to authorize.
+        return None
+    return parsed
+
+
 class Dispatcher:
-    def __init__(self, api, login, ledger, clock, *, terminal_path, armed=False):
+    def __init__(self, api, login, ledger, clock, *, terminal_path,
+                 authorized_session=None, armed=False):
         if type(login) is not int or login <= 0 or str(ledger) in ("", ":memory:"):
             raise ValueError("exact demo login and persistent ledger required")
         self.api, self.login, self.ledger, self.clock = api, login, ledger, clock
+        self.authorized_session = parse_authorized_session(authorized_session)
         self.terminal_path = PureWindowsPath(terminal_path)
         if not self.terminal_path.is_absolute():
             raise ValueError("dedicated terminal path required")
@@ -78,8 +106,11 @@ class Dispatcher:
         now = self.clock()
         if not isfinite(now):
             raise Blocked("bad_clock")
-        local = datetime.fromtimestamp(now, PEG)
-        if local.date().isoformat() != SESSION or not 9 * 60 + 15 <= local.hour * 60 + local.minute < 13 * 60 + 55:
+        local = datetime.fromtimestamp(now, SESSION_TZ)
+        if (self.authorized_session is None
+                or local.date() != self.authorized_session
+                or local.weekday() >= 5
+                or not 9 * 60 + 15 <= local.hour * 60 + local.minute < 13 * 60 + 55):
             raise Blocked("outside_authorized_session")
         if inputs.clock_verified is not True:
             raise Blocked("unverified_clock")

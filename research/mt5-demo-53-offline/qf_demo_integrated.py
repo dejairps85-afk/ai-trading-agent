@@ -52,6 +52,7 @@ def _db(path):
 class IntegratedRunner:
     def __init__(self, api, *, login, ledger, terminal_data_path=None,
                  terminal_path=None, clock=time.time, armed=False,
+                 authorized_session=None,
                  clock_verified=False, poll_seconds=1.0,
                  max_supervise_seconds=900):
         data_path = terminal_data_path or terminal_path
@@ -61,7 +62,9 @@ class IntegratedRunner:
         self.poll = poll_seconds; self.max_supervise = max_supervise_seconds
         self.clock_verified = clock_verified is True
         self.dispatcher = Dispatcher(api, login, ledger, clock,
-                                     terminal_path=data_path, armed=armed)
+                                     terminal_path=data_path,
+                                     authorized_session=authorized_session,
+                                     armed=armed)
         with _db(self.ledger) as db:
             with db:
                 db.execute("PRAGMA synchronous=FULL")
@@ -330,8 +333,15 @@ def main():
                     help="operator assertion: session clock independently verified")
     ap.add_argument("--armed-demo", action="store_true",
                     help="explicitly arm Clear Demo dispatch; default shadow")
+    ap.add_argument("--authorized-session", default=None,
+                    help="authorized session date YYYY-MM-DD "
+                         "(America/Sao_Paulo); required with --armed-demo, "
+                         "no default session exists")
     ap.add_argument("--poll-seconds", type=float, default=1.0)
     a = ap.parse_args()
+    if a.armed_demo and not a.authorized_session:
+        ap.error("--authorized-session YYYY-MM-DD is required with "
+                 "--armed-demo (fail-closed: no default session)")
     import MetaTrader5 as mt5  # VM only; never imported in fixture tests
     if not mt5.initialize(path=a.terminal_executable):
         raise SystemExit(f"MT5 initialize failed: {mt5.last_error()}")
@@ -339,6 +349,7 @@ def main():
         runner = IntegratedRunner(
             mt5, login=a.login, ledger=a.ledger,
             terminal_data_path=a.terminal_data_path, armed=a.armed_demo,
+            authorized_session=a.authorized_session,
             clock_verified=a.clock_verified, poll_seconds=a.poll_seconds)
         print(runner.run_forever(a.signal_journal), flush=True)
     except KeyboardInterrupt:

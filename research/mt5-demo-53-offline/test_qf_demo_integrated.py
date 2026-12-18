@@ -29,7 +29,7 @@ class Integrated(unittest.TestCase):
         self.write_native(probability=0.53,persisted=NOW-.4)
         self.api=Api()
         self.runner=IntegratedRunner(self.api,login=777,ledger=self.ledger,
-            terminal_data_path=TERMINAL,clock=lambda:NOW,armed=True,clock_verified=True,poll_seconds=0.01,max_supervise_seconds=0.05)
+            terminal_data_path=TERMINAL,clock=lambda:NOW,armed=True,authorized_session="2026-12-17",clock_verified=True,poll_seconds=0.01,max_supervise_seconds=0.05)
 
     def write_native(self,probability=0.53,persisted=None,prospective=True,eligible=True,key="2026-12-17|123"):
         persisted=NOW-.4 if persisted is None else persisted
@@ -51,7 +51,7 @@ class Integrated(unittest.TestCase):
     def test_restart_no_duplicate(self):
         self.assertEqual(self.runner.run_once(self.journal),"closed_reconciled_flat")
         r2=IntegratedRunner(self.api,login=777,ledger=self.ledger,
-            terminal_data_path=TERMINAL,clock=lambda:NOW,armed=True,clock_verified=True,poll_seconds=0.01,max_supervise_seconds=0.05)
+            terminal_data_path=TERMINAL,clock=lambda:NOW,armed=True,authorized_session="2026-12-17",clock_verified=True,poll_seconds=0.01,max_supervise_seconds=0.05)
         # Closed state allows reading signal, Dispatcher slot blocks duplicate.
         self.assertEqual(r2.run_once(self.journal),"waiting_duplicate_signal")
         self.assertEqual(len(self.api.sent),1)

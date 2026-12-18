@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from demo_dispatch import Dispatcher, Inputs
+from demo_dispatch import Dispatcher, Inputs, parse_authorized_session
 from gate import Signal, DIRECTIONAL_MODEL, DIRECTIONAL_TARGET
 
 TERMINAL = r"D:\demo-only-terminal"
@@ -48,12 +48,12 @@ class Demo(unittest.TestCase):
         self.addCleanup(self.d.cleanup)
         self.p=Path(self.d.name)/"dispatch.sqlite"
         self.a=Stub()
-        self.x=Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,armed=True)
+        self.x=Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,authorized_session="2026-12-17",armed=True)
     def test_buy_and_restart(self):
         self.assertEqual(self.x.submit(INPUT).retcode,10009)
         self.assertEqual(self.a.sent[0]["type"],0)
         self.assertEqual(self.a.sent[0]["sl"],5696)
-        x=Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,armed=True)
+        x=Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,authorized_session="2026-12-17",armed=True)
         self.assertEqual(x.submit(replace(INPUT,signal=replace(SIG,key="other"))).status,"already_reserved")
         self.assertEqual(len(self.a.sent),1)
     def test_sell(self):
@@ -90,7 +90,7 @@ class Demo(unittest.TestCase):
             self.a.pending=state
             self.assertEqual(self.x.submit(INPUT).status,want)
     def test_disabled_default(self):
-        self.assertEqual(Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL).submit(INPUT).status,"disabled")
+        self.assertEqual(Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,authorized_session="2026-12-17").submit(INPUT).status,"disabled")
     def test_aged_quote(self):
         self.a.q.time_msc -= 1100
         self.assertEqual(self.x.submit(INPUT).status,"stale_quote")
@@ -98,11 +98,46 @@ class Demo(unittest.TestCase):
         self.a.history=[NS(type=1,profit=-190,commission=0,swap=0,fee=0,entry=1)]
         self.assertEqual(self.x.submit(INPUT).status,"daily_loss_budget")
 
+    def _dispatcher(self, authorized_session, clock=lambda: NOW):
+        return Dispatcher(self.a,777,self.p,clock,terminal_path=TERMINAL,
+                          authorized_session=authorized_session,armed=True)
+    def test_missing_authorized_session_blocks(self):
+        x=Dispatcher(self.a,777,self.p,lambda:NOW,terminal_path=TERMINAL,armed=True)
+        self.assertEqual(x.submit(INPUT).status,"outside_authorized_session")
+        self.assertFalse(self.a.checked or self.a.sent)
+    def test_invalid_authorized_session_blocks(self):
+        for bad in ("", "17/12/2026", "2026-2-7", "2026-13-01", 20261217, None):
+            self.assertIsNone(parse_authorized_session(bad), bad)
+            self.assertEqual(self._dispatcher(bad).submit(INPUT).status,
+                             "outside_authorized_session")
+        self.assertFalse(self.a.checked or self.a.sent)
+    def test_old_authorized_session_blocks(self):
+        self.assertEqual(self._dispatcher("2026-12-16").submit(INPUT).status,
+                         "outside_authorized_session")
+        self.assertFalse(self.a.sent)
+    def test_future_authorized_session_blocks(self):
+        self.assertEqual(self._dispatcher("2026-12-18").submit(INPUT).status,
+                         "outside_authorized_session")
+        self.assertFalse(self.a.sent)
+    def test_weekend_authorized_session_blocks(self):
+        # 2026-12-19 is a Saturday: even a matching clock stays blocked.
+        sat=datetime(2026,12,19,14,tzinfo=timezone.utc).timestamp()
+        self.a.q.time_msc=int((sat-1-10800)*1000)
+        sig=replace(SIG,persisted_utc=sat-.4,deadline_utc=sat+1)
+        inp=Inputs(sig,sat-.8,sat-1.4,True)
+        x=self._dispatcher("2026-12-19",clock=lambda:sat)
+        self.assertEqual(x.submit(inp).status,"outside_authorized_session")
+        self.assertFalse(self.a.checked or self.a.sent)
+    def test_authorized_session_accepts_date_object(self):
+        from datetime import date
+        x=self._dispatcher(date(2026,12,17))
+        self.assertEqual(x.submit(INPUT).retcode,10009)
+
     def test_wrong_terminal(self):
         self.a.t.path = r"D:\another-terminal"
         self.assertEqual(self.x.submit(INPUT).status,"not_verified_demo")
     def test_final_freshness_after_checks(self):
         times = iter((NOW, NOW, NOW+2))
-        x=Dispatcher(self.a,777,self.p,lambda:next(times),terminal_path=TERMINAL,armed=True)
+        x=Dispatcher(self.a,777,self.p,lambda:next(times),terminal_path=TERMINAL,authorized_session="2026-12-17",armed=True)
         self.assertEqual(x.submit(INPUT).status,"expired_before_send")
         self.assertFalse(self.a.sent)
