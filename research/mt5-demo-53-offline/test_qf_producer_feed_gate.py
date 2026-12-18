@@ -2,12 +2,13 @@
 import unittest
 from types import SimpleNamespace
 from qf_feed_supervisor import GlobalHealth
-from qf_dol_watermark import CoverageProof
+from qf_dol_watermark import CoverageProof, Tick
 from qf_mt5_calibration_shadow import Mt5ShadowRunner, _fixture_model, shadow_inference
 from qf_producer_feed_gate import CoverageSnapshot, install_feed_gate
 
 class ProducerGateTest(unittest.TestCase):
-    def run_fixture(self, *, flags=GlobalHealth(), p='good', stamp=33310500, now=33310.5):
+    def run_fixture(self, *, flags=GlobalHealth(), p='good', stamp=33310500,
+                    now=33310.5, late=False):
         manifest = _fixture_model("qf008-rf-classifier-v1", "paired_original")
         models = {'pair': (manifest, manifest["manifest_sha256"])}
         rec = {"key":"s|33300","session":"s","bin":33300,
@@ -22,7 +23,8 @@ class ProducerGateTest(unittest.TestCase):
             if p != 'missing':
                 proof['DOL']=CoverageProof('DOL',cutoff-(p=='gap'),
                     decision+(p=='future'),'fixture',p!='undocumented')
-            return CoverageSnapshot(flags, proof, {}, {'WDO':33310500,'DOL':stamp})
+            ticks = {'DOL': [Tick('DOL', cutoff-500, decision+1, True)]} if late else {}
+            return CoverageSnapshot(flags, proof, ticks, {'WDO':33310500,'DOL':stamp})
         install_feed_gate(runner, model_dependencies={'pair':('WDO','DOL')}, snapshot=snapshot)
         records=runner._closed_bin_records()
         class Journal:
@@ -85,3 +87,34 @@ class ProducerGateTest(unittest.TestCase):
         self.assertEqual(runner.prediction_log[0]['type'],'abstention')
         self.assertIn('no_coverage_proof',runner.prediction_log[0]['quality']['feed_gate']['pair']['reason'])
         self.assertEqual(result['funnel']['journal']['acks'],1)
+
+    def test_trade_in_window_arrived_after_decision(self):
+        self.blocked('late_tick_in_window',late=True)
+
+    def test_watermark_regression_blocks_otherwise_valid_record(self):
+        clock = [33310.5]
+        cutoff = [33310]
+        coverage = [33310500]
+        def record():
+            return [{"feature_cutoff_epoch":cutoff[0],
+                     "target_start_epoch":cutoff[0]+1,
+                     "features":{"pair":[0]}}]
+        runner = SimpleNamespace(prospective=True,models={'pair':None},mini='WDO',
+            full='DOL',_closed_bin_records=record,clock=lambda:clock[0],
+            connection_segment=1)
+        def snapshot(cutoff_ms, now_ms):
+            proofs = {s: CoverageProof(s,coverage[0],now_ms,'fixture',True)
+                      for s in ('WDO','DOL')}
+            return CoverageSnapshot(GlobalHealth(),proofs,{},
+                                    {'WDO':now_ms,'DOL':now_ms})
+        install_feed_gate(runner,model_dependencies={'pair':('WDO','DOL')},
+                          snapshot=snapshot)
+        first = runner._closed_bin_records()[0]
+        self.assertTrue(first['quality']['feed_gate']['pair']['allowed'])
+        # Same bin with a newer observation but an older (still otherwise
+        # sufficient) coverage horizon must not pass as healthy.
+        clock[0] = 33310.7
+        coverage[0] = 33310300
+        second = runner._closed_bin_records()[0]
+        self.assertIsNone(second['features']['pair'])
+        self.assertIn('coverage_regression',second['quality']['feed_gate']['pair']['reason'])
