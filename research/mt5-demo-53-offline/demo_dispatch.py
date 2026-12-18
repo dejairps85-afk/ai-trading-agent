@@ -4,7 +4,8 @@ No process starts when imported. Caller must supply a fresh, persisted inference
 a configured exact demo binding, an explicitly authorized session date
 (``authorized_session``, America/Sao_Paulo) and an independently verified
 session clock. There is no default or hardcoded session: a missing, invalid,
-weekend or non-matching authorized date blocks dispatch (fail-closed).
+date outside the reviewed B3 pilot calendar, or non-matching date blocks
+dispatch (fail-closed).
 An uncertain attempt is not retried, even with a new signal or after a restart.
 Position lifecycle/recovery belongs to the integrating process.
 """
@@ -25,6 +26,13 @@ FULL = "DOLF27"
 SERVER = "ClearInvestimentos-DEMO"
 CLOCK_SHIFT = 10800
 SESSION_TZ = ZoneInfo("America/Sao_Paulo")
+# Bounded pilot calendar for listed derivatives, Brasília local dates.
+# Review and refresh before the next pilot period; no weekday fallback.
+# B3 2026 calendar and 02 Dec holiday notice: no exchange sessions on
+# 24/25/31 Dec or 01 Jan. January is wholly outside this pilot release.
+B3_PILOT_SESSIONS = frozenset(
+    date(2026, 12, day) for day in (17, 18, 21, 22, 23, 28, 29, 30)
+)
 MAGIC = 26121755
 # Conservative reservation includes stop distance, spread, estimated fees and
 # extra price movement. It is not a guarantee against gaps or slippage.
@@ -54,8 +62,8 @@ def parse_authorized_session(value):
     """Return the authorized session date, or None when not authorizable.
 
     Accepts a ``datetime.date`` (not ``datetime``) or a strict ISO
-    ``YYYY-MM-DD`` string. Missing/invalid values and weekend dates return
-    None so dispatch stays blocked instead of guessing a session.
+    ``YYYY-MM-DD`` string. Missing/invalid values and dates outside the
+    reviewed calendar return None instead of guessing a session.
     """
     if type(value) is date:
         parsed = value
@@ -68,7 +76,7 @@ def parse_authorized_session(value):
             return None
     else:
         return None
-    if parsed.weekday() >= 5:  # Saturday/Sunday: no B3 session to authorize.
+    if parsed not in B3_PILOT_SESSIONS:
         return None
     return parsed
 
@@ -109,7 +117,7 @@ class Dispatcher:
         local = datetime.fromtimestamp(now, SESSION_TZ)
         if (self.authorized_session is None
                 or local.date() != self.authorized_session
-                or local.weekday() >= 5
+                or local.date() not in B3_PILOT_SESSIONS
                 or not 9 * 60 + 15 <= local.hour * 60 + local.minute < 13 * 60 + 55):
             raise Blocked("outside_authorized_session")
         if inputs.clock_verified is not True:
