@@ -30,6 +30,17 @@ MAGIC = 26121755
 # extra price movement. It is not a guarantee against gaps or slippage.
 RISK_CENT = 6500
 
+# MT5 TRADE_RETCODE_* values that mean the request was refused and no order or
+# position exists. Anything else (10008 placed, 10009 done, 10010 partial,
+# 10011 error, 10012 timeout, 10031 no connection, unknown codes) may have
+# reached the market and must be reconciled against positions/orders/history.
+REJECTED_RETCODES = frozenset(
+    {10004, 10006, 10007, 10013, 10014, 10015, 10016, 10017, 10018, 10019,
+     10020, 10021, 10022, 10024, 10026, 10027, 10028, 10029, 10030, 10032,
+     10033, 10034, 10035, 10036, 10038, 10039, 10040, 10041, 10042, 10043,
+     10044, 10045, 10046})
+DONE_RETCODE = 10009
+
 
 class Result(NamedTuple):
     status: str
@@ -44,6 +55,10 @@ class Inputs:
     mini_input_utc: float
     full_input_utc: float
     clock_verified: bool
+    # End of the model's target window (UTC epoch). When set, the integrating
+    # process closes the position at this time; None keeps the legacy
+    # behaviour of waiting for the broker-side stop/target only.
+    exit_deadline_utc: float | None = None
 
 
 class Blocked(Exception):
@@ -199,3 +214,43 @@ class Dispatcher:
             return Result("broker_reply_reconcile", reply.retcode, reply.order, reply.deal)
         except Blocked as exc:
             return Result(str(exc))
+
+    def close_position(self, position):
+        """Close one of this pilot's own positions at market (demo only).
+
+        Only a position carrying this pilot's magic number, symbol and size is
+        ever touched; foreign positions are refused. Requires the dispatcher
+        to be armed and the same demo-account checks as entry. The caller
+        confirms the exit afterwards from position and deal history.
+        """
+        if not self.armed:
+            return Result("disabled")
+        try:
+            self._account()
+        except Blocked as exc:
+            return Result(str(exc))
+        ticket = getattr(position, "ticket", None)
+        if (getattr(position, "magic", None) != MAGIC
+                or getattr(position, "symbol", None) != MINI
+                or float(getattr(position, "volume", 0)) != 1.0
+                or type(ticket) is not int):
+            return Result("not_our_position")
+        q = self.api.symbol_info_tick(MINI)
+        if not q or not all(isfinite(n) and n > 0 for n in (q.bid, q.ask)):
+            return Result("invalid_quote")
+        is_long = getattr(position, "type", 0) == getattr(
+            self.api, "POSITION_TYPE_BUY", 0)
+        request = dict(action=self.api.TRADE_ACTION_DEAL, symbol=MINI,
+                       volume=1.0, position=ticket,
+                       type=self.api.ORDER_TYPE_SELL if is_long else self.api.ORDER_TYPE_BUY,
+                       price=q.bid if is_long else q.ask, deviation=0,
+                       type_filling=self.api.ORDER_FILLING_FOK,
+                       type_time=self.api.ORDER_TIME_DAY, magic=MAGIC,
+                       comment="qf_demo_exit")
+        chk = self.api.order_check(request)
+        if chk is None or chk.retcode != 0:
+            return Result("close_check_rejected", getattr(chk, "retcode", None))
+        reply = self.api.order_send(request)
+        if reply is None:
+            return Result("close_send_unknown")
+        return Result("broker_reply_reconcile", reply.retcode, reply.order, reply.deal)

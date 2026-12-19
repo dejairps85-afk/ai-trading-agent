@@ -21,14 +21,15 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from demo_dispatch import Dispatcher, Inputs, MAGIC, MINI, SERVER
+from demo_dispatch import (DONE_RETCODE, REJECTED_RETCODES, Dispatcher, Inputs,
+                           MAGIC, MINI, SERVER)
 from gate import Signal, DIRECTIONAL_MODEL, DIRECTIONAL_TARGET, EXPERIMENT_CUT
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS integrated_state(
  id INTEGER PRIMARY KEY CHECK(id=1), signal_key TEXT, phase TEXT NOT NULL,
  order_id INTEGER, deal_id INTEGER, position_id INTEGER, detail TEXT,
- updated_utc REAL NOT NULL);
+ updated_utc REAL NOT NULL, exit_deadline REAL);
 CREATE TABLE IF NOT EXISTS integrated_journal(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc REAL NOT NULL,
  signal_key TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);
@@ -54,12 +55,16 @@ class IntegratedRunner:
                  terminal_path=None, clock=time.time, armed=False,
                  authorized_session=None,
                  clock_verified=False, poll_seconds=1.0,
-                 max_supervise_seconds=900):
+                 max_supervise_seconds=900, exit_slack_seconds=0.0,
+                 max_close_attempts=5):
         data_path = terminal_data_path or terminal_path
         if not data_path:
             raise ValueError("terminal_data_path required (terminal_info.path)")
         self.api = api; self.ledger = str(ledger); self.clock = clock
         self.poll = poll_seconds; self.max_supervise = max_supervise_seconds
+        self.exit_slack = exit_slack_seconds
+        self.max_close_attempts = max_close_attempts
+        self._close_attempts = {}
         self.clock_verified = clock_verified is True
         self.dispatcher = Dispatcher(api, login, ledger, clock,
                                      terminal_path=data_path,
@@ -69,6 +74,11 @@ class IntegratedRunner:
             with db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.executescript(SCHEMA)
+                try:  # ledgers created before the exit deadline existed
+                    db.execute("ALTER TABLE integrated_state"
+                               " ADD COLUMN exit_deadline REAL")
+                except sqlite3.OperationalError:
+                    pass
 
     def _log(self, key, event, detail):
         with _db(self.ledger) as db:
@@ -86,17 +96,55 @@ class IntegratedRunner:
                 "SELECT signal_key,phase,order_id,deal_id,position_id,detail"
                 " FROM integrated_state WHERE id=1").fetchone()
 
+    def _exit_deadline(self, key):
+        """Deadline stored for this signal only; never inherited across keys."""
+        with _db(self.ledger) as db:
+            row = db.execute("SELECT exit_deadline, signal_key"
+                             " FROM integrated_state WHERE id=1").fetchone()
+        return row[0] if row and row[1] == key else None
+
     def _set_state(self, key, phase, order=None, deal=None, position=None,
-                   detail=""):
+                   detail="", exit_deadline=None):
+        if exit_deadline is None:  # keep the deadline stored for this signal
+            exit_deadline = self._exit_deadline(key)
         with _db(self.ledger) as db:
             with db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("INSERT OR REPLACE INTO integrated_state"
-                           " VALUES(1,?,?,?,?,?,?,?)",
+                           "(id,signal_key,phase,order_id,deal_id,position_id,"
+                           "detail,updated_utc,exit_deadline)"
+                           " VALUES(1,?,?,?,?,?,?,?,?)",
                            (key, phase, order, deal, position, detail,
-                            self.clock()))
+                            self.clock(), exit_deadline))
         self._log(key, phase, {"order": order, "deal": deal,
                                "position": position, "detail": detail})
+
+    def _position_from_deal(self, deal):
+        """Position id of the entry deal, so a fast open/close is still seen."""
+        if not deal:
+            return None
+        try:
+            deals = self.api.history_deals_get(ticket=deal)
+        except Exception:
+            return None
+        for d in deals or ():
+            if getattr(d, "ticket", None) == deal:
+                return getattr(d, "position_id", None) or None
+        return None
+
+    def _flatten(self, key, position, reason):
+        """Try to close our own position. None = close order accepted."""
+        n = self._close_attempts.get(key, 0)
+        if n >= self.max_close_attempts:
+            return "close_attempts_exhausted"
+        self._close_attempts[key] = n + 1
+        res = self.dispatcher.close_position(position)
+        self._log(key, "flatten_attempt",
+                  dict(res._asdict(), reason=reason, attempt=n + 1))
+        if res.status == "broker_reply_reconcile" \
+                and res.retcode not in REJECTED_RETCODES:
+            return None
+        return res.status
 
     def _processed(self, key):
         with _db(self.ledger) as db:
@@ -183,7 +231,7 @@ class IntegratedRunner:
                      float(e["probability"]), persisted, target_start, True)
         # Paired features require mini+full bins closed at cutoff: the
         # cutoff is the proven input timestamp for both sources.
-        return Inputs(sig, cutoff, cutoff, clock_verified is True)
+        return Inputs(sig, cutoff, cutoff, clock_verified is True, deadline)
 
     def _positions(self):
         p, o = self.api.positions_get(), self.api.orders_get()
@@ -208,14 +256,23 @@ class IntegratedRunner:
                 return d
         return False
 
-    def supervise(self, key, position_ticket=None):
+    def supervise(self, key, position_ticket=None, exit_deadline=None):
         deadline = self.clock() + self.max_supervise
         seen_ticket = position_ticket
+        if exit_deadline is None:
+            exit_deadline = self._exit_deadline(key)
         polls = 0
         max_polls = max(1, int(self.max_supervise / max(self.poll, 0.001)) + 2)
         while True:
             polls += 1
             if polls > max_polls or self.clock() > deadline:
+                # Last resort before giving up: do not leave our own position
+                # open just because supervision ran out of time.
+                pos, _ = self._positions()
+                for p in pos or ():
+                    if getattr(p, "magic", None) == MAGIC \
+                            and getattr(p, "symbol", None) == MINI:
+                        self._flatten(key, p, "supervise_timeout")
                 self._set_state(key, "uncertain_supervise_timeout",
                                 position=seen_ticket)
                 return "uncertain_supervise_timeout"
@@ -246,12 +303,27 @@ class IntegratedRunner:
                 seen_ticket = getattr(p, "ticket", None)
                 if not (getattr(p, "sl", 0) > 0 and getattr(p, "tp", 0) > 0
                         and float(getattr(p, "volume", 0)) == 1.0):
+                    # Never keep an unprotected position: close it, then let
+                    # the next poll confirm flat from the exit deal.
+                    failed = self._flatten(key, p, "unprotected_position")
+                    if failed is None:
+                        time.sleep(self.poll)
+                        continue
                     self._set_state(key, "uncertain_unprotected_position",
-                                    position=seen_ticket)
+                                    position=seen_ticket, detail=failed)
                     return "uncertain_unprotected_position"
                 self._set_state(key, "position_protected",
                                 position=seen_ticket,
                                 detail=f"sl={p.sl} tp={p.tp}")
+                # Time stop: the model predicts one window, so the trade ends
+                # with it instead of waiting for the broker-side bracket.
+                if exit_deadline is not None \
+                        and self.clock() >= exit_deadline + self.exit_slack:
+                    failed = self._flatten(key, p, "time_exit")
+                    if failed is not None:
+                        self._set_state(key, "uncertain_time_exit_failed",
+                                        position=seen_ticket, detail=failed)
+                        return "uncertain_time_exit_failed"
             elif seen_ticket is not None and not orders:
                 exit_deal = self._exit_deal_confirmed(seen_ticket)
                 if exit_deal:
@@ -277,6 +349,7 @@ class IntegratedRunner:
         except (ValueError, KeyError, TypeError) as exc:
             self._log(None, "waiting_no_eligible_signal", {"error": str(exc)})
             return "waiting_no_eligible_signal"
+        t_read = self.clock()
         sig = inputs.signal
         if self._processed(sig.key):
             return "waiting_duplicate_signal"
@@ -287,15 +360,42 @@ class IntegratedRunner:
             self._mark_processed(sig.key, "abstain")
             return "abstain"
         self._set_state(sig.key, "signal_persisted",
-                        detail=f"p={sig.probability} side={sig.side}")
+                        detail=f"p={sig.probability} side={sig.side}",
+                        exit_deadline=inputs.exit_deadline_utc)
         result = self.dispatcher.submit(inputs)
-        self._log(sig.key, "dispatch_result", result._asdict())
-        if result.status == "broker_reply_reconcile" and result.retcode == 10009:
-            self._set_state(sig.key, "order_sent", result.order, result.deal)
-            return self.supervise(sig.key)
+        t_done = self.clock()
+        # Stage timestamps (UTC epoch) so latency can be split afterwards:
+        # cutoff -> persisted ack -> journal read -> dispatch finished.
+        self._log(sig.key, "dispatch_result", dict(
+            result._asdict(),
+            timing={"feature_cutoff": inputs.mini_input_utc,
+                    "persisted": sig.persisted_utc,
+                    "target_start": sig.deadline_utc,
+                    "journal_read": t_read, "dispatch_done": t_done,
+                    "cutoff_to_done_s": t_done - inputs.mini_input_utc,
+                    "persisted_to_done_s": t_done - sig.persisted_utc}))
+        if result.status == "broker_reply_reconcile":
+            if result.retcode in REJECTED_RETCODES:
+                # Broker refused: no order and no position exist.
+                self._mark_processed(sig.key, f"no_entry_retcode_{result.retcode}")
+                self._set_state(sig.key, "waiting_signal",
+                                detail=f"no_entry_retcode_{result.retcode}")
+                return f"no_entry_retcode_{result.retcode}"
+            # Done, placed, partial, timeout, no-connection or an unknown code:
+            # the order may be live, so reconcile instead of assuming no entry.
+            phase = ("order_sent" if result.retcode == DONE_RETCODE
+                     else "order_sent_unconfirmed")
+            ticket = self._position_from_deal(result.deal)
+            self._set_state(sig.key, phase, result.order, result.deal,
+                            position=ticket, detail=f"retcode={result.retcode}",
+                            exit_deadline=inputs.exit_deadline_utc)
+            return self.supervise(sig.key, position_ticket=ticket,
+                                  exit_deadline=inputs.exit_deadline_utc)
         if result.status == "send_unknown_do_not_retry":
-            self._set_state(sig.key, "uncertain_send_unknown")
-            return self.supervise(sig.key)
+            self._set_state(sig.key, "uncertain_send_unknown",
+                            exit_deadline=inputs.exit_deadline_utc)
+            return self.supervise(sig.key,
+                                  exit_deadline=inputs.exit_deadline_utc)
         # Blocked/rejected before send: mark processed, keep loop alive
         # for the next eligible event (pilot slot not consumed pre-send).
         self._mark_processed(sig.key, "no_entry_" + result.status)
@@ -338,6 +438,9 @@ def main():
                          "(America/Sao_Paulo); required with --armed-demo, "
                          "no default session exists")
     ap.add_argument("--poll-seconds", type=float, default=1.0)
+    ap.add_argument("--exit-slack-seconds", type=float, default=0.0,
+                    help="close the position this many seconds after the end "
+                         "of the model's target window (default 0)")
     a = ap.parse_args()
     if a.armed_demo and not a.authorized_session:
         ap.error("--authorized-session YYYY-MM-DD is required with "
@@ -350,7 +453,8 @@ def main():
             mt5, login=a.login, ledger=a.ledger,
             terminal_data_path=a.terminal_data_path, armed=a.armed_demo,
             authorized_session=a.authorized_session,
-            clock_verified=a.clock_verified, poll_seconds=a.poll_seconds)
+            clock_verified=a.clock_verified, poll_seconds=a.poll_seconds,
+            exit_slack_seconds=a.exit_slack_seconds)
         print(runner.run_forever(a.signal_journal), flush=True)
     except KeyboardInterrupt:
         print("stopped_by_operator", flush=True)
