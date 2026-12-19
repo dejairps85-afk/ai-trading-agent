@@ -26,6 +26,9 @@ from demo_dispatch import (DONE_RETCODE, REJECTED_RETCODES, Dispatcher, Inputs,
 from gate import Signal, DIRECTIONAL_MODEL, DIRECTIONAL_TARGET, EXPERIMENT_CUT
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS exit_intent(
+ signal_key TEXT PRIMARY KEY, identifier INTEGER NOT NULL, ticket INTEGER NOT NULL,
+ reason TEXT NOT NULL, result TEXT);
 CREATE TABLE IF NOT EXISTS integrated_state(
  id INTEGER PRIMARY KEY CHECK(id=1), signal_key TEXT, phase TEXT NOT NULL,
  order_id INTEGER, deal_id INTEGER, position_id INTEGER, detail TEXT,
@@ -64,7 +67,7 @@ class IntegratedRunner:
         self.poll = poll_seconds; self.max_supervise = max_supervise_seconds
         self.exit_slack = exit_slack_seconds
         self.max_close_attempts = max_close_attempts
-        self._close_attempts = {}
+
         self.clock_verified = clock_verified is True
         self.dispatcher = Dispatcher(api, login, ledger, clock,
                                      terminal_path=data_path,
@@ -119,30 +122,41 @@ class IntegratedRunner:
         self._log(key, phase, {"order": order, "deal": deal,
                                "position": position, "detail": detail})
 
-    def _position_from_deal(self, deal):
-        """Position id of the entry deal, so a fast open/close is still seen."""
-        if not deal:
+    def _position_from_deal(self, order, deal=0):
+        if not order and not deal:
             return None
         try:
-            deals = self.api.history_deals_get(ticket=deal)
+            if order:
+                deals = self.api.history_deals_get(ticket=order)
+            else:
+                now = datetime.fromtimestamp(self.clock(), timezone.utc)
+                deals = self.api.history_deals_get(now-timedelta(days=1),
+                                                   now+timedelta(seconds=60))
+            ids = {d.position_id for d in deals or ()
+                   if (not order or d.order == order)
+                   and (not deal or d.ticket == deal)
+                   and d.magic == MAGIC and d.symbol == MINI
+                   and d.entry == 0 and d.volume == 1 and d.position_id > 0}
+            return ids.pop() if len(ids) == 1 else None
         except Exception:
             return None
-        for d in deals or ():
-            if getattr(d, "ticket", None) == deal:
-                return getattr(d, "position_id", None) or None
-        return None
 
     def _flatten(self, key, position, reason):
-        """Try to close our own position. None = close order accepted."""
-        n = self._close_attempts.get(key, 0)
-        if n >= self.max_close_attempts:
-            return "close_attempts_exhausted"
-        self._close_attempts[key] = n + 1
+        # One durable intent per pilot signal, even across process restarts.
+        if self.max_close_attempts < 1:
+            return "close_disabled"
+        with _db(self.ledger) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            cur = db.execute("INSERT OR IGNORE INTO exit_intent VALUES(?,?,?,?,NULL)",
+                             (key, position.identifier, position.ticket, reason))
+            if not cur.rowcount:
+                return None  # observation only
         res = self.dispatcher.close_position(position)
-        self._log(key, "flatten_attempt",
-                  dict(res._asdict(), reason=reason, attempt=n + 1))
-        if res.status == "broker_reply_reconcile" \
-                and res.retcode not in REJECTED_RETCODES:
+        with _db(self.ledger) as db, db:
+            db.execute("UPDATE exit_intent SET result=? WHERE signal_key=?",
+                       (json.dumps(res._asdict()), key))
+        self._log(key, "flatten_attempt", dict(res._asdict(), reason=reason, attempt=1))
+        if res.status in ("broker_reply_reconcile", "close_send_unknown"):
             return None
         return res.status
 
@@ -249,7 +263,7 @@ class IntegratedRunner:
         for d in deals:
             if getattr(d, "magic", None) == MAGIC \
                     and getattr(d, "symbol", None) == MINI \
-                    and getattr(d, "entry", None) in (1, 2, 3) \
+                    and getattr(d, "entry", None) in (1, 3) \
                     and float(getattr(d, "volume", 0)) == 1.0 \
                     and (position_ticket is None
                          or getattr(d, "position_id", None) == position_ticket):
@@ -257,87 +271,69 @@ class IntegratedRunner:
         return False
 
     def supervise(self, key, position_ticket=None, exit_deadline=None):
+        state = self._state()
+        order, deal = state[2:4] if state and state[0] == key else (None, None)
+        identifier = position_ticket  # historical API name, stable ID only
+        def alert(phase, detail=""):
+            self._set_state(key, phase, order, deal, identifier, detail)
+            self._log(key, "recovery_required", {"phase": phase, "detail": detail})
+            return phase
         deadline = self.clock() + self.max_supervise
-        seen_ticket = position_ticket
         if exit_deadline is None:
             exit_deadline = self._exit_deadline(key)
-        polls = 0
-        max_polls = max(1, int(self.max_supervise / max(self.poll, 0.001)) + 2)
-        while True:
-            polls += 1
-            if polls > max_polls or self.clock() > deadline:
-                # Last resort before giving up: do not leave our own position
-                # open just because supervision ran out of time.
-                pos, _ = self._positions()
-                for p in pos or ():
-                    if getattr(p, "magic", None) == MAGIC \
-                            and getattr(p, "symbol", None) == MINI:
-                        self._flatten(key, p, "supervise_timeout")
-                self._set_state(key, "uncertain_supervise_timeout",
-                                position=seen_ticket)
-                return "uncertain_supervise_timeout"
+        limit = max(1, int(self.max_supervise / max(self.poll, .001)) + 2)
+        expired = False
+        for poll in range(limit+2):
             try:
                 self.dispatcher._account()
+                pos, orders = self._positions()
+                if pos is None:
+                    return alert("uncertain_state_unknown")
+                if len(pos)>1 or any(p.magic != MAGIC or p.symbol != MINI for p in pos):
+                    return alert("uncertain_foreign_position")
+                if identifier is None:
+                    identifier = self._position_from_deal(order, deal)
+                if pos:
+                    p = pos[0]
+                    if identifier is None or not getattr(p, "identifier", None):
+                        if expired:
+                            return alert("uncertain_identity")
+                    elif p.identifier != identifier:
+                        return alert("uncertain_ticket_changed")
+                    elif expired:
+                        return alert("uncertain_supervise_timeout")
+                    else:
+                        self._set_state(key, "monitoring", order, deal, identifier,
+                                        detail=f"ticket={p.ticket}")
+                        reason = None
+                        if not (p.sl > 0 and p.tp > 0 and p.volume == 1):
+                            reason = "unprotected_position"
+                        elif exit_deadline is not None and self.clock() >= exit_deadline+self.exit_slack:
+                            reason = "time_exit"
+                        elif poll >= limit or self.clock() > deadline:
+                            reason = "supervise_timeout"
+                        if reason and not orders:
+                            failed = self._flatten(key, p, reason)
+                            if failed:
+                                return alert("uncertain_"+reason, failed)
+                elif identifier is not None and not orders:
+                    out = self._exit_deal_confirmed(identifier)
+                    if out is None:
+                        return alert("uncertain_history_unavailable")
+                    if out:
+                        self.dispatcher._account()
+                        if self._positions() == ([], []):
+                            self._mark_processed(key, "closed_reconciled_flat")
+                            self._set_state(key, "closed_reconciled_flat", order, deal,
+                                            identifier, detail=f"exit_deal={out.ticket}")
+                            return "closed_reconciled_flat"
+                if expired:
+                    break
+                expired = poll >= limit or self.clock() > deadline
+                time.sleep(self.poll)
             except Exception as exc:
-                self._set_state(key, "uncertain_disconnected",
-                                position=seen_ticket, detail=str(exc))
-                return "uncertain_disconnected"
-            pos, orders = self._positions()
-            if pos is None:
-                self._set_state(key, "uncertain_state_unknown",
-                                position=seen_ticket)
-                return "uncertain_state_unknown"
-            ours = [p for p in pos if getattr(p, "magic", None) == MAGIC
-                    and getattr(p, "symbol", None) == MINI]
-            if len(pos) > 1 or len(ours) != len(pos):
-                self._set_state(key, "uncertain_foreign_position",
-                                position=seen_ticket)
-                return "uncertain_foreign_position"
-            if ours:
-                p = ours[0]
-                if seen_ticket is not None \
-                        and getattr(p, "ticket", None) != seen_ticket:
-                    self._set_state(key, "uncertain_ticket_changed",
-                                    position=getattr(p, "ticket", None))
-                    return "uncertain_ticket_changed"
-                seen_ticket = getattr(p, "ticket", None)
-                if not (getattr(p, "sl", 0) > 0 and getattr(p, "tp", 0) > 0
-                        and float(getattr(p, "volume", 0)) == 1.0):
-                    # Never keep an unprotected position: close it, then let
-                    # the next poll confirm flat from the exit deal.
-                    failed = self._flatten(key, p, "unprotected_position")
-                    if failed is None:
-                        time.sleep(self.poll)
-                        continue
-                    self._set_state(key, "uncertain_unprotected_position",
-                                    position=seen_ticket, detail=failed)
-                    return "uncertain_unprotected_position"
-                self._set_state(key, "position_protected",
-                                position=seen_ticket,
-                                detail=f"sl={p.sl} tp={p.tp}")
-                # Time stop: the model predicts one window, so the trade ends
-                # with it instead of waiting for the broker-side bracket.
-                if exit_deadline is not None \
-                        and self.clock() >= exit_deadline + self.exit_slack:
-                    failed = self._flatten(key, p, "time_exit")
-                    if failed is not None:
-                        self._set_state(key, "uncertain_time_exit_failed",
-                                        position=seen_ticket, detail=failed)
-                        return "uncertain_time_exit_failed"
-            elif seen_ticket is not None and not orders:
-                exit_deal = self._exit_deal_confirmed(seen_ticket)
-                if exit_deal:
-                    self._mark_processed(key, "closed_reconciled_flat")
-                    self._set_state(
-                        key, "closed_reconciled_flat", position=seen_ticket,
-                        detail=f"exit_deal={getattr(exit_deal,'ticket',None)}")
-                    return "closed_reconciled_flat"
-                if exit_deal is None:
-                    self._set_state(key, "uncertain_history_unavailable",
-                                    position=seen_ticket)
-                    return "uncertain_history_unavailable"
-                # Flat but no exit deal yet: keep waiting until deadline.
-            time.sleep(self.poll)
+                return alert("uncertain_recovery", type(exc).__name__)
+        return alert("uncertain_supervise_timeout")
 
     def run_once(self, signal_journal):
         state = self._state()
@@ -385,7 +381,7 @@ class IntegratedRunner:
             # the order may be live, so reconcile instead of assuming no entry.
             phase = ("order_sent" if result.retcode == DONE_RETCODE
                      else "order_sent_unconfirmed")
-            ticket = self._position_from_deal(result.deal)
+            ticket = self._position_from_deal(result.order, result.deal)
             self._set_state(sig.key, phase, result.order, result.deal,
                             position=ticket, detail=f"retcode={result.retcode}",
                             exit_deadline=inputs.exit_deadline_utc)
