@@ -233,7 +233,9 @@ class Dispatcher:
         if (getattr(position, "magic", None) != MAGIC
                 or getattr(position, "symbol", None) != MINI
                 or float(getattr(position, "volume", 0)) != 1.0
-                or type(ticket) is not int):
+                or type(ticket) is not int or ticket <= 0
+                or getattr(position, "type", None) not in (0, 1)
+                or not getattr(position, "identifier", None)):
             return Result("not_our_position")
         q = self.api.symbol_info_tick(MINI)
         if not q or not all(isfinite(n) and n > 0 for n in (q.bid, q.ask)):
@@ -250,6 +252,20 @@ class Dispatcher:
         chk = self.api.order_check(request)
         if chk is None or chk.retcode != 0:
             return Result("close_check_rejected", getattr(chk, "retcode", None))
+        identity = ("ticket", "identifier", "symbol", "magic", "volume", "type")
+        current = self.api.positions_get()
+        orders = self.api.orders_get()
+        if (not current or len(current) != 1 or orders is None or orders
+                or any(getattr(current[0], k, None) != getattr(position, k)
+                       for k in identity)):
+            return Result("close_state_changed")
+        quote = self.api.symbol_info_tick(MINI)
+        if not quote or (quote.bid, quote.ask) != (q.bid, q.ask):
+            return Result("close_quote_changed")
+        try:
+            self._account()
+        except Blocked as exc:
+            return Result(str(exc))
         reply = self.api.order_send(request)
         if reply is None:
             return Result("close_send_unknown")
