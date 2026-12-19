@@ -1,0 +1,54 @@
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from evidence21 import (DAY, MINI, FULL, START, CLOCK_SHIFT, Evidence, Interval,
+                        GlobalHealth, Mt5ShadowRunner)
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.r=SimpleNamespace(connection_segment=1,session_date=DAY,
+            shift_seconds=CLOCK_SHIFT,mini=MINI,full=FULL,buffers={},watermarks_msc={})
+        self.d={}
+        self.e=Evidence(self.r,lambda s,l,h:self.d[s],GlobalHealth,"test")
+        self.t=int(START*1000)
+        self.step()
+        self.step()
+
+    def step(self,change=None):
+        self.t+=10000
+        t=self.t-CLOCK_SHIFT*1000
+        seq=self.t//10000
+        for s in (MINI,FULL):
+            row=dict(time=t//1000-1,time_msc=t-1,flags=56,volume=3,volume_real=3.,
+                     bid=5.,ask=5.5,last=5.)
+            self.r.buffers[s]=[row]
+            self.r.watermarks_msc[s]=t
+            self.d[s]=Interval(DAY,s,self.t-10000,self.t,self.t+20,1,seq,seq,
+                               ((seq,Mt5ShadowRunner._key(row)),))
+        if change:
+            change()
+        return self.e(self.t,self.t+100).proofs
+
+    def test_complete(self):
+        self.assertEqual(set(self.step()),{MINI,FULL})
+
+    def test_mismatch(self):
+        self.assertFalse(self.step(lambda:self.r.buffers[FULL][0].update(volume=4)))
+        self.assertFalse(self.step())
+
+    def test_gap(self):
+        self.assertFalse(self.step(lambda:self.d.update({FULL:replace(self.d[FULL],last_seq=2)})))
+
+    def test_late(self):
+        self.assertFalse(self.step(lambda:self.d.update({FULL:replace(self.d[FULL],received=self.t+101)})))
+
+    def test_disconnect(self):
+        self.r.connection_segment=2
+        self.assertFalse(self.step())
+
+    def test_missing(self):
+        self.assertFalse(self.step(lambda:self.d.pop(MINI)))
+
+    def test_duplicate(self):
+        self.assertFalse(self.step(lambda:self.r.buffers[MINI].append(self.r.buffers[MINI][0])))
