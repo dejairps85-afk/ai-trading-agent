@@ -13,10 +13,11 @@ class Api(Stub):
     def positions_get(self):
         self.polls+=1
         if self.sent and self.ret is not None and self.polls<4:
-            return [NS(magic=MAGIC,symbol=MINI,sl=5696,tp=5704.5,volume=1.0,ticket=99)]
+            return [NS(magic=MAGIC,symbol=MINI,sl=5696,tp=5704.5,volume=1.0,identifier=99,ticket=99)]
         return self.pos
     def orders_get(self): return []
-    def history_deals_get(self,a,b):
+    def history_deals_get(self,a=None,b=None,ticket=None):
+        if ticket is not None: return [NS(ticket=11,order=10,position_id=99,magic=MAGIC,symbol=MINI,entry=0,volume=1)] if ticket==10 else []
         if self.sent and self.ret is not None:
             return [NS(ticket=55,order=10,position_id=99,magic=MAGIC,symbol=MINI,entry=1,volume=1.0,type=1,profit=0,commission=0,swap=0,fee=0)]
         return []
