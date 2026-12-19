@@ -1,0 +1,120 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from qf_mt5_calibration_shadow import Mt5ShadowRunner, _fixture_model
+from qf_dol_watermark import CoverageProof
+from test_qf_demo_integrated import Api
+from test_demo_dispatch import TERMINAL
+from session21 import (DAY, MINI, FULL, PAIR, START, CLOCK_SHIFT, observe,
+    CoverageSnapshot, GlobalHealth, reserve, model_file)
+from bridge21 import Pilot
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.api = Api()
+        self.api.COPY_TICKS_ALL = 0
+        self.api.copy_ticks_range = lambda *args: []
+        self.now = START+60.3
+        self.api.q.time_msc = int((self.now-CLOCK_SHIFT-.2)*1000)
+        self.model = _fixture_model("qf008-rf-classifier-v1",PAIR)
+        self.pin = self.model["manifest_sha256"]
+        self.models = {PAIR:(self.model,self.pin)}
+
+    def cycle(self, missing=False, ready=True, armed=True):
+        runner = Mt5ShadowRunner(self.api, self.models, mini=MINI, full=FULL,
+            session_date=DAY, shift_seconds=CLOCK_SHIFT, hypothesis="test",
+            allow_fixture=True, prospective=True, clock=lambda:self.now,
+            journal_path=str(self.root/"test.jsonl"), poll_interval_s=.4)
+        self.addCleanup(runner.journal.close)
+        def snapshot(cut, now):
+            symbols = (MINI,) if missing else (MINI,FULL)
+            proofs = {s:CoverageProof(s,cut,now,"test-only",True) for s in symbols}
+            return CoverageSnapshot(GlobalHealth(), proofs, {}, {s:now for s in symbols})
+        with patch.object(runner,"allow_fixture",False):
+            pilot = Pilot(self.api,runner,login=777,terminal=TERMINAL,
+                ledger=self.root/"pilot.sqlite",pin=self.pin,snapshot=snapshot,
+                independently_ready=lambda:ready,clock=lambda:self.now,armed=armed)
+        # Replace only the bin builder upstream of the actual gate in this test.
+        return pilot,runner
+
+    def exercise(self, real=False, weak=False, **opts):
+        record = dict(key=DAY+"|33350",session=DAY,bin=33350,asset="WDO",
+            mini=MINI,full=FULL,contract=MINI,feature_cutoff_epoch=START+60,
+            event_timestamp_epoch=START+60,target_start_epoch=START+61,
+            target_deadline_epoch=START+72,candidate_sides={PAIR:1},
+            features={PAIR:[float(weak)]*len(self.model["feature_names"])})
+        with patch.object(Mt5ShadowRunner,"_closed_bin_records",lambda _: [record]):
+            pilot,runner = self.cycle(**opts)
+            runner.poll(from_epoch=0,to_epoch=1)
+        if real:
+            self.api.a.trade_mode = 2
+        result = pilot.after_poll()
+        self.assertEqual(pilot.after_poll(),"no_new_bin")
+        return result
+
+    def test_demo_cycle(self):
+        self.assertEqual(self.exercise(),"closed_reconciled_flat")
+        self.assertEqual(len(self.api.sent),1)
+
+    def test_missing_full(self):
+        self.exercise(missing=True)
+        self.assertFalse(self.api.sent)
+
+    def test_clock_calendar(self):
+        self.exercise(ready=False)
+        self.assertFalse(self.api.sent)
+
+    def test_real(self):
+        self.exercise(real=True)
+        self.assertFalse(self.api.sent)
+
+    def test_cut(self):
+        self.assertEqual(self.exercise(weak=True),"abstain")
+        self.assertFalse(self.api.sent)
+
+    def test_disabled(self):
+        self.exercise(armed=False)
+        self.assertFalse(self.api.sent)
+
+    def test_folder_collision(self):
+        reserve(self.root)
+        with self.assertRaises(FileExistsError):
+            reserve(self.root)
+
+    def test_cli_fixture_rejected(self):
+        p = self.root/"models.json"
+        p.write_text(json.dumps({"models":{PAIR:dict(manifest=self.model,pin=self.pin)}}))
+        with self.assertRaisesRegex(ValueError,"fixture"):
+            model_file(p,self.pin)
+
+    def test_wrong_day(self):
+        with self.assertRaisesRegex(ValueError,"outside"):
+            observe(self.api,self.models,self.root,777,TERMINAL,lambda:START-86400)
+
+    def test_readonly_raw_to_journal(self):
+        from session21 import END
+        def ticks(symbol, start, end, flags):
+            self.assertEqual(start,START-CLOCK_SHIFT)
+            return [dict(time=t,bid=5639.5,ask=5640.5,last=5640.,volume=300,
+                         time_msc=t*1000,flags=56|0x500,volume_real=300.)
+                    for t in range(start,end+1)]
+        self.api.copy_ticks_range = ticks
+        def advance(_):
+            self.now = END
+        with patch("session21.Mt5ShadowRunner", wraps=Mt5ShadowRunner) as constructor:
+            constructor._rows = Mt5ShadowRunner._rows
+            constructor.side_effect = lambda *a,**kw: Mt5ShadowRunner(*a,allow_fixture=True,**kw)
+            observe(self.api,self.models,self.root,777,TERMINAL,lambda:self.now,advance)
+        path = self.root/("QF-"+DAY)
+        self.assertEqual(len((path/"ranges.jsonl").read_text().splitlines()),2)
+        events = [json.loads(x) for x in (path/"shadow.jsonl").read_text().splitlines()]
+        self.assertEqual(events[-1]["type"],"heartbeat")
+        self.assertTrue(any(e["type"]=="abstention" for e in events))
+        self.assertFalse(any(e["type"]=="prediction" for e in events))
+        self.assertFalse(self.api.sent)
