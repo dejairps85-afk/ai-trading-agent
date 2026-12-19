@@ -250,6 +250,21 @@ class Dispatcher:
         chk = self.api.order_check(request)
         if chk is None or chk.retcode != 0:
             return Result("close_check_rejected", getattr(chk, "retcode", None))
+        # The demo guard and the position are re-verified immediately before
+        # order_send: the account can be switched or the position can vanish
+        # while order_check runs, and an exit must never reach another account.
+        try:
+            self._account()
+        except Blocked as exc:
+            return Result(str(exc))
+        current = self.api.positions_get()
+        if current is None:
+            return Result("state_unknown")
+        if not any(getattr(p, "ticket", None) == ticket
+                   and getattr(p, "magic", None) == MAGIC
+                   and getattr(p, "symbol", None) == MINI
+                   and float(getattr(p, "volume", 0)) == 1.0 for p in current):
+            return Result("position_gone")
         reply = self.api.order_send(request)
         if reply is None:
             return Result("close_send_unknown")

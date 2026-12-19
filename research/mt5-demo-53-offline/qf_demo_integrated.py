@@ -35,7 +35,23 @@ CREATE TABLE IF NOT EXISTS integrated_journal(
  signal_key TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS integrated_processed(
  signal_key TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts_utc REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS integrated_exits(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, signal_key TEXT NOT NULL,
+ reason TEXT NOT NULL, position_id INTEGER, state TEXT NOT NULL,
+ retcode INTEGER, order_id INTEGER, deal_id INTEGER, ts_utc REAL NOT NULL);
 """
+# Exit attempt states. The intent row is written BEFORE any close order is
+# sent, so a crash mid-send leaves an 'intent' that is treated as ambiguous.
+#   intent    written, outcome unknown            (ambiguous)
+#   ambiguous request may have reached the broker (ambiguous)
+#   accepted  broker answered DONE                (never resent)
+#   rejected  broker refused, nothing executed    (may retry, counted)
+#   not_sent  blocked before order_send           (may retry, counted)
+#   cleared   ambiguous attempt proven not executed by reconciliation
+AMBIGUOUS_EXIT = ("intent", "ambiguous")
+# Pre-send blocks that must stop the exit loop instead of being retried.
+FATAL_EXIT_STATUS = ("disabled", "not_verified_demo", "disconnected",
+                     "trade_disabled", "not_our_position")
 TERMINAL_PHASES = ("closed_reconciled_flat",)
 WAITING_PHASES = ("waiting_signal",) + TERMINAL_PHASES
 
@@ -56,7 +72,8 @@ class IntegratedRunner:
                  authorized_session=None,
                  clock_verified=False, poll_seconds=1.0,
                  max_supervise_seconds=900, exit_slack_seconds=0.0,
-                 max_close_attempts=5):
+                 max_close_attempts=5, exit_retry_seconds=1.0,
+                 exit_reconcile_seconds=5.0, history_retries=3):
         data_path = terminal_data_path or terminal_path
         if not data_path:
             raise ValueError("terminal_data_path required (terminal_info.path)")
@@ -64,7 +81,9 @@ class IntegratedRunner:
         self.poll = poll_seconds; self.max_supervise = max_supervise_seconds
         self.exit_slack = exit_slack_seconds
         self.max_close_attempts = max_close_attempts
-        self._close_attempts = {}
+        self.exit_retry = exit_retry_seconds
+        self.exit_reconcile = exit_reconcile_seconds
+        self.history_retries = max(1, history_retries)
         self.clock_verified = clock_verified is True
         self.dispatcher = Dispatcher(api, login, ledger, clock,
                                      terminal_path=data_path,
@@ -74,11 +93,12 @@ class IntegratedRunner:
             with db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.executescript(SCHEMA)
-                try:  # ledgers created before the exit deadline existed
-                    db.execute("ALTER TABLE integrated_state"
-                               " ADD COLUMN exit_deadline REAL")
-                except sqlite3.OperationalError:
-                    pass
+                for column in ("exit_deadline REAL", "position_ticket INTEGER"):
+                    try:  # ledgers created before these columns existed
+                        db.execute("ALTER TABLE integrated_state"
+                                   " ADD COLUMN " + column)
+                    except sqlite3.OperationalError:
+                        pass
 
     def _log(self, key, event, detail):
         with _db(self.ledger) as db:
@@ -93,8 +113,8 @@ class IntegratedRunner:
     def _state(self):
         with _db(self.ledger) as db:
             return db.execute(
-                "SELECT signal_key,phase,order_id,deal_id,position_id,detail"
-                " FROM integrated_state WHERE id=1").fetchone()
+                "SELECT signal_key,phase,order_id,deal_id,position_id,detail,"
+                "position_ticket FROM integrated_state WHERE id=1").fetchone()
 
     def _exit_deadline(self, key):
         """Deadline stored for this signal only; never inherited across keys."""
@@ -104,7 +124,10 @@ class IntegratedRunner:
         return row[0] if row and row[1] == key else None
 
     def _set_state(self, key, phase, order=None, deal=None, position=None,
-                   detail="", exit_deadline=None):
+                   detail="", exit_deadline=None, ticket=None):
+        """`position` is the stable position identifier (DEAL_POSITION_ID /
+        POSITION_IDENTIFIER); `ticket` is the current position ticket, kept
+        separately because the two can differ."""
         if exit_deadline is None:  # keep the deadline stored for this signal
             exit_deadline = self._exit_deadline(key)
         with _db(self.ledger) as db:
@@ -112,39 +135,139 @@ class IntegratedRunner:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("INSERT OR REPLACE INTO integrated_state"
                            "(id,signal_key,phase,order_id,deal_id,position_id,"
-                           "detail,updated_utc,exit_deadline)"
-                           " VALUES(1,?,?,?,?,?,?,?,?)",
+                           "detail,updated_utc,exit_deadline,position_ticket)"
+                           " VALUES(1,?,?,?,?,?,?,?,?,?)",
                            (key, phase, order, deal, position, detail,
-                            self.clock(), exit_deadline))
+                            self.clock(), exit_deadline, ticket))
         self._log(key, phase, {"order": order, "deal": deal,
-                               "position": position, "detail": detail})
+                               "position": position, "ticket": ticket,
+                               "detail": detail})
 
-    def _position_from_deal(self, deal):
-        """Position id of the entry deal, so a fast open/close is still seen."""
-        if not deal:
+    def _identifier_from_order(self, order, deal, attempts=None):
+        """Stable position identifier of the entry fill, from the order's deals.
+
+        `history_deals_get(ticket=...)` takes an ORDER ticket (DEAL_ORDER), not
+        a deal ticket. Only a deal that is our own entry (magic, symbol,
+        DEAL_ENTRY_IN) of that order, and the reported deal when one was
+        given, is accepted. History can lag the send, so reads are retried a
+        bounded number of times; None means the identifier is not known yet.
+        """
+        if not order:
             return None
-        try:
-            deals = self.api.history_deals_get(ticket=deal)
-        except Exception:
-            return None
-        for d in deals or ():
-            if getattr(d, "ticket", None) == deal:
-                return getattr(d, "position_id", None) or None
+        tries = attempts or self.history_retries
+        for attempt in range(tries):
+            try:
+                deals = self.api.history_deals_get(ticket=order)
+            except Exception:
+                deals = None
+            for d in deals or ():
+                if getattr(d, "order", None) == order \
+                        and getattr(d, "magic", None) == MAGIC \
+                        and getattr(d, "symbol", None) == MINI \
+                        and getattr(d, "entry", None) == 0 \
+                        and (not deal or getattr(d, "ticket", None) == deal):
+                    return getattr(d, "position_id", None) or None
+            if attempt + 1 < tries:
+                time.sleep(self.poll)
         return None
 
-    def _flatten(self, key, position, reason):
-        """Try to close our own position. None = close order accepted."""
-        n = self._close_attempts.get(key, 0)
-        if n >= self.max_close_attempts:
+    # ---- exit attempts: intent first, reconcile before any resend ----
+    def _exit_rows(self, key):
+        with _db(self.ledger) as db:
+            return db.execute(
+                "SELECT seq,state,ts_utc FROM integrated_exits"
+                " WHERE signal_key=? ORDER BY seq", (key,)).fetchall()
+
+    def _exit_add(self, key, reason, ident):
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                cur = db.execute(
+                    "INSERT INTO integrated_exits(signal_key,reason,position_id,"
+                    "state,ts_utc) VALUES(?,?,?, 'intent', ?)",
+                    (key, reason, ident, self.clock()))
+                return cur.lastrowid
+
+    def _exit_set(self, seq, state, retcode=None, order=None, deal=None):
+        with _db(self.ledger) as db:
+            with db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("UPDATE integrated_exits SET state=?, retcode=?,"
+                           " order_id=?, deal_id=?, ts_utc=? WHERE seq=?",
+                           (state, retcode, order, deal, self.clock(), seq))
+
+    def _exit_not_executed(self, ident):
+        """True only when broker state proves an earlier close did nothing."""
+        orders = self.api.orders_get()
+        if orders is None or list(orders):
+            return False
+        try:
+            deals = self.api.history_deals_get(position=ident)
+        except Exception:
+            return False
+        if deals is None:
+            return False
+        return not any(getattr(d, "entry", None) in (1, 2, 3)
+                       and getattr(d, "magic", None) == MAGIC for d in deals)
+
+    def _flatten(self, key, position, reason, ident=None):
+        """Close our own position without ever resending blindly.
+
+        Returns None when a close was accepted (keep polling for the exit
+        deal), "exit_ambiguous_reconcile" / "exit_retry_wait" when the caller
+        should keep polling, or a stop status.
+        """
+        ident = ident if ident is not None else getattr(
+            position, "identifier", getattr(position, "ticket", None))
+        rows = self._exit_rows(key)
+        if any(state == "accepted" for _, state, _ in rows):
+            return None                      # DONE already seen: never resend
+        unresolved = [r for r in rows if r[1] in AMBIGUOUS_EXIT]
+        if unresolved:
+            last = max(ts for _, _, ts in unresolved)
+            if self.clock() - last < self.exit_reconcile \
+                    or not self._exit_not_executed(ident):
+                return "exit_ambiguous_reconcile"
+            for seq, _, _ in unresolved:
+                self._exit_set(seq, "cleared")
+            self._log(key, "exit_ambiguity_cleared", {"position": ident})
+            rows = self._exit_rows(key)
+        sends = [r for r in rows if r[1] in (
+            "accepted", "rejected", "ambiguous", "cleared")]
+        if len(sends) >= self.max_close_attempts:
             return "close_attempts_exhausted"
-        self._close_attempts[key] = n + 1
-        res = self.dispatcher.close_position(position)
-        self._log(key, "flatten_attempt",
-                  dict(res._asdict(), reason=reason, attempt=n + 1))
-        if res.status == "broker_reply_reconcile" \
-                and res.retcode not in REJECTED_RETCODES:
-            return None
-        return res.status
+        if rows and self.clock() - max(ts for _, _, ts in rows) < self.exit_retry:
+            return "exit_retry_wait"
+        seq = self._exit_add(key, reason, ident)
+        try:
+            res = self.dispatcher.close_position(position)
+        except Exception as exc:             # crash mid-send: stays ambiguous
+            self._exit_set(seq, "ambiguous")
+            self._log(key, "flatten_attempt", {"reason": reason,
+                      "error": repr(exc), "state": "ambiguous", "seq": seq})
+            return "exit_ambiguous_reconcile"
+        sent = res.status in ("broker_reply_reconcile", "close_send_unknown")
+        if res.status == "close_check_rejected":
+            # order_check refused the close: nothing was sent, but it counts as
+            # a refused attempt so a persistent refusal hands over to the
+            # operator instead of retrying for the whole supervision window.
+            state, out = "rejected", "exit_retry_wait"
+        elif not sent:
+            state, out = "not_sent", res.status
+        elif res.status == "close_send_unknown":
+            state, out = "ambiguous", "exit_ambiguous_reconcile"
+        elif res.retcode == DONE_RETCODE:
+            state, out = "accepted", None
+        elif res.retcode in REJECTED_RETCODES:
+            state, out = "rejected", "exit_retry_wait"
+        else:                                 # 10008/10010/10011/10012/10031...
+            state, out = "ambiguous", "exit_ambiguous_reconcile"
+        self._exit_set(seq, state, res.retcode, res.order, res.deal)
+        self._log(key, "flatten_attempt", dict(
+            res._asdict(), reason=reason, state=state, seq=seq))
+        if state == "not_sent":
+            return out if out in FATAL_EXIT_STATUS else "exit_retry_wait"
+        return out
 
     def _processed(self, key):
         with _db(self.ledger) as db:
@@ -239,11 +362,13 @@ class IntegratedRunner:
             return None, None
         return list(p), list(o)
 
-    def _exit_deal_confirmed(self, position_ticket):
-        now = self.clock()
-        start = datetime.fromtimestamp(now, timezone.utc) - timedelta(days=1)
-        deals = self.api.history_deals_get(
-            start, datetime.fromtimestamp(now + 60, timezone.utc))
+    def _exit_deal_confirmed(self, ident):
+        """Our own exit deal of this position (entry OUT/INOUT/OUT_BY), looked
+        up by position identifier. None = history unavailable, False = none."""
+        try:
+            deals = self.api.history_deals_get(position=ident)
+        except Exception:
+            return None
         if deals is None:
             return None
         for d in deals:
@@ -251,14 +376,33 @@ class IntegratedRunner:
                     and getattr(d, "symbol", None) == MINI \
                     and getattr(d, "entry", None) in (1, 2, 3) \
                     and float(getattr(d, "volume", 0)) == 1.0 \
-                    and (position_ticket is None
-                         or getattr(d, "position_id", None) == position_ticket):
+                    and getattr(d, "position_id", None) == ident:
                 return d
         return False
 
-    def supervise(self, key, position_ticket=None, exit_deadline=None):
+    def _stop_uncertain(self, key, phase, ident, ticket, detail=""):
+        """Persistent stop: the phase survives restart (recovery resumes) and
+        an explicit ALERT event is written for the operator."""
+        self._set_state(key, phase, position=ident, ticket=ticket,
+                        detail=detail)
+        self._log(key, "ALERT_" + phase, {"position": ident, "ticket": ticket,
+                                          "detail": detail})
+        return phase
+
+    def _exit_stop(self, key, failed, ident, ticket):
+        """None keeps polling; anything else is a persistent stop."""
+        if failed in (None, "exit_ambiguous_reconcile", "exit_retry_wait"):
+            return None
+        return self._stop_uncertain(key, "uncertain_exit_" + failed,
+                                    ident, ticket, failed)
+
+    def supervise(self, key, position_ticket=None, exit_deadline=None, *,
+                  position_id=None, order=None, deal=None):
+        # `position_id` is the stable identifier; `position_ticket` the current
+        # ticket. A caller that only knows one value (legacy) passes the ticket.
+        ident = position_id if position_id is not None else position_ticket
+        ticket = position_ticket
         deadline = self.clock() + self.max_supervise
-        seen_ticket = position_ticket
         if exit_deadline is None:
             exit_deadline = self._exit_deadline(key)
         polls = 0
@@ -266,83 +410,90 @@ class IntegratedRunner:
         while True:
             polls += 1
             if polls > max_polls or self.clock() > deadline:
-                # Last resort before giving up: do not leave our own position
-                # open just because supervision ran out of time.
+                # Last resort before giving up: try to close our own position.
+                # The phase is persistent, so the next run resumes recovery.
                 pos, _ = self._positions()
+                failed = None
                 for p in pos or ():
                     if getattr(p, "magic", None) == MAGIC \
                             and getattr(p, "symbol", None) == MINI:
-                        self._flatten(key, p, "supervise_timeout")
-                self._set_state(key, "uncertain_supervise_timeout",
-                                position=seen_ticket)
-                return "uncertain_supervise_timeout"
+                        failed = self._flatten(key, p, "supervise_timeout",
+                                               ident)
+                return self._stop_uncertain(
+                    key, "uncertain_supervise_timeout", ident, ticket,
+                    failed or "")
             try:
                 self.dispatcher._account()
             except Exception as exc:
-                self._set_state(key, "uncertain_disconnected",
-                                position=seen_ticket, detail=str(exc))
-                return "uncertain_disconnected"
+                return self._stop_uncertain(key, "uncertain_disconnected",
+                                            ident, ticket, str(exc))
             pos, orders = self._positions()
             if pos is None:
-                self._set_state(key, "uncertain_state_unknown",
-                                position=seen_ticket)
-                return "uncertain_state_unknown"
+                return self._stop_uncertain(key, "uncertain_state_unknown",
+                                            ident, ticket)
             ours = [p for p in pos if getattr(p, "magic", None) == MAGIC
                     and getattr(p, "symbol", None) == MINI]
             if len(pos) > 1 or len(ours) != len(pos):
-                self._set_state(key, "uncertain_foreign_position",
-                                position=seen_ticket)
-                return "uncertain_foreign_position"
+                return self._stop_uncertain(key, "uncertain_foreign_position",
+                                            ident, ticket)
             if ours:
                 p = ours[0]
-                if seen_ticket is not None \
-                        and getattr(p, "ticket", None) != seen_ticket:
-                    self._set_state(key, "uncertain_ticket_changed",
-                                    position=getattr(p, "ticket", None))
-                    return "uncertain_ticket_changed"
-                seen_ticket = getattr(p, "ticket", None)
+                p_ticket = getattr(p, "ticket", None)
+                p_ident = getattr(p, "identifier", None) or p_ticket
+                if ident is not None and ident not in (p_ident, p_ticket):
+                    return self._stop_uncertain(
+                        key, "uncertain_position_mismatch", ident, p_ticket,
+                        f"expected={ident} identifier={p_ident} "
+                        f"ticket={p_ticket}")
+                ident = ident if ident is not None else p_ident
+                ticket = p_ticket
                 if not (getattr(p, "sl", 0) > 0 and getattr(p, "tp", 0) > 0
                         and float(getattr(p, "volume", 0)) == 1.0):
                     # Never keep an unprotected position: close it, then let
                     # the next poll confirm flat from the exit deal.
-                    failed = self._flatten(key, p, "unprotected_position")
-                    if failed is None:
-                        time.sleep(self.poll)
-                        continue
-                    self._set_state(key, "uncertain_unprotected_position",
-                                    position=seen_ticket, detail=failed)
-                    return "uncertain_unprotected_position"
-                self._set_state(key, "position_protected",
-                                position=seen_ticket,
+                    failed = self._flatten(key, p, "unprotected_position",
+                                           ident)
+                    stop = self._exit_stop(key, failed, ident, ticket)
+                    if stop:
+                        return stop
+                    time.sleep(self.poll)
+                    continue
+                self._set_state(key, "position_protected", position=ident,
+                                ticket=ticket,
                                 detail=f"sl={p.sl} tp={p.tp}")
                 # Time stop: the model predicts one window, so the trade ends
                 # with it instead of waiting for the broker-side bracket.
                 if exit_deadline is not None \
                         and self.clock() >= exit_deadline + self.exit_slack:
-                    failed = self._flatten(key, p, "time_exit")
-                    if failed is not None:
-                        self._set_state(key, "uncertain_time_exit_failed",
-                                        position=seen_ticket, detail=failed)
-                        return "uncertain_time_exit_failed"
-            elif seen_ticket is not None and not orders:
-                exit_deal = self._exit_deal_confirmed(seen_ticket)
-                if exit_deal:
-                    self._mark_processed(key, "closed_reconciled_flat")
-                    self._set_state(
-                        key, "closed_reconciled_flat", position=seen_ticket,
-                        detail=f"exit_deal={getattr(exit_deal,'ticket',None)}")
-                    return "closed_reconciled_flat"
-                if exit_deal is None:
-                    self._set_state(key, "uncertain_history_unavailable",
-                                    position=seen_ticket)
-                    return "uncertain_history_unavailable"
+                    failed = self._flatten(key, p, "time_exit", ident)
+                    stop = self._exit_stop(key, failed, ident, ticket)
+                    if stop:
+                        return stop
+            elif not orders:
+                if ident is None and order:
+                    ident = self._identifier_from_order(order, deal, attempts=1)
+                if ident is not None:
+                    exit_deal = self._exit_deal_confirmed(ident)
+                    if exit_deal:
+                        self._mark_processed(key, "closed_reconciled_flat")
+                        self._set_state(
+                            key, "closed_reconciled_flat", position=ident,
+                            ticket=ticket,
+                            detail=f"exit_deal={getattr(exit_deal,'ticket',None)}")
+                        return "closed_reconciled_flat"
+                    if exit_deal is None:
+                        return self._stop_uncertain(
+                            key, "uncertain_history_unavailable", ident, ticket)
                 # Flat but no exit deal yet: keep waiting until deadline.
             time.sleep(self.poll)
 
     def run_once(self, signal_journal):
         state = self._state()
         if state and state[1] not in WAITING_PHASES:
-            return self.supervise(state[0], position_ticket=state[4])
+            # Restart/recovery: resume from the persisted state, never resend.
+            return self.supervise(state[0], position_ticket=state[6],
+                                  position_id=state[4], order=state[2],
+                                  deal=state[3])
         try:
             inputs = self.read_latest_signal(
                 signal_journal, clock_verified=self.clock_verified)
@@ -356,7 +507,12 @@ class IntegratedRunner:
         if sig.model != DIRECTIONAL_MODEL \
                 or sig.target != DIRECTIONAL_TARGET \
                 or sig.probability < EXPERIMENT_CUT:
-            self._log(sig.key, "abstain_below_cut_or_unpinned", asdict(sig))
+            self._log(sig.key, "abstain_below_cut_or_unpinned", dict(
+                asdict(sig), timing={
+                    "feature_cutoff": inputs.mini_input_utc,
+                    "persisted": sig.persisted_utc,
+                    "journal_read": t_read,
+                    "cutoff_to_read_s": t_read - inputs.mini_input_utc}))
             self._mark_processed(sig.key, "abstain")
             return "abstain"
         self._set_state(sig.key, "signal_persisted",
@@ -385,11 +541,13 @@ class IntegratedRunner:
             # the order may be live, so reconcile instead of assuming no entry.
             phase = ("order_sent" if result.retcode == DONE_RETCODE
                      else "order_sent_unconfirmed")
-            ticket = self._position_from_deal(result.deal)
+            # The history query takes the ORDER ticket, not the deal ticket.
+            ident = self._identifier_from_order(result.order, result.deal)
             self._set_state(sig.key, phase, result.order, result.deal,
-                            position=ticket, detail=f"retcode={result.retcode}",
+                            position=ident, detail=f"retcode={result.retcode}",
                             exit_deadline=inputs.exit_deadline_utc)
-            return self.supervise(sig.key, position_ticket=ticket,
+            return self.supervise(sig.key, position_id=ident,
+                                  order=result.order, deal=result.deal,
                                   exit_deadline=inputs.exit_deadline_utc)
         if result.status == "send_unknown_do_not_retry":
             self._set_state(sig.key, "uncertain_send_unknown",

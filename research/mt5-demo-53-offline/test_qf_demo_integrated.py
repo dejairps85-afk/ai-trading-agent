@@ -16,10 +16,18 @@ class Api(Stub):
             return [NS(magic=MAGIC,symbol=MINI,sl=5696,tp=5704.5,volume=1.0,ticket=99)]
         return self.pos
     def orders_get(self): return []
-    def history_deals_get(self,a,b):
-        if self.sent and self.ret is not None:
-            return [NS(ticket=55,order=10,position_id=99,magic=MAGIC,symbol=MINI,entry=1,volume=1.0,type=1,profit=0,commission=0,swap=0,fee=0)]
-        return []
+    def _deals(self):
+        if not (self.sent and self.ret is not None): return []
+        d=dict(magic=MAGIC,symbol=MINI,volume=1.0,profit=0,commission=0,swap=0,fee=0)
+        return [NS(ticket=11,order=10,position_id=99,entry=0,type=0,**d),
+                NS(ticket=55,order=12,position_id=99,entry=1,type=1,**d)]
+    def history_deals_get(self,a=None,b=None,*,ticket=None,position=None):
+        # Faithful to MetaTrader5: `ticket` is an ORDER ticket (DEAL_ORDER),
+        # `position` is DEAL_POSITION_ID, otherwise a date range.
+        deals=self._deals()
+        if ticket is not None: return [x for x in deals if x.order==ticket]
+        if position is not None: return [x for x in deals if x.position_id==position]
+        return deals
 
 class Integrated(unittest.TestCase):
     def setUp(self):
@@ -95,7 +103,7 @@ class Integrated(unittest.TestCase):
         self.ledger.rename(renamed)  # WinError32 regression: no open handle
         self.assertTrue(renamed.exists())
     def test_flat_without_exit_deal_not_reconciled(self):
-        self.api.history_deals_get=lambda a,b: []
+        self.api.history_deals_get=lambda *a,**k: []
         out=self.runner.run_once(self.journal)
         self.assertEqual(out,"uncertain_supervise_timeout")
 
