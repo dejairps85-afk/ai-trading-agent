@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuantumFlow Intelligence</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header class="top"><div class="brand"><span class="mark" aria-hidden="true">Q</span><div><strong>QuantumFlow</strong><small>INTELLIGENCE</small></div></div><span class="safety">SOMENTE LEITURA</span></header>
+<div class="shell">
+<aside><nav aria-label="Navegação"><a href="#overview">Visão geral</a><a href="#feed">Integridade do feed</a><a href="#history">Decisões da IA</a><a href="#financial">Operações</a></nav><div class="aside-foot">Clear Demo · Shadow<br>Sem interface de ordens</div></aside>
+<main id="overview">
+<div class="heading"><div><p class="eyebrow">CENTRAL DE MONITORAMENTO</p><h1>Visão operacional</h1><p id="session">Sessão não disponível</p></div><button id="refresh" type="button">Atualizar agora</button></div>
+<section class="status" aria-live="polite"><span id="dot" class="dot"></span><div><strong id="status">Aguardando dados</strong><p id="detail">Conectando ao leitor local…</p></div><div class="stamp"><small>Último heartbeat · Brasília</small><strong id="heartbeat">—</strong><small id="age"></small></div></section>
+<div class="metrics">
+<article><span>Previsões registradas</span><strong id="predictions">—</strong><small>Inferências do motor</small></article>
+<article><span>Abstenções</span><strong id="abstentions">—</strong><small>Decisões sem previsão</small></article>
+<article><span>Previsões no prazo</span><strong id="eligible">—</strong><small>ACK e ordem causal</small></article>
+<article><span>Candidatas observacionais</span><strong id="candidates">—</strong><small>Modelo pareado · ≥53% · gate registrado</small></article>
+</div>
+<div class="row2">
+<section class="panel"><div class="panel-head"><div><h2>Probabilidade do modelo</h2><p>Últimas previsões registradas (não são ordens)</p></div><span class="chip">Corte de referência 53%</span></div><div class="chart-wrap"><canvas id="chart" aria-label="Gráfico das probabilidades registradas" role="img"></canvas><p id="chart-empty">Sem previsões para exibir.</p></div><div class="legend"><span><i class="legend-line"></i> Probabilidade</span><span><i class="legend-cut"></i> Corte de referência</span></div></section>
+<section class="panel"><h2>Motivos de abstenção</h2><p>Classificação registrada pelo motor</p><div id="reasons" class="reasons"><p class="empty">Sem dados</p></div></section>
+</div>
+<section id="feed" class="panel"><div class="panel-head"><div><h2>Integridade do feed</h2><p>Contadores do último heartbeat · cobertura causal não certificada pelo painel</p></div><span id="poll" class="chip">Poll —</span></div><div class="feed-grid" id="feedcards"></div><h3>Funil de processamento</h3><div id="funnel" class="funnel"></div></section>
+<section id="history" class="panel"><div class="panel-head"><div><h2>Decisões da IA</h2><p>Até 500 decisões recentes · hora de persistência em Brasília</p></div><label>Tipo <select id="filter"><option value="all">Todas</option><option value="prediction">Previsões</option><option value="abstention">Abstenções</option><option value="candidate">Candidatas</option></select></label></div>
+<div class="table-scroll"><table><thead><tr><th>Horário</th><th>Ativo</th><th>Decisão</th><th>Lado</th><th>Probabilidade</th><th>Persistência / motivo</th></tr></thead><tbody id="events"><tr><td colspan="6">Nenhum registro disponível</td></tr></tbody></table></div></section>
+<section id="financial" class="panel"><h2>Desempenho financeiro</h2><p>O journal de observação não contém negócios reconciliados. Indicadores ficam indisponíveis até uma fonte de operações Demo comprovada ser integrada.</p><div class="metrics finance"><article><span>Resultado líquido</span><strong>—</strong></article><article><span>Taxa de acerto</span><strong>—</strong></article><article><span>Fator de lucro</span><strong>—</strong></article><article><span>Drawdown</span><strong>—</strong></article></div></section>
+<footer>Fonte: journal nativo do QuantumFlow · Atualização automática a cada 15 segundos. <span id="version"></span></footer>
+</main></div></body></html>
