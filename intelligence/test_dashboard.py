@@ -12,6 +12,7 @@ from http.server import HTTPServer
 from threading import Thread
 
 from dashboard import read_snapshot, handler_for, MODEL, TARGET, SERVER
+from market import sample
 from qf_mt5_calibration_shadow import ShadowJournal, Mt5ShadowRunner
 from session21 import DAY, START, END, CLOCK_SHIFT, MINI, FULL, observe
 import test_session21
@@ -75,6 +76,12 @@ class DashboardTest(unittest.TestCase):
         self.assertIsNone(view["financial"])
         self.assertFalse(s.api.sent)
         self.assertEqual(before,path.read_bytes())
+        ranges=path.with_name("ranges.jsonl")
+        original=ranges.read_bytes()
+        chart=sample(ranges,view["contracts"])
+        self.assertEqual(chart["status"],"sample")
+        self.assertTrue(chart["symbols"])
+        self.assertEqual(original,ranges.read_bytes())
 
     def test_ack_gate_and_cut(self):
         j=self.writer()

@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 import re
 import time
+from performance import read_performance
+from market import sample
 
 ROOT = Path(__file__).resolve().parent
 SERVER = "ClearInvestimentos-DEMO"
@@ -201,7 +203,7 @@ def read_snapshot(path, now=None):
         return empty("invalid", "Estrutura do journal incompatível. Dados ocultados.")
 
 
-def handler_for(path, port):
+def handler_for(path, port, performance_path=None, ranges_path=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -211,7 +213,10 @@ def handler_for(path, port):
                 self.send_error(403)
                 return
             if self.path == "/api/snapshot":
-                data = json.dumps(read_snapshot(path), ensure_ascii=False, allow_nan=False).encode()
+                snapshot = read_snapshot(path)
+                snapshot["financial"] = read_performance(performance_path)
+                snapshot["market"] = sample(ranges_path, snapshot.get("contracts")) if snapshot["status"] in ("observed", "stale") else None
+                data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode()
                 mime = "application/json; charset=utf-8"
             elif self.path in ("/", "/app.js", "/style.css"):
                 filename, mime = {"/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -236,10 +241,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--performance", type=Path, help="private reconciled Demo snapshot")
+    parser.add_argument("--ranges", action="store_true", help="read sibling ranges.jsonl as an uncertified chart sample")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("porta fora do intervalo")
-    with HTTPServer(("127.0.0.1", args.port), handler_for(args.journal, args.port)) as server:
+    with HTTPServer(("127.0.0.1", args.port), handler_for(args.journal, args.port, args.performance, args.journal.with_name("ranges.jsonl") if args.ranges and args.journal else None)) as server:
         print(f"QuantumFlow Intelligence | http://127.0.0.1:{args.port}", flush=True)
         server.serve_forever()
 

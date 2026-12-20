@@ -40,7 +40,60 @@ function render(s) {
  $("reasons").replaceChildren();for(const r of s.reasons||[]){const row=el("div",undefined,"reason");row.append(el("span",r.reason),el("strong",fmt(r.count)));$("reasons").append(row);}if(!s.reasons?.length)$("reasons").append(el("p","Sem motivos registrados.","empty"));
  $("feedcards").replaceChildren();for(const f of s.feed||[]){const card=el("div",undefined,"feed-card");card.append(el("h3",f.symbol||"Contrato"));for(const [k,l] of Object.entries({received:"Recebidos",accepted:"Aceitos",buffered:"Em buffer",rejected:"Rejeitados"})){const row=el("div",undefined,"feed-line");row.append(el("span",l),el("b",fmt(f[k])));card.append(row);}$("feedcards").append(card);}if(!s.feed?.length)$("feedcards").append(el("p","Aguardando journal.","empty"));
  $("funnel").replaceChildren();for(const [key,l] of Object.entries(stages)){const a=el("div",undefined,"stage");a.append(el("small",l),el("strong",fmt(s.funnel?.find(f=>f.stage===key)?.count)));$("funnel").append(a);}
- renderHistory();draw();
+ renderHistory();draw();renderMarket();renderFinance();
 }
 async function refresh(){if(busy)return;busy=true;$("refresh").disabled=true;try{const r=await fetch("/api/snapshot",{cache:"no-store",signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error("HTTP");render(await r.json());}catch{render({status:"invalid",detail:"Leitor local indisponível. Nenhum dado anterior exibido."});}finally{busy=false;$("refresh").disabled=false;}}
-$("refresh").addEventListener("click",refresh);$("filter").addEventListener("change",renderHistory);window.addEventListener("resize",draw);refresh();setInterval(refresh,15000);
+$("refresh").addEventListener("click",refresh);$("filter").addEventListener("change",renderHistory);window.addEventListener("resize",draw);
+
+const brl=v=>typeof v==="number"&&Number.isFinite(v)?v.toLocaleString("pt-BR",{style:"currency",currency:"BRL"}):"—";
+const dateTime=v=>typeof v==="number"?new Intl.DateTimeFormat("pt-BR",{timeZone:"America/Sao_Paulo",dateStyle:"short",timeStyle:"short"}).format(new Date(v*1000)):"—";
+function options(id, values){const select=$(id),last=select.value;select.replaceChildren();for(const val of values){const o=el("option",val);o.value=val;select.append(o);}if(values.includes(last))select.value=last;}
+function canvasPlot(id, values, candles=false){
+ const c=$(id),r=c.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);
+ c.width=Math.max(1,r.width*d);c.height=Math.max(1,r.height*d);
+ const ctx=c.getContext("2d");ctx.scale(d,d);if(!values.length)return;
+ const left=66,right=r.width-9,top=14,bottom=r.height-16;
+ if(right<=left||bottom<=top)return;
+ let min=candles?Math.min(...values.map(x=>x.low)):Math.min(0,...values),max=candles?Math.max(...values.map(x=>x.high)):Math.max(0,...values);
+ if(max===min){max+=1;min-=1;}
+ const y=p=>bottom-(p-min)/(max-min)*(bottom-top);
+ ctx.font="10px system-ui";ctx.textAlign="right";
+ for(let i=0;i<5;i++){const p=min+(max-min)*i/4;ctx.fillStyle="#96a9bf";ctx.fillText(fmt(Math.round(p*100)/100),left-4,y(p)+3);ctx.strokeStyle="#24354b";ctx.beginPath();ctx.moveTo(left,y(p));ctx.lineTo(right,y(p));ctx.stroke();}
+ const width=(right-left)/values.length;const x=i=>left+width*(i+.5);
+ if(candles){values.forEach((b,i)=>{ctx.strokeStyle=ctx.fillStyle=b.close>=b.open?"#55d9e6":"#f28e9a";ctx.beginPath();ctx.moveTo(x(i),y(b.high));ctx.lineTo(x(i),y(b.low));ctx.stroke();ctx.fillRect(x(i)-Math.max(1,width*.32),Math.min(y(b.open),y(b.close)),Math.max(2,width*.64),Math.max(1,Math.abs(y(b.close)-y(b.open))));});}
+ else{ctx.strokeStyle="#55d9e6";ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(left,y(0));values.forEach((v,i)=>ctx.lineTo(x(i),y(v)));ctx.stroke();}
+}
+function renderMarket(){
+ const markets=snapshot?.market?.symbols||{};options("market-symbol",Object.keys(markets));const m=markets[$("market-symbol").value];
+ const renko=$("market-type").value==="renko",bars=(renko?m?.renko:m?.candles)||[];
+ $("market-empty").hidden=bars.length>0;
+ $("market-empty").textContent=snapshot?.market?.status==="invalid"?"Amostra inválida.":renko?"Sem tijolos completos nesta amostra.":"Sem amostra observada disponível.";
+ $("market-note").textContent=m?("Últimos "+fmt(m.ticks)+" ticks observados · "+pct(m.side_coverage)+" com lado indicado pelo provedor · "+(renko?"tijolo "+m.brick_points+" pontos, sem equivalência comprovada com Profit":"minutos do relógio bruto do feed")+"."):"";
+ for(const [id,key] of Object.entries({"market-last":"last","market-buy":"buy_observed","market-sell":"sell_observed","market-unknown":"unknown_observed","market-delta":"delta_observed","market-vwap":"vwap_sample"}))$(id).textContent=fmt(m?.[key]);
+ canvasPlot("market-chart",bars,true);
+}
+function row(table,values){const tr=el("tr");values.forEach(v=>tr.append(el("td",v)));table.append(tr);}
+function noRows(table,n){const tr=el("tr"),td=el("td","Sem registros disponíveis");td.colSpan=n;tr.append(td);table.append(tr);}
+function selectedMetrics(){const f=snapshot?.financial;if(f?.status!=="captured")return null;const k=$("financial-filter").value;return k==="all"?f.metrics:f.groups[k]||null;}
+function renderCalendar(){
+ const data=selectedMetrics();const days=data?.days||[];const months=[...new Set(days.map(d=>d.date.slice(0,7)))];options("calendar-month",months);
+ const month=$("calendar-month").value,grid=$("calendar-grid");grid.replaceChildren();$("calendar-total").textContent="";
+ if(!month){grid.append(el("p","Sem registros no período.","empty"));return;}
+ for(const day of ["Dom","Seg","Ter","Qua","Qui","Sex","Sáb"])grid.append(el("span",day,"weekday"));
+ const [year,m]=month.split("-").map(Number);const first=new Date(Date.UTC(year,m-1,1)).getUTCDay(),last=new Date(Date.UTC(year,m,0)).getUTCDate();
+ for(let i=0;i<first;i++)grid.append(el("div",undefined,"day blank"));
+ let sum=0,n=0;for(let i=1;i<=last;i++){const date=month+"-"+String(i).padStart(2,"0"),d=days.find(v=>v.date===date);const a=el("div",undefined,"day "+(d?(d.net>0?"positive":d.net<0?"negative":"neutral"):"no-data"));a.append(el("small",i));if(d){a.append(el("b",brl(d.net)));a.title=fmt(d.trades)+" operações";sum+=d.net;n+=d.trades;}grid.append(a);}
+ $("calendar-total").textContent="Total registrado no mês: "+brl(sum)+" · "+fmt(n)+" operações";
+}
+function renderFinance(){
+ const f=snapshot?.financial,m=selectedMetrics();const valid=f?.status==="captured";
+ $("financial-status").textContent=valid?("Captura histórica: "+dateTime(f.captured)+" · período "+dateTime(f.start)+" até "+dateTime(f.end)+" (exclusivo) · magic "+f.magic+" · excluídas: "+fmt(Object.values(f.excluded||{}).reduce((a,b)=>a+b,0))+" posições; "+fmt(f.unattributed)+" negócios magic sem atribuição."):(f?.status==="invalid"?"Snapshot inválido; dados ocultados.":"Aguardando histórico Demo reconciliado.");
+ $("fin-net").textContent=brl(m?.net);$("fin-win").textContent=pct(m?.win_rate);$("fin-pf").textContent=fmt(m?.profit_factor);$("fin-dd").textContent=brl(m?.drawdown_closed);$("fin-trades").textContent=fmt(m?.trades);$("fin-payoff").textContent=fmt(m?.payoff);
+ const curve=m?.curve||[];$("equity-empty").hidden=curve.length>0;canvasPlot("equity",curve.map(v=>v.net));
+ const groups=$("comparison");groups.replaceChildren();if(valid)for(const [k,v] of Object.entries(f.groups))row(groups,[k,fmt(v.trades),brl(v.net),pct(v.win_rate),brl(v.drawdown_closed)]);if(!groups.children.length)noRows(groups,5);
+ const closed=$("closed-trades");closed.replaceChildren();const filter=$("financial-filter").value;if(valid)for(const t of f.recent.slice().reverse().filter(t=>filter==="all"||t.symbol.startsWith(filter)))row(closed,[dateTime(t.closed),t.symbol,t.side==="buy"?"Compra":"Venda",fmt(t.volume),brl(t.gross),brl(t.charges),brl(t.net)]);if(!closed.children.length)noRows(closed,7);
+ renderCalendar();
+}
+$("market-symbol").addEventListener("change",renderMarket);$("market-type").addEventListener("change",renderMarket);$("financial-filter").addEventListener("change",renderFinance);$("calendar-month").addEventListener("change",renderCalendar);window.addEventListener("resize",()=>{renderMarket();renderFinance();});
+
+refresh();setInterval(refresh,15000);
