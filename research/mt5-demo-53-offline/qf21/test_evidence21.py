@@ -52,3 +52,11 @@ class Tests(unittest.TestCase):
 
     def test_duplicate(self):
         self.assertFalse(self.step(lambda:self.r.buffers[MINI].append(self.r.buffers[MINI][0])))
+
+    def test_complete_empty_interval_is_valid_after_warmup(self):
+        def empty():
+            for s in (MINI,FULL):
+                a=self.d[s]
+                self.r.buffers[s]=[]
+                self.d[s]=replace(a,last_seq=a.first_seq-1,trades=())
+        self.assertEqual(set(self.step(empty)),{MINI,FULL})
