@@ -41,7 +41,8 @@ def _trade_keys(raw):
 
 
 def stable_interval(api, symbol, start_msc, end_msc, *, receipt_msc,
-                    segment, first_seq, secret, pause=lambda: None):
+                    segment, first_seq, secret, session_date=DAY,
+                    pause=lambda: None):
     """Build one signed half-open interval or fail closed.
 
     MT5 CopyTicksRange is inclusive at both ends.  The upper bound is therefore
@@ -64,9 +65,12 @@ def stable_interval(api, symbol, start_msc, end_msc, *, receipt_msc,
     a, b = _trade_keys(first), _trade_keys(second)
     require(a == b, "witness_range_unstable")
     last_seq = first_seq + len(a) - 1
+    receipt = receipt_msc() if callable(receipt_msc) else receipt_msc
+    require(type(receipt) is int and receipt >= end_msc,
+            "witness_receipt_before_interval")
     body = {
-        "format": FORMAT, "session": DAY, "symbol": symbol,
-        "start": start_msc, "end": end_msc, "received": receipt_msc,
+        "format": FORMAT, "session": session_date, "symbol": symbol,
+        "start": start_msc, "end": end_msc, "received": receipt,
         "segment": segment, "first_seq": first_seq,
         "last_seq": last_seq, "trades": a,
         "source": "separate_mt5_terminal_stable_copyticksrange",
@@ -89,13 +93,14 @@ def publish(path, payload):
 
 class StoreProvider:
     """Authenticated read side used by :class:`evidence21.Evidence`."""
-    def __init__(self, root, secret, *, segment=1):
+    def __init__(self, root, secret, *, segment=1, session_date=DAY):
         self.root = Path(root)
         self.secret = secret
         self.segment = segment
+        self.session_date = session_date
 
     def _path(self, symbol, end_msc):
-        return self.root / DAY / symbol / (str(end_msc) + ".json")
+        return self.root / self.session_date / symbol / (str(end_msc) + ".json")
 
     def __call__(self, symbol, start_msc, end_msc):
         from evidence21 import Interval
@@ -104,7 +109,7 @@ class StoreProvider:
         require(hmac.compare_digest(signature or "", _sign(payload, self.secret)),
                 "witness_signature")
         require(payload.get("format") == FORMAT
-                and payload.get("session") == DAY
+                and payload.get("session") == self.session_date
                 and payload.get("symbol") == symbol
                 and payload.get("start") == start_msc
                 and payload.get("end") == end_msc
@@ -125,6 +130,7 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--secret-file", type=Path, required=True)
     parser.add_argument("--login", type=int, required=True)
+    parser.add_argument("--session-date", required=True)
     args = parser.parse_args()
     secret = args.secret_file.read_bytes()
     require(len(secret) >= 32, "weak_witness_secret")
@@ -139,10 +145,14 @@ def main():
         # Three consecutive intervals are required by Evidence.  When the
         # witness is started during the session, begin two closed windows back
         # instead of replaying the whole day with a current receipt timestamp.
-        now = min(time.time(), END)
-        first_end = max(START + 10, (int(now // 10) - 2) * 10)
+        from qf_mt5_calibration_shadow import session_window
+        window = session_window(args.session_date)
+        start, end = window["start_epoch_raw"], window["end_epoch_raw"]
+        require(start-2700 <= time.time() < end, "witness_date")
+        now = min(time.time(), end)
+        first_end = max(start + 10, (int(now // 10) - 2) * 10)
         next_end = int(first_end * 1000)
-        while time.time() < END:
+        while time.time() < end:
             now_msc = int(time.time() * 1000)
             if now_msc < next_end + 150:
                 time.sleep(.05)
@@ -151,10 +161,11 @@ def main():
                 verify(api, args.login, args.terminal)
                 payload = stable_interval(
                     api, symbol, next_end - 10000, next_end,
-                    receipt_msc=int(time.time() * 1000), segment=1,
+                    receipt_msc=lambda: int(time.time() * 1000), segment=1,
                     first_seq=next_seq[symbol], secret=secret,
+                    session_date=args.session_date,
                     pause=lambda: time.sleep(.02))
-                publish(args.root / DAY / symbol / (str(next_end) + ".json"),
+                publish(args.root / args.session_date / symbol / (str(next_end) + ".json"),
                         payload)
                 next_seq[symbol] = payload["last_seq"] + 1
             next_end += 10000
