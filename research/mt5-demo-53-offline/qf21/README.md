@@ -72,3 +72,25 @@ implantação exige janela nova, segredo local de 32 bytes, identidade Clear Dem
 conferida e diretório exclusivo. O segredo, login e arquivos de evidência não vão
 para o Git. Sem testemunha autenticada o gate continua fechado. O executor segue
 desarmado por padrão; conta real continua proibida e o corte permanece 53%.
+
+O sucessor não possui fallback silencioso para `unproven`. A testemunha deve ser
+iniciada primeiro, em processo separado, com data explícita e terminal distinto:
+
+```powershell
+python witness21.py --terminal "$TerminalTestemunha" --root "$Evidencias" `
+  --secret-file "$SegredoLocal" --login "$LoginDemo" `
+  --session-date "AAAA-MM-DD"
+```
+
+Depois, o produtor observacional usa a mesma data, raiz e segredo. Continua
+`no_dispatch`; esse comando não importa nem inicia o executor:
+
+```powershell
+python start21.py observe "$ModeloPinado" "$AuditoriaNova" "$TerminalProdutor" `
+  --session-date "AAAA-MM-DD" --witness-root "$Evidencias" `
+  --witness-secret-file "$SegredoLocal" --witness-segment 1
+```
+
+Uma divergência entre leituras (inclusive contagens como 25/23), assinatura
+inválida, lacuna de sequência, data/fuso divergentes ou buffer diferente gera
+veto explícito. Nunca completar, truncar ou reaproveitar ticks para liberar sinal.
