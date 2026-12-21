@@ -54,8 +54,11 @@ class Evidence:
                     and a.segment==r.connection_segment and a.start==cutoff-10000
                     and a.end==cutoff and type(a.received) is int
                     and cutoff<=a.received<=now, "interval")
+                # A documented complete interval may legitimately contain no
+                # trades.  In that case last_seq == first_seq-1 and continuity
+                # is still checkable at the following interval.
                 require(type(a.first_seq) is int and a.first_seq>=0
-                    and type(a.last_seq) is int and len(a.trades)>0
+                    and type(a.last_seq) is int
                     and a.last_seq-a.first_seq+1==len(a.trades), "sequence")
                 if consecutive:
                     require(a.first_seq == self.ends[s]+1,"gap_between_intervals")
