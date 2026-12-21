@@ -32,6 +32,7 @@ class Tests(unittest.TestCase):
 
     def test_complete(self):
         self.assertEqual(set(self.step()),{MINI,FULL})
+        self.assertEqual(self.r.funnel["coverage"]["ready"],1)
 
     def test_mismatch(self):
         self.assertFalse(self.step(lambda:self.r.buffers[FULL][0].update(volume=4)))
