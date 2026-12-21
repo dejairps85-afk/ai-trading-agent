@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from math import isfinite
 from session21 import (MINI, FULL, DAY, START, END, CLOCK_SHIFT, GlobalHealth,
                        CoverageSnapshot, Mt5ShadowRunner, require)
+from qf_mt5_calibration_shadow import session_window
 from qf_dol_watermark import CoverageProof
 
 
@@ -38,10 +39,12 @@ class Evidence:
     def __call__(self, cutoff, now):
         r = self.runner
         try:
+            window = session_window(r.session_date)
+            start, end = window["start_epoch_raw"], window["end_epoch_raw"]
             require(type(cutoff) is int and type(now) is int and
-                    START*1000 < cutoff <= now < min(cutoff+1000,END*1000)
+                    start*1000 < cutoff <= now < min(cutoff+1000,end*1000)
                     and cutoff%10000==0 and r.shift_seconds==CLOCK_SHIFT
-                    and r.session_date==DAY and (r.mini,r.full)==(MINI,FULL),
+                    and (r.mini,r.full)==(MINI,FULL),
                     "window")
             health = self.checks()
             require(isinstance(health,GlobalHealth) and all(x is True for x in
@@ -50,7 +53,7 @@ class Evidence:
             consecutive = self.segment == r.connection_segment and self.last == cutoff-10000
             for s in (MINI,FULL):
                 a = self.provider(s,cutoff-10000,cutoff)
-                require(isinstance(a,Interval) and a.session==DAY and a.symbol==s
+                require(isinstance(a,Interval) and a.session==r.session_date and a.symbol==s
                     and a.segment==r.connection_segment and a.start==cutoff-10000
                     and a.end==cutoff and type(a.received) is int
                     and cutoff<=a.received<=now, "interval")
@@ -86,9 +89,24 @@ class Evidence:
             self.segment,self.last=r.connection_segment,cutoff
             self.consistent+=1
             if self.consistent<3:
+                self._metric("warmup")
                 return CoverageSnapshot(health)
+            self._metric("ready")
             return CoverageSnapshot(health,proofs,{},stamps)
-        except Exception:
+        except Exception as exc:
             self.last=None
             self.consistent=0
+            self._metric("blocked", str(exc))
             return CoverageSnapshot(GlobalHealth(connection_ok=False))
+
+    def _metric(self, status, reason=None):
+        if not hasattr(self.runner, "funnel"):
+            self.runner.funnel = {}
+        coverage = self.runner.funnel.setdefault("coverage", {
+            "calls": 0, "ready": 0, "warmup": 0, "blocked": 0,
+            "blocked_by_reason": {}, "source": self.source})
+        coverage["calls"] += 1
+        coverage[status] += 1
+        if reason:
+            reasons = coverage["blocked_by_reason"]
+            reasons[reason] = reasons.get(reason, 0) + 1
