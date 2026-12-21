@@ -8,9 +8,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.extend([str(HERE.parent), str(HERE.parents[2]/"scripts")])
-from session21 import (PAIR, MINI, FULL, SERVER, START, END, CLOCK_SHIFT,
+from session21 import (PAIR, MINI, FULL, SERVER, CLOCK_SHIFT, session_window,
                        verify, observe, require, load_pinned_model, model_target,
-                       DIRECTIONAL_TARGET)
+                       DIRECTIONAL_TARGET, GlobalHealth)
 
 FILE_SHA = "8b5898289e801fc496a255846065af4260b33b94598d3107f4ab22364274092e"
 PIN = "79b339410948d8860e9acd212eb437c143ca724c9e4207717cee21f78c8f9e3a"
@@ -35,6 +35,10 @@ def main():
     parser.add_argument("model",type=Path)
     parser.add_argument("root",type=Path)
     parser.add_argument("terminal",type=Path)
+    parser.add_argument("--session-date",required=True)
+    parser.add_argument("--witness-root",type=Path)
+    parser.add_argument("--witness-secret-file",type=Path)
+    parser.add_argument("--witness-segment",type=int,default=1)
     args = parser.parse_args()
     report = args.root/(args.mode+".jsonl")
     def log(event):
@@ -63,11 +67,17 @@ def main():
             require(identity.read_text() == binding(a), "demo_changed")
             log("demo_flat_symbols_verified")
             if args.mode == "observe":
-                require(START-2700 <= time.time() < END,"date")
-                while time.time() < START:
+                window=session_window(args.session_date)
+                start,end=window["start_epoch_raw"],window["end_epoch_raw"]
+                require(start-2700 <= time.time() < end,"date")
+                require(args.witness_root and args.witness_secret_file,
+                        "witness_required_no_fallback")
+                secret=args.witness_secret_file.read_bytes()
+                require(len(secret)>=32,"weak_witness_secret")
+                while time.time() < start:
                     time.sleep(.5)
                 # Feed label is a hypothesis, never a coverage proof.
-                limit = min(time.time()+120,END)
+                limit = min(time.time()+120,end)
                 while time.time() < limit:
                     verify(api,a.login,args.terminal)
                     quotes = [api.symbol_info_tick(s) for s in (MINI,FULL)]
@@ -78,7 +88,19 @@ def main():
                 else:
                     raise ValueError("feed_clock_or_freshness")
                 log("starting_observation_no_dispatch")
-                observe(api,models,args.root,a.login,args.terminal)
+                from evidence21 import Evidence
+                from witness21 import StoreProvider
+                def factory(runner):
+                    provider=StoreProvider(args.witness_root,secret,
+                        segment=args.witness_segment,
+                        session_date=args.session_date)
+                    def checks():
+                        verify(api,a.login,args.terminal)
+                        return GlobalHealth()
+                    return Evidence(runner,provider,checks,
+                        "authenticated_separate_mt5_terminal")
+                observe(api,models,args.root,a.login,args.terminal,
+                    snapshot_factory=factory,session_date=args.session_date)
         finally:
             api.shutdown()
         log("complete")
