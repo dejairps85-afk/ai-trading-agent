@@ -8,7 +8,7 @@ from qf_dol_watermark import CoverageProof
 from test_qf_demo_integrated import Api
 from test_demo_dispatch import TERMINAL
 from session21 import (DAY, MINI, FULL, PAIR, START, CLOCK_SHIFT, observe,
-    CoverageSnapshot, GlobalHealth, reserve, model_file)
+    CoverageSnapshot, GlobalHealth, reserve, model_file, connect_gate)
 from bridge21 import Pilot
 
 
@@ -97,6 +97,11 @@ class Session(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"outside"):
             observe(self.api,self.models,self.root,777,TERMINAL,lambda:START-86400)
 
+    def test_live_gate_has_no_unproven_fallback(self):
+        runner = type("Runner",(),{})()
+        with self.assertRaisesRegex(ValueError,"coverage_source_required"):
+            connect_gate(runner,None)
+
     def test_readonly_raw_to_journal(self):
         from session21 import END
         def ticks(symbol, start, end, flags):
@@ -110,7 +115,10 @@ class Session(unittest.TestCase):
         with patch("session21.Mt5ShadowRunner", wraps=Mt5ShadowRunner) as constructor:
             constructor._rows = Mt5ShadowRunner._rows
             constructor.side_effect = lambda *a,**kw: Mt5ShadowRunner(*a,allow_fixture=True,**kw)
-            observe(self.api,self.models,self.root,777,TERMINAL,lambda:self.now,advance)
+            observe(self.api,self.models,self.root,777,TERMINAL,
+                lambda:self.now,advance,
+                snapshot_factory=lambda runner: (
+                    lambda cutoff,now: CoverageSnapshot(GlobalHealth())))
         path = self.root/("QF-"+DAY)
         self.assertEqual(len((path/"ranges.jsonl").read_text().splitlines()),2)
         events = [json.loads(x) for x in (path/"shadow.jsonl").read_text().splitlines()]
