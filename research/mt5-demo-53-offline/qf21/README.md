@@ -57,3 +57,18 @@ Antes de uma habilitação demo, validar no Windows com prova real de cobertura,
 modelo original e confirmação antes do alvo, reconciliação, limite diário,
 proteção e saída temporal. O piloto mantém um único slot persistente, 1 WDO,
 53%, sem novas entradas a partir das 13h55 BRT. Não há habilitação para conta real.
+
+## Sucessor: testemunha de cobertura em terminal separado
+
+`witness21.py` fecha a lacuna de implementação do adaptador, sem transformar a
+consulta do produtor em prova. Ele deve rodar em **outro processo e outro terminal
+MT5/data directory**, conectado à mesma Clear Demo. Cada intervalo fechado é lido
+duas vezes, precisa ser estável, recebe sequência por símbolo e é gravado uma vez
+com HMAC. `StoreProvider` autentica o arquivo e `Evidence` ainda compara, evento a
+evento, a testemunha com o buffer efetivamente usado pelo modelo.
+
+Isso não autoriza iniciar uma segunda cópia durante a observação existente. A
+implantação exige janela nova, segredo local de 32 bytes, identidade Clear Demo
+conferida e diretório exclusivo. O segredo, login e arquivos de evidência não vão
+para o Git. Sem testemunha autenticada o gate continua fechado. O executor segue
+desarmado por padrão; conta real continua proibida e o corte permanece 53%.
