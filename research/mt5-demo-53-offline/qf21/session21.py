@@ -68,45 +68,50 @@ def unproven(cutoff, now):
     return CoverageSnapshot(GlobalHealth())
 
 
-def connect_gate(producer, snapshot=unproven):
+def connect_gate(producer, snapshot):
+    require(callable(snapshot), "coverage_source_required")
     return install_feed_gate(producer, model_dependencies={PAIR:(MINI, FULL)},
                              snapshot=snapshot)
 
 
-def reserve(root):
-    path = Path(root) / ("QF-" + DAY)
+def reserve(root, session_date=DAY):
+    path = Path(root) / ("QF-" + session_date)
     path.mkdir(exist_ok=False)
     return path
 
 
-def observe(api, models, root, login, terminal, clock=time.time, sleep=time.sleep):
+def observe(api, models, root, login, terminal, clock=time.time,
+            sleep=time.sleep, *, snapshot_factory=None, session_date=DAY):
+    window = session_window(session_date)
+    start, end = window["start_epoch_raw"], window["end_epoch_raw"]
     now = clock()
-    require(START - 2700 <= now < END, "outside_preflight_or_session")
+    require(start - 2700 <= now < end, "outside_preflight_or_session")
     verify(api, login, terminal)
     for symbol in (MINI, FULL):
         info = api.symbol_info(symbol)
         require(info and info.visible, "symbol_not_visible_" + symbol)
-    path = reserve(root)
+    require(callable(snapshot_factory), "coverage_factory_required")
+    path = reserve(root, session_date)
     with (path / "ranges.jsonl").open("x", encoding="utf8") as stream:
         reader = Reader(api, login, terminal, stream, clock)
         producer = Mt5ShadowRunner(reader, models, mini=MINI, full=FULL,
-            session_date=DAY, shift_seconds=CLOCK_SHIFT, hypothesis="Clear-10800",
+            session_date=session_date, shift_seconds=CLOCK_SHIFT, hypothesis="Clear-10800",
             prospective=True, poll_interval_s=.4, clock=clock,
             journal_path=str(path / "shadow.jsonl"))
         try:
-            connect_gate(producer)
-            print("CLEAR_DEMO_OBSERVATION_ONLY", DAY, flush=True)
-            previous = max(START, now - 900)
+            connect_gate(producer, snapshot_factory(producer))
+            print("CLEAR_DEMO_OBSERVATION_ONLY", session_date, flush=True)
+            previous = max(start, now - 900)
             while True:
                 now = clock()
-                if now >= END:
+                if now >= end:
                     break
-                require(now >= START - 2700, "clock_regression")
-                if now < START:
-                    sleep(min(2, START-now))
+                require(now >= start - 2700, "clock_regression")
+                if now < start:
+                    sleep(min(2, start-now))
                     continue
                 require(now >= previous, "clock_regression")
-                producer.poll(from_epoch=int(max(START, previous-2))-CLOCK_SHIFT,
+                producer.poll(from_epoch=int(max(start, previous-2))-CLOCK_SHIFT,
                               to_epoch=int(now)-CLOCK_SHIFT)
                 previous = now
                 sleep(.4)
@@ -119,11 +124,29 @@ if __name__ == "__main__":
     for arg in ("models", "pin", "root", "terminal"):
         parser.add_argument("--"+arg, required=True)
     parser.add_argument("--login", type=int, required=True)
+    parser.add_argument("--session-date", required=True)
+    parser.add_argument("--witness-root", type=Path, required=True)
+    parser.add_argument("--witness-secret-file", type=Path, required=True)
+    parser.add_argument("--witness-segment", type=int, default=1)
     args = parser.parse_args()
     models = model_file(args.models, args.pin)
     import MetaTrader5 as api
     require(api.initialize(path=str(Path(args.terminal)/"terminal64.exe")), "mt5_init")
     try:
-        observe(api, models, args.root, args.login, args.terminal)
+        from evidence21 import Evidence
+        from witness21 import StoreProvider
+        secret = args.witness_secret_file.read_bytes()
+        require(len(secret) >= 32, "weak_witness_secret")
+        def factory(runner):
+            provider = StoreProvider(args.witness_root, secret,
+                                     segment=args.witness_segment,
+                                     session_date=args.session_date)
+            def checks():
+                verify(api, args.login, args.terminal)
+                return GlobalHealth()
+            return Evidence(runner, provider, checks,
+                            "authenticated_separate_mt5_terminal")
+        observe(api, models, args.root, args.login, args.terminal,
+                snapshot_factory=factory, session_date=args.session_date)
     finally:
         api.shutdown()
