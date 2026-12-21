@@ -61,6 +61,22 @@ class Tests(unittest.TestCase):
                 receipt_msc=self.end+50,segment=1,first_seq=0,
                 secret=self.secret)
 
+    def test_wdo_25_vs_23_is_explicit_veto(self):
+        api=Api()
+        api.rows=[dict(time=i,time_msc=i*1000,bid=5.,ask=5.5,last=5.25,
+            volume=3,flags=56,volume_real=3.) for i in range(25)]
+        calls=[0]
+        original=api.copy_ticks_range
+        def divergent(*args):
+            calls[0]+=1
+            rows=original(*args)
+            return rows if calls[0]==1 else rows[:23]
+        api.copy_ticks_range=divergent
+        with self.assertRaisesRegex(ValueError,"witness_range_unstable"):
+            stable_interval(api,MINI,self.end-10000,self.end,
+                receipt_msc=self.end+50,segment=1,first_seq=0,
+                secret=self.secret)
+
     def test_no_overwrite(self):
         payload=self.make(); path=self.root/DAY/MINI/(str(self.end)+".json")
         publish(path,payload)
