@@ -1,0 +1,198 @@
+// QF-Y7 Super Scalp Keltner Protegido - WIN M1 - SOMENTE SIMULADOR
+// Conceito publico analisado: reversao a media no Keltner 7/1, alvo 40 pts.
+// Evolucao propria: retorno confirmado ao canal, regime lateral, cooldown,
+// stop por operacao, breakeven, tempo maximo e trava diaria.
+// Nao substitui R1/2MV e nao esta homologado para conta real.
+
+input
+  HabilitarSimulador(False);
+  Contratos(1);
+  PeriodoKeltner(7);
+  PeriodoATR(7);
+  TipoMediaATR(2);
+  DesvioKeltner(1.0);
+  PeriodoTendencia(50);
+  InclinacaoMaxATR(0.35);
+  DistanciaMaxTendenciaATR(1.25);
+  ATRMinPontos(35.0);
+  ATRMaxPontos(180.0);
+  RangeMaxATR(1.80);
+  AlvoPontos(40.0);
+  StopPontos(120.0);
+  GatilhoBreakeven(30.0);
+  OffsetBreakeven(5.0);
+  FolgaStop(10.0);
+  MaxBarrasPosicao(15);
+  CooldownBarras(2);
+  MaxOperacoesDia(12);
+  MetaDiaReais(120.0);
+  PerdaMaxDiaReais(240.0);
+  InicioEntradas(1100);
+  FimEntradas(1420);
+  Zerar(1430);
+
+var
+  emaK, emaK1, emaK2, atr, atr1 : Float;
+  bandaSup1, bandaInf1, bandaSup2, bandaInf2 : Float;
+  emaTend, emaTend1, emaTend6, inclinacao, distanciaTend : Float;
+  range1, precoEntrada, resultadoDia, resultadoTrade : Float;
+  stopAtual, alvoAtual : Float;
+  sinal, tradesHoje, diaControle, barraEntrada, ultimaBarraSaida : Integer;
+  dataAtual, horaAtual : Integer;
+  parametrosOK, dadosOK, regimeOK, riscoDiaOK : Boolean;
+  haviaPosicao, estavaComprado : Boolean;
+
+begin
+  dataAtual := Date;
+  horaAtual := Time;
+
+  if diaControle <> dataAtual then
+  begin
+    diaControle := dataAtual;
+    tradesHoje := 0;
+    resultadoDia := 0;
+    barraEntrada := -1;
+    ultimaBarraSaida := -1000;
+    precoEntrada := 0;
+  end;
+
+  emaK := MediaExp(PeriodoKeltner, Close);
+  emaK1 := emaK[1];
+  emaK2 := emaK[2];
+  atr := AvgTrueRange(PeriodoATR, TipoMediaATR);
+  atr1 := atr[1];
+  bandaSup1 := emaK1 + DesvioKeltner * atr1;
+  bandaInf1 := emaK1 - DesvioKeltner * atr1;
+  bandaSup2 := emaK2 + DesvioKeltner * atr[2];
+  bandaInf2 := emaK2 - DesvioKeltner * atr[2];
+  emaTend := MediaExp(PeriodoTendencia, Close);
+  emaTend1 := emaTend[1];
+  emaTend6 := emaTend[6];
+  inclinacao := Abs(emaTend1 - emaTend6);
+  distanciaTend := Abs(Close[1] - emaTend1);
+  range1 := High[1] - Low[1];
+
+  parametrosOK := (Contratos >= 1) and (PeriodoKeltner >= 2) and
+    (PeriodoATR >= 2) and (PeriodoTendencia >= 10) and
+    (DesvioKeltner > 0) and (ATRMinPontos > 0) and
+    (ATRMaxPontos > ATRMinPontos) and (AlvoPontos >= 5) and
+    (StopPontos > AlvoPontos) and (GatilhoBreakeven > 0) and
+    (OffsetBreakeven >= 0) and (MaxBarrasPosicao >= 1) and
+    (CooldownBarras >= 0) and (MaxOperacoesDia >= 1) and
+    (MetaDiaReais > 0) and (PerdaMaxDiaReais > 0) and
+    (InicioEntradas < FimEntradas) and (FimEntradas < Zerar);
+
+  dadosOK := (CurrentBar > PeriodoTendencia + 10) and
+    (Date[2] = dataAtual) and (atr1 > 0);
+
+  // O setup foi criado para lateralidade. Evita reversao quando o mercado
+  // acelera, quando a vela e anormal ou quando o preco se afasta da EMA50.
+  regimeOK := dadosOK and
+    (atr1 >= ATRMinPontos) and (atr1 <= ATRMaxPontos) and
+    (inclinacao <= InclinacaoMaxATR * atr1) and
+    (distanciaTend <= DistanciaMaxTendenciaATR * atr1) and
+    (range1 <= RangeMaxATR * atr1);
+
+  sinal := 0;
+  // Diferente do video, nao vende simplesmente porque continua acima.
+  // Exige excursao fora em [2] e retorno confirmado para dentro em [1].
+  if regimeOK and parametrosOK then
+  begin
+    if (Close[2] < bandaInf2) and (Close[1] >= bandaInf1) and
+       (Close[1] < emaK1) and (Close[1] > Open[1]) then
+      sinal := 1
+    else if (Close[2] > bandaSup2) and (Close[1] <= bandaSup1) and
+            (Close[1] > emaK1) and (Close[1] < Open[1]) then
+      sinal := -1;
+  end;
+
+  // Controle local estimado. Na Automacao do Profit, repetir obrigatoriamente
+  // MetaDiaReais e PerdaMaxDiaReais como trava externa autoritativa.
+  if HasPosition and (not haviaPosicao) then
+  begin
+    barraEntrada := CurrentBar;
+    estavaComprado := IsBought;
+    if IsBought then precoEntrada := BuyPrice else precoEntrada := SellPrice;
+  end;
+
+  if (not HasPosition) and haviaPosicao then
+  begin
+    if precoEntrada > 0 then
+    begin
+      if estavaComprado then
+        resultadoTrade := (Close - precoEntrada) * 0.20 * Contratos
+      else
+        resultadoTrade := (precoEntrada - Close) * 0.20 * Contratos;
+      resultadoDia := resultadoDia + resultadoTrade;
+    end;
+    ultimaBarraSaida := CurrentBar;
+    barraEntrada := -1;
+    precoEntrada := 0;
+  end;
+  haviaPosicao := HasPosition;
+
+  riscoDiaOK := (resultadoDia < MetaDiaReais) and
+    (resultadoDia > -PerdaMaxDiaReais);
+
+  Plot(sinal);
+  Plot2(bandaSup1);
+  Plot3(emaK1);
+  Plot4(bandaInf1);
+  Plot5(resultadoDia);
+
+  if HabilitarSimulador and parametrosOK then
+  begin
+    if (horaAtual >= Zerar) or (horaAtual < InicioEntradas) or
+       (not riscoDiaOK) then
+    begin
+      if HasPendingOrders then CancelPendingOrders;
+      if HasPosition then ClosePosition;
+    end
+    else if HasPosition then
+    begin
+      if (barraEntrada < 0) or
+         (CurrentBar - barraEntrada >= MaxBarrasPosicao) then
+      begin
+        if HasPendingOrders then CancelPendingOrders;
+        ClosePosition;
+      end
+      else if IsBought then
+      begin
+        alvoAtual := BuyPrice + AlvoPontos;
+        stopAtual := BuyPrice - StopPontos;
+        if High >= BuyPrice + GatilhoBreakeven then
+          stopAtual := BuyPrice + OffsetBreakeven;
+        // Saida antecipada na banda oposta, como no conceito original.
+        if Close[1] >= bandaSup1 then ClosePosition
+        else
+        begin
+          SellToCoverLimit(alvoAtual, Contratos);
+          SellToCoverStop(stopAtual, stopAtual - FolgaStop, Contratos);
+        end;
+      end
+      else if IsSold then
+      begin
+        alvoAtual := SellPrice - AlvoPontos;
+        stopAtual := SellPrice + StopPontos;
+        if Low <= SellPrice - GatilhoBreakeven then
+          stopAtual := SellPrice - OffsetBreakeven;
+        if Close[1] <= bandaInf1 then ClosePosition
+        else
+        begin
+          BuyToCoverLimit(alvoAtual, Contratos);
+          BuyToCoverStop(stopAtual, stopAtual + FolgaStop, Contratos);
+        end;
+      end;
+    end
+    else if (horaAtual >= InicioEntradas) and
+            (horaAtual <= FimEntradas) and riscoDiaOK and
+            (tradesHoje < MaxOperacoesDia) and (sinal <> 0) and
+            (CurrentBar - ultimaBarraSaida > CooldownBarras) and
+            (not HasPendingOrders) then
+    begin
+      if sinal = 1 then BuyAtMarket(Contratos)
+      else SellShortAtMarket(Contratos);
+      tradesHoje := tradesHoje + 1;
+    end;
+  end;
+end;
