@@ -61,3 +61,13 @@ class Tests(unittest.TestCase):
                 self.r.buffers[s]=[]
                 self.d[s]=replace(a,last_seq=a.first_seq-1,trades=())
         self.assertEqual(set(self.step(empty)),{MINI,FULL})
+
+    def test_proof_receipt_not_next_trade_closes_empty_interval(self):
+        def empty_with_lagging_trade_watermark():
+            for s in (MINI,FULL):
+                a=self.d[s]
+                self.r.buffers[s]=[]
+                self.r.watermarks_msc[s]=a.start-CLOCK_SHIFT*1000
+                self.d[s]=replace(a,last_seq=a.first_seq-1,trades=())
+        proof=self.step(empty_with_lagging_trade_watermark)
+        self.assertEqual(set(proof),{MINI,FULL})
