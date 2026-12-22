@@ -1232,6 +1232,17 @@ class Mt5ShadowRunner:
             return None
         return dt.hour * 3600 + dt.minute * 60 + dt.second
 
+    def _proven_session_second(self, symbol):
+        """Session second closed by independent coverage, not a fake tick."""
+        cutoff = getattr(self, "proven_closed_until_msc", {}).get(symbol)
+        if cutoff is None:
+            return None
+        dt = datetime.fromtimestamp(cutoff / 1000, tz=timezone.utc).astimezone(
+            _tz(TZ_SAO_PAULO))
+        if dt.date().isoformat() != self.session_date:
+            return None
+        return dt.hour * 3600 + dt.minute * 60 + dt.second
+
     def _copy(self, symbol, from_epoch, to_epoch):
         flag_all = getattr(self.mt5, "COPY_TICKS_ALL", 0)
         raw = self.mt5.copy_ticks_range(symbol, from_epoch, to_epoch,
@@ -1363,9 +1374,19 @@ class Mt5ShadowRunner:
         from qf_mt5_observable_features import TICK, _features
         sec_mini = self._session_second(self.mini)
         sec_full = self._session_second(self.full)
+        proven_mini = self._proven_session_second(self.mini)
+        proven_full = self._proven_session_second(self.full)
+        if proven_mini is not None:
+            sec_mini = max(sec_mini if sec_mini is not None else -1,
+                           proven_mini)
+        if proven_full is not None:
+            sec_full = max(sec_full if sec_full is not None else -1,
+                           proven_full)
         fb = self.funnel["bins"]
         fb["watermark_second_mini"] = sec_mini
         fb["watermark_second_full"] = sec_full
+        fb["proven_closed_second_mini"] = proven_mini
+        fb["proven_closed_second_full"] = proven_full
         if sec_mini is None or sec_full is None:
             fb["blocked_reason"] = (
                 "watermark_ausente_mini" if sec_mini is None
