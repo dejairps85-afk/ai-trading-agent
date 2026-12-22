@@ -15,6 +15,7 @@ DAY = "2026-12-21"
 WINDOW = session_window(DAY)
 START, END = WINDOW["start_epoch_raw"], WINDOW["end_epoch_raw"]
 BIN_SECONDS = 10
+POLL_SECONDS = .1
 
 
 def require(ok, reason):
@@ -33,11 +34,19 @@ def model_file(path, expected):
 
 def verify(api, login, terminal):
     a, t = api.account_info(), api.terminal_info()
-    require(a and t and t.connected and a.login == login and login > 0
-            and a.server == SERVER and type(a.trade_mode) is int
-            and a.trade_mode == 0 and a.currency == "BRL"
-            and PureWindowsPath(terminal).is_absolute()
-            and PureWindowsPath(t.path) == PureWindowsPath(terminal), "demo_identity")
+    # Keep every guard independent so a transient failure names the exact
+    # condition instead of collapsing unrelated states into demo_identity.
+    require(a is not None, "demo_account_info_unavailable")
+    require(t is not None, "demo_terminal_info_unavailable")
+    require(t.connected is True, "demo_terminal_disconnected")
+    require(login > 0 and a.login == login, "demo_login_changed")
+    require(a.server == SERVER, "demo_server_changed")
+    require(type(a.trade_mode) is int, "demo_trade_mode_invalid")
+    require(a.trade_mode == 0, "demo_account_not_demo")
+    require(a.currency == "BRL", "demo_currency_changed")
+    require(PureWindowsPath(terminal).is_absolute(), "terminal_path_not_absolute")
+    require(PureWindowsPath(t.path) == PureWindowsPath(terminal),
+            "demo_terminal_path_changed")
 
 
 class Reader:
@@ -168,7 +177,7 @@ def observe(api, models, root, login, terminal, clock=time.time,
         reader = Reader(api, login, terminal, stream, clock)
         producer = Mt5ShadowRunner(reader, models, mini=MINI, full=FULL,
             session_date=session_date, shift_seconds=CLOCK_SHIFT, hypothesis="Clear-10800",
-            prospective=True, poll_interval_s=.4, clock=clock,
+            prospective=True, poll_interval_s=POLL_SECONDS, clock=clock,
             journal_path=str(path / "shadow.jsonl"))
         try:
             connect_gate(producer, snapshot_factory(producer))
@@ -196,7 +205,7 @@ def observe(api, models, root, login, terminal, clock=time.time,
                               to_epoch=int(now)-CLOCK_SHIFT)
                 first_poll = False
                 previous = now
-                sleep(.4)
+                sleep(POLL_SECONDS)
         finally:
             producer.journal.close()
 
