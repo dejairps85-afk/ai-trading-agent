@@ -58,13 +58,30 @@ class Reader:
         self.account_info = api.account_info
         self.terminal_info = api.terminal_info
         self.COPY_TICKS_ALL = api.COPY_TICKS_ALL
-        self.check = lambda: verify(api, login, terminal)
+        self.api, self.login, self.terminal = api, login, terminal
         self.fetch = api.copy_ticks_range
         self.last_error = getattr(
             api, "last_error", lambda: (None, "last_error_unavailable"))
         self.stream, self.clock = stream, clock
         self.attempts, self.retry_sleep = attempts, retry_sleep
         self.check()
+
+    def check(self):
+        transient = {"demo_account_info_unavailable",
+                     "demo_terminal_info_unavailable",
+                     "demo_terminal_disconnected"}
+        for attempt in range(1, self.attempts + 1):
+            try:
+                verify(self.api, self.login, self.terminal)
+                return
+            except ValueError as exc:
+                reason = str(exc)
+                if reason not in transient or attempt == self.attempts:
+                    raise
+                self._write(dict(kind="identity_diagnostic",
+                    stage="identity_retry_" + str(attempt),
+                    received=self.clock(), reason=reason, outcome="retry"))
+                self.retry_sleep(.1 * attempt)
 
     @staticmethod
     def _utc(value):
