@@ -54,6 +54,29 @@ class Tests(unittest.TestCase):
     def test_duplicate(self):
         self.assertFalse(self.step(lambda:self.r.buffers[MINI].append(self.r.buffers[MINI][0])))
 
+    def test_equal_multiset_with_different_order_is_valid(self):
+        def reordered_duplicates():
+            for s in (MINI,FULL):
+                first=self.r.buffers[s][0]
+                second=dict(first,time_msc=first["time_msc"]-1)
+                second["time"]=second["time_msc"]//1000
+                self.r.buffers[s]=[first,second,first]
+                a=self.d[s]
+                keys=(Mt5ShadowRunner._key(second),
+                      Mt5ShadowRunner._key(first),
+                      Mt5ShadowRunner._key(first))
+                self.d[s]=replace(a,last_seq=a.first_seq+2,
+                                  trades=tuple((a.first_seq+i,key)
+                                               for i,key in enumerate(keys)))
+        self.assertEqual(set(self.step(reordered_duplicates)),{MINI,FULL})
+
+    def test_mismatch_diagnostic_names_symbol_and_cardinality(self):
+        self.step(lambda:self.r.buffers[FULL][0].update(volume=4))
+        reasons=self.r.funnel["coverage"]["blocked_by_reason"]
+        detail=next(k for k in reasons if k.startswith("buffer_mismatch:"))
+        self.assertIn(FULL,detail)
+        self.assertIn("producer=1:witness=1:intersection=0",detail)
+
     def test_complete_empty_interval_is_valid_after_warmup(self):
         def empty():
             for s in (MINI,FULL):
