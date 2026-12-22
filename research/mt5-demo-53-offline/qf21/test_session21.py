@@ -10,7 +10,8 @@ from qf_dol_watermark import CoverageProof
 from test_qf_demo_integrated import Api
 from test_demo_dispatch import TERMINAL
 from session21 import (DAY, MINI, FULL, PAIR, START, CLOCK_SHIFT, observe,
-    CoverageSnapshot, GlobalHealth, Reader, reserve, model_file, connect_gate)
+    CoverageSnapshot, GlobalHealth, Reader, reserve, model_file, connect_gate,
+    bootstrap_from)
 from bridge21 import Pilot
 
 
@@ -104,12 +105,17 @@ class Session(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"coverage_source_required"):
             connect_gate(runner,None)
 
+    def test_late_bootstrap_uses_latest_closed_bin_not_opening(self):
+        self.assertEqual(bootstrap_from(START+60.3,START),START+50)
+        self.assertEqual(bootstrap_from(START+9.9,START),START)
+        self.assertEqual(bootstrap_from(START+10,START),START)
+
     def test_readonly_raw_to_journal(self):
         from session21 import END
         def ticks(symbol, start, end, flags):
             self.assertIsInstance(start, datetime)
             self.assertEqual(start.tzinfo, timezone.utc)
-            self.assertEqual(start.timestamp(), START-CLOCK_SHIFT)
+            self.assertEqual(start.timestamp(), START+50-CLOCK_SHIFT)
             start, end = int(start.timestamp()), int(end.timestamp())
             return [dict(time=t,bid=5639.5,ask=5640.5,last=5640.,volume=300,
                          time_msc=t*1000,flags=56|0x500,volume_real=300.)
@@ -125,7 +131,13 @@ class Session(unittest.TestCase):
                 snapshot_factory=lambda runner: (
                     lambda cutoff,now: CoverageSnapshot(GlobalHealth())))
         path = self.root/("QF-"+DAY)
-        self.assertEqual(len((path/"ranges.jsonl").read_text().splitlines()),2)
+        ranges = [json.loads(x) for x in
+                  (path/"ranges.jsonl").read_text().splitlines()]
+        self.assertEqual(len([x for x in ranges
+                              if x.get("kind") == "range"]),2)
+        bootstrap = [x for x in ranges if x.get("kind") == "bootstrap"]
+        self.assertEqual(len(bootstrap),1)
+        self.assertEqual(bootstrap[0]["from_epoch"],START+50)
         events = [json.loads(x) for x in (path/"shadow.jsonl").read_text().splitlines()]
         self.assertEqual(events[-1]["type"],"heartbeat")
         self.assertTrue(any(e["type"]=="abstention" for e in events))
