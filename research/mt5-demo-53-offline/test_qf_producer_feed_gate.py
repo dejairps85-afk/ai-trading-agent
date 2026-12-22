@@ -118,3 +118,25 @@ class ProducerGateTest(unittest.TestCase):
         second = runner._closed_bin_records()[0]
         self.assertIsNone(second['features']['pair'])
         self.assertIn('coverage_regression',second['quality']['feed_gate']['pair']['reason'])
+
+    def test_preclosure_proof_can_close_without_later_trade(self):
+        now=33310.5
+        runner=SimpleNamespace(prospective=True,models={'pair':None},mini='WDO',
+            full='DOL',clock=lambda:now,connection_segment=1)
+        def records():
+            if getattr(runner,'proven_closed_until_msc',{}).get('DOL') != 33310000:
+                return []
+            return [{"feature_cutoff_epoch":33310,
+                     "target_start_epoch":33311,
+                     "features":{"pair":[0]}}]
+        runner._closed_bin_records=records
+        def snapshot(cutoff,decision):
+            proofs={s:CoverageProof(s,cutoff,decision,'fixture',True)
+                    for s in ('WDO','DOL')}
+            return CoverageSnapshot(GlobalHealth(),proofs,{},
+                {'WDO':decision,'DOL':decision},evidence_status='ready')
+        install_feed_gate(runner,model_dependencies={'pair':('WDO','DOL')},
+                          snapshot=snapshot,warmup_checks=1)
+        recs=runner._closed_bin_records()
+        self.assertEqual(len(recs),1)
+        self.assertTrue(recs[0]['quality']['feed_gate']['pair']['allowed'])
