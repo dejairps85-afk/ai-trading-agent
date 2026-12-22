@@ -129,6 +129,10 @@ def read_snapshot(path, now=None):
         return empty("waiting", "Journal ainda não disponível.")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return empty("invalid", "Falha de leitura ou de integridade. Dados ocultados.")
+    return summarize(header, hb, decisions, acks, outcomes, seq, partial, now)
+
+
+def summarize(header, hb, decisions, acks, outcomes, seq, partial, now):
     totals = dict(predictions=0, abstentions=0, eligible=0, candidates=0,
                   late=0, unconfirmed=0, acks=len(acks), outcomes=outcomes, entries=seq)
     recent, reasons = [], Counter()
@@ -203,17 +207,177 @@ def read_snapshot(path, now=None):
         return empty("invalid", "Estrutura do journal incompatível. Dados ocultados.")
 
 
-def handler_for(path, port, performance_path=None, ranges_path=None):
+class AppendSnapshot:
+    """Read-only incremental chain scan. Validates complete appended records.
+    Each refresh checks the original header and prior boundary; the historical
+    prefix is not fully rescanned. A replaced/truncated file or bad chain fails closed.
+    """
+    def __init__(self, path, budget=16*1024*1024):
+        self.path = Path(path) if path else None
+        self.budget = budget
+        self.offset = self.seq = self.outcomes = 0
+        self.header = self.hb = self.prev = self.identity = None
+        self.decisions, self.acks = {}, {}
+        self.first_hash = self.last_hash = None
+        self.last_at = 0
+        self.last_size = self.last_mtime = None
+        self.failure = None
+
+    def _scan(self, now):
+        if self.path is None:
+            return empty("waiting", "Configure o caminho do journal.")
+        header,hb,prev,seq=self.header,self.hb,self.prev,self.seq
+        decisions,acks,outcomes=self.decisions,self.acks,self.outcomes
+        partial=False
+        consumed=0
+        try:
+            with self.path.open("rb") as stream:
+                import os
+                stat=os.fstat(stream.fileno())
+                identity=(stat.st_dev,stat.st_ino)
+                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
+                    return empty("invalid","Journal substituído ou truncado. Leitura bloqueada.")
+                if self.offset:
+                    line=stream.readline(MAX_LINE+1)
+                    if hashlib.sha256(line).digest()!=self.first_hash:
+                        return empty("invalid","Cabeçalho do journal alterado.")
+                    stream.seek(self.last_at)
+                    if hashlib.sha256(stream.readline(MAX_LINE+1)).digest()!=self.last_hash:
+                        return empty("invalid","Limite anterior do journal alterado.")
+                    if self.last_size==stat.st_size and self.last_mtime!=stat.st_mtime_ns:
+                        return empty("invalid","Journal alterado sem acréscimo.")
+                self.identity=identity
+                stream.seek(self.offset)
+                began=time.monotonic()
+                while stream.tell()<stat.st_size and consumed<self.budget and time.monotonic()-began<.8:
+                    pos=stream.tell()
+                    line=stream.readline(min(MAX_LINE+1,stat.st_size-pos))
+                    if not line:
+                        break
+                    if len(line)>MAX_LINE:
+                        return empty("invalid","Linha excede o limite de leitura.")
+                    if not line.endswith(b"\n"):
+                        partial=True
+                        stream.seek(pos)
+                        break
+                    consumed+=len(line)
+                    line_hash=hashlib.sha256(line).digest()
+                    if not seq: self.first_hash=line_hash
+                    self.last_hash,self.last_at=line_hash,pos
+                    self.offset=stream.tell()
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("row")
+                    body = dict(row)
+                    h = body.pop("entry_hash", None)
+                    if type(row.get("seq")) is not int or row["seq"] != seq or row.get("prev_hash") != prev or digest(body) != h:
+                        raise ValueError("chain")
+                    prev = h
+                    seq += 1
+                    kind = row.get("type")
+                    if seq == 1:
+                        if (kind != "header" or not demo(row) or row.get("execution_surface") != "none_read_only"
+                                or row.get("prospective") is not True
+                                or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row.get("session_date")))
+                                or not isinstance(row.get("model_pins"), dict)):
+                            return empty("blocked", "Origem diferente de Clear Demo shadow prospectivo.")
+                        header = row
+                        continue
+                    if kind == "header":
+                        raise ValueError("duplicate header")
+                    if kind == "connection_provenance":
+                        if not demo(row.get("current") or {}):
+                            return empty("blocked", "Mudança de identidade: origem não é Clear Demo.")
+                    if kind == "heartbeat":
+                        if not demo(row):
+                            return empty("blocked", "Heartbeat fora da Clear Demo.")
+                        hb = row
+                    elif kind in ("prediction", "abstention"):
+                        if (row.get("model_pin") != header["model_pins"].get(row.get("model"))
+                                or not row.get("model_pin") or row.get("prospective") is not True
+                                or row.get("source") != "MT5" or row.get("session") != header["session_date"]
+                                or row.get("mini") != header.get("mini") or row.get("full") != header.get("full")):
+                            raise ValueError("decision provenance")
+                        if len(decisions) >= MAX_DECISIONS:
+                            return empty("invalid", "Limite de decisões excedido.")
+                        decisions[row["seq"]] = row
+                    elif kind == "prediction_persisted":
+                        ref = row.get("ref_seq")
+                        target = decisions.get(ref)
+                        if (type(ref) is not int or target is None or ref in acks or
+                            row.get("ref_type") != target.get("type") or row.get("key") != target.get("key")
+                            or row.get("model") != target.get("model")):
+                            raise ValueError("ack")
+                        acks[ref] = row
+                    elif kind == "outcome":
+                        outcomes += 1
+
+                self.header,self.hb,self.prev,self.seq=header,hb,prev,seq
+                self.outcomes=outcomes
+                self.last_size,self.last_mtime=stat.st_size,stat.st_mtime_ns
+                if header is None:
+                    return empty("waiting","Aguardando cabeçalho completo.")
+                result=summarize(header,hb,decisions,acks,outcomes,seq,partial,now)
+                result["scan"]={"bytes_read":self.offset,"bytes_available":stat.st_size,
+                                "incremental":True,"catching_up":not partial and self.offset<stat.st_size}
+                if result["scan"]["catching_up"] and result["status"] not in ("invalid","blocked"):
+                    result["status"]="catching_up"
+                    result["detail"]="Validando registros acumulados; dados exibidos são prefixo verificado, não estado ao vivo."
+                return result
+        except FileNotFoundError:
+            return empty("invalid" if self.offset else "waiting","Journal não está disponível.")
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            return empty("invalid","Falha de leitura ou integridade. Dados ocultados.")
+
+    def update(self, now=None):
+        if self.failure is not None: return self.failure
+        r=self._scan(time.time() if now is None else now)
+        if r["status"] in ("invalid","blocked"): self.failure=r
+        return r
+
+
+def observation_progress(path, witness_root):
+    # No private file contents or path are returned; only known startup stages and counts.
+    stages={"starting":"Preparação iniciada","pin_ok":"Modelo verificado",
+            "demo_flat_symbols_verified":"Clear Demo verificada e zerada",
+            "starting_observation_no_dispatch":"Observação iniciada, executor desarmado",
+            "complete":"Observação encerrada"}
+    out={"stage":None,"timestamp":None,"witness":{}}
+    try:
+        if path is not None:
+            with Path(path).open("rb") as f:
+                for raw in f:
+                    if len(raw)>4096 or not raw.endswith(b"\n"): break
+                    r=json.loads(raw); event=r.get("event"); ts=r.get("utc")
+                    if event in stages and number(ts): out.update(stage=stages[event],timestamp=ts)
+                    elif isinstance(event,str) and event.startswith(("ValueError:","RuntimeError","TypeError","OSError","AssertionError")):
+                        out.update(stage="Falha do observador (consulte o relatório técnico)",timestamp=ts if number(ts) else None)
+    except (OSError,ValueError,TypeError): pass
+    if witness_root:
+        for symbol in ("WDOF27","DOLF27"):
+            try:
+                files=[f for f in (Path(witness_root)/symbol).glob("*.json") if f.stem.isdigit()][:10000]
+                out["witness"][symbol]={"files":len(files),"last_end_epoch":max((int(f.stem) for f in files),default=0)/1000 or None}
+            except OSError: pass
+    return out
+
+
+def handler_for(path, port, performance_path=None, ranges_path=None, private_host=None, incremental=False, audit_path=None, witness_root=None):
+    reader=AppendSnapshot(path) if incremental else None
+    hosts={f"127.0.0.1:{port}",f"localhost:{port}"}
+    if private_host:
+        hosts.update((private_host,private_host+":443"))
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
         def do_GET(self):
             # Loopback and strict Host: no public listener or DNS-rebinding access.
-            if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            if self.headers.get("Host") not in hosts:
                 self.send_error(403)
                 return
             if self.path == "/api/snapshot":
-                snapshot = read_snapshot(path)
+                snapshot = reader.update() if reader else read_snapshot(path)
+                snapshot["observation"]=observation_progress(audit_path,witness_root)
                 snapshot["financial"] = read_performance(performance_path)
                 snapshot["market"] = sample(ranges_path, snapshot.get("contracts")) if snapshot["status"] in ("observed", "stale") else None
                 data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode()
@@ -243,10 +407,15 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--performance", type=Path, help="private reconciled Demo snapshot")
     parser.add_argument("--ranges", action="store_true", help="read sibling ranges.jsonl as an uncertified chart sample")
+    parser.add_argument("--private-host", help="exact existing private tailnet hostname; listener stays loopback")
+    parser.add_argument("--audit-status", type=Path)
+    parser.add_argument("--witness-session", type=Path)
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("porta fora do intervalo")
-    with HTTPServer(("127.0.0.1", args.port), handler_for(args.journal, args.port, args.performance, args.journal.with_name("ranges.jsonl") if args.ranges and args.journal else None)) as server:
+    if args.private_host and not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net",args.private_host):
+        parser.error("hostname Tailscale inválido")
+    with HTTPServer(("127.0.0.1", args.port), handler_for(args.journal, args.port, args.performance, args.journal.with_name("ranges.jsonl") if args.ranges and args.journal else None, args.private_host, True, args.audit_status, args.witness_session)) as server:
         print(f"QuantumFlow Intelligence | http://127.0.0.1:{args.port}", flush=True)
         server.serve_forever()
 

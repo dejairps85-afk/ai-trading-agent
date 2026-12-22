@@ -77,3 +77,41 @@ Candles de 1 minuto no relógio bruto do feed; tijolos Renko experimentais com t
 ### Evidência de teste
 
 Testes de extensão em `test_extensions.py`: reconciliação por posição, encargos, parcial, identidade real/incorreta, histórico indisponível, exclusões, arquivo inalterado/alteração rejeitada, métrica sem denominador, sobreposição de ticks e amostra inválida. O teste native também lê os ranges gerados pela função original observacional com API simulada. Testes não são operações de mercado.
+
+
+## v0.3 — mobile e monitoramento incremental
+
+Versão exclusivamente de visualização. Layout conferido em viewport de 428 × 926.
+O painel permite alternar o fuso de eventos Rondônia/Brasília, pausar a atualização automática,
+selecionar 20/80/200 previsões recentes, tocar nos gráficos e filtrar decisões. O calendário
+financeiro permanece agrupado por dia BRT, como a fonte histórica. Nenhuma métrica financeira
+é fabricada sem snapshot reconciliado.
+
+O servidor continua escutando apenas em 127.0.0.1 e aceita GET nas três rotas estáticas e
+no endpoint de snapshot. O argumento opcional --private-host aceita um único hostname
+Tailscale previamente autorizado, para um proxy privado já configurado; não abre porta
+nem configura Funnel. Nunca use acesso público ou compartilhe a chave da testemunha.
+
+--audit-status recebe opcionalmente o arquivo observe.jsonl do processo observacional.
+Só expõe nomes definidos de etapas e timestamp; nunca o caminho, segredo ou exceção bruta.
+--witness-session recebe a raiz do dia dos arquivos de evidência; o número de arquivos
+publicados por símbolo não significa cobertura causal comprovada. A interface também
+mostra a verificabilidade do journal e os dados parciais do processamento.
+
+O leitor incremental processa registros completos encadeados em lotes limitados (16 MiB
+e orçamento de tempo por leitura). Checa o cabeçalho e o último registro validado antes
+de continuar. Rejeita substituição, truncamento, falha de cadeia e alteração sem acréscimo.
+Não refaz a auditoria integral do prefixo histórico a cada chamada; a leitura offline
+original permanece disponível. Se atrasado, a interface identifica o prefixo e não o
+rotula como dados ao vivo. O limite de decisões permanece e falhas ocultam os dados.
+Não fornece garantias de latência ou cobertura, nem é um certificado de feed.
+
+Exemplo (substitua variáveis privadas localmente, sem commit de caminhos ou dados):
+
+    python intelligence/dashboard.py --port 8765 --journal "$Journal" --ranges --audit-status "$Observe" --witness-session "$WitnessDay" --private-host "$TailnetHost"
+
+Testes: 22 testes unitários/integração locais, incluindo equivalência incremental,
+linha parcial, alteração de limite, backlog, Host exato, recusa de escrita e etapas
+autorizadas. O frontend foi exercitado com o seletor de fuso, atualização automática
+e janela de previsões em navegador local. Ausência de dados permanece explicitamente
+marcada. Não representa validação operacional do modelo ou desempenho financeiro.

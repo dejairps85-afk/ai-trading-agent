@@ -11,7 +11,7 @@ from http.client import HTTPConnection
 from http.server import HTTPServer
 from threading import Thread
 
-from dashboard import read_snapshot, handler_for, MODEL, TARGET, SERVER
+from dashboard import read_snapshot, handler_for, AppendSnapshot, observation_progress, MODEL, TARGET, SERVER
 from market import sample
 from qf_mt5_calibration_shadow import ShadowJournal, Mt5ShadowRunner
 from session21 import DAY, START, END, CLOCK_SHIFT, MINI, FULL, observe
@@ -147,6 +147,59 @@ class DashboardTest(unittest.TestCase):
         c.request("POST","/api/snapshot");r=c.getresponse();self.assertEqual(r.status,501);r.read()
         c.request("GET","/api/snapshot",headers={"Host":"untrusted.example"});r=c.getresponse();self.assertEqual(r.status,403);r.read()
         c.request("GET","/../../etc/passwd");r=c.getresponse();self.assertEqual(r.status,404);r.read()
+
+
+    def test_incremental_append_and_equivalence(self):
+        reader=AppendSnapshot(self.path)
+        self.assertEqual(reader.update(self.now)["status"],"waiting")
+        j=self.writer()
+        self.heartbeat(j)
+        first=reader.update(self.now)
+        self.assertEqual(first["status"],"observed")
+        self.decision(j)
+        self.heartbeat(j)
+        second=reader.update(self.now)
+        direct=read_snapshot(self.path,self.now)
+        self.assertEqual(second["totals"],direct["totals"])
+        self.assertEqual(second["decisions"],direct["decisions"])
+        self.assertGreater(second["scan"]["bytes_read"],first["scan"]["bytes_read"])
+        self.assertEqual(reader.update(self.now)["totals"],second["totals"])
+
+    def test_incremental_partial_and_boundary_failure(self):
+        j=self.writer(); self.heartbeat(j);j.close()
+        reader=AppendSnapshot(self.path)
+        reader.update(self.now)
+        with self.path.open("ab") as f:f.write(b'{"type":')
+        self.assertTrue(reader.update(self.now)["partial_tail"])
+        self.path.write_bytes(self.path.read_bytes().replace(b'"poll": 7',b'"poll": 8'))
+        self.assertEqual(reader.update(self.now)["status"],"invalid")
+
+    def test_incremental_bounded_catchup(self):
+        j=self.writer();self.decision(j);self.heartbeat(j);j.close()
+        reader=AppendSnapshot(self.path,budget=1)
+        for _ in range(10):
+            r=reader.update(self.now)
+            if r["status"]=="observed":break
+            self.assertIn(r["status"],("catching_up","waiting"))
+        self.assertEqual(r["status"],"observed")
+        self.assertEqual(r["totals"]["candidates"],1)
+
+    def test_private_host_exact_and_write_rejected(self):
+        server=HTTPServer(("127.0.0.1",0),handler_for(self.path,0))
+        server.RequestHandlerClass=handler_for(self.path,server.server_port,private_host="device.example.ts.net",incremental=True)
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        c=HTTPConnection("127.0.0.1",server.server_port,timeout=3);self.addCleanup(c.close)
+        c.request("GET","/api/snapshot",headers={"Host":"device.example.ts.net"});r=c.getresponse();self.assertEqual(r.status,200);r.read()
+        c.request("GET","/",headers={"Host":"other.example.ts.net"});r=c.getresponse();self.assertEqual(r.status,403);r.read()
+        c.request("POST","/api/snapshot",headers={"Host":"device.example.ts.net"});r=c.getresponse();self.assertEqual(r.status,501);r.read()
+
+    def test_observation_only_allowlisted_stage(self):
+        audit=self.path.with_name("observe.jsonl")
+        audit.write_text('{"event":"pin_ok","utc":1}\n{"event":"private_unrecognized","utc":2}\n',encoding="utf-8")
+        s=observation_progress(audit,None)
+        self.assertEqual(s["timestamp"],1)
+        self.assertNotIn("private_unrecognized",json.dumps(s))
 
 
 if __name__ == "__main__":
