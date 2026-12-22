@@ -17,6 +17,8 @@ class CoverageSnapshot:
     proofs: dict = field(default_factory=dict)
     ticks: dict = field(default_factory=dict)
     latest_event_msc: dict = field(default_factory=dict)
+    evidence_status: str = None
+    evidence_reason: str = None
 
 
 def install_feed_gate(runner, *, model_dependencies, snapshot,
@@ -42,9 +44,33 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
     supervisor = FeedSupervisor(models, warmup_checks=warmup_checks)
     original = runner._closed_bin_records
     prior_segment = runner.connection_segment
+    snapshot_cache = {}
+    prechecked = set()
 
     def checked():
         nonlocal supervisor, prior_segment
+        # The independent witness may prove a closed interval before a sparse
+        # contract emits its next tick.  Ask for that proof first so the
+        # producer does not confuse "no later trade" with "bin still open".
+        pre_now = runner.clock()
+        pre_cutoff_ms = (int(pre_now) // 10) * 10000
+        if (pre_cutoff_ms not in prechecked
+                and pre_cutoff_ms <= int(pre_now * 1000) < pre_cutoff_ms + 1000):
+            try:
+                pre_view = snapshot(pre_cutoff_ms, int(pre_now * 1000))
+            except (AttributeError, KeyError, TypeError, ValueError,
+                    RuntimeError, OSError):
+                pre_view = None
+            if isinstance(pre_view, CoverageSnapshot) and \
+                    pre_view.evidence_status in ("warmup", "ready"):
+                prechecked.add(pre_cutoff_ms)
+                snapshot_cache[pre_cutoff_ms] = pre_view
+                if pre_view.evidence_status == "ready" and all(
+                    s in pre_view.proofs for s in symbols
+                ):
+                    proven = getattr(runner, "proven_closed_until_msc", {})
+                    runner.proven_closed_until_msc = dict(proven, **{
+                        s: pre_cutoff_ms for s in symbols})
         records = original()
         if runner.connection_segment != prior_segment:
             # Do not grant a reconnect a clean ACTIVE state.
@@ -77,7 +103,9 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
                 else:
                     snapshot_started = runner.clock()
                     timing["snapshot_started_at_epoch"] = snapshot_started
-                    view = snapshot(cutoff_ms, now_ms)
+                    view = snapshot_cache.get(cutoff_ms)
+                    if view is None:
+                        view = snapshot(cutoff_ms, now_ms)
                     snapshot_completed = runner.clock()
                     timing["snapshot_completed_at_epoch"] = snapshot_completed
                     timing["snapshot_duration_ms"] = (
@@ -113,7 +141,11 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
                             proof.covered_until_msc if good else None)
                     for choice in supervisor.evaluate(now_ms, health, view.global_health):
                         if not choice.allowed:
-                            reasons[choice.model] = choice.reason
+                            reason = choice.reason
+                            if reason == "global_connection_failure" and \
+                                    view.evidence_reason:
+                                reason += ":" + view.evidence_reason
+                            reasons[choice.model] = reason
             except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
                 supervisor.evaluate(0, {}, GlobalHealth(connection_ok=False))
                 reasons = {m.name: "coverage_evidence_unavailable" for m in models}
