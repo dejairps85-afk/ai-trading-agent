@@ -2,6 +2,7 @@
 import argparse
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from demo_dispatch import MINI, FULL, SERVER, CLOCK_SHIFT
 from gate import DIRECTIONAL_MODEL as PAIR, DIRECTIONAL_TARGET
@@ -40,27 +41,81 @@ def verify(api, login, terminal):
 
 class Reader:
     """Only the methods needed by Mt5ShadowRunner. No implicit reconnect."""
-    def __init__(self, api, login, terminal, stream, clock):
+    def __init__(self, api, login, terminal, stream, clock, *,
+                 attempts=3, retry_sleep=time.sleep):
+        require(type(attempts) is int and 1 <= attempts <= 5,
+                "invalid_copy_attempts")
         self.account_info = api.account_info
         self.terminal_info = api.terminal_info
         self.COPY_TICKS_ALL = api.COPY_TICKS_ALL
         self.check = lambda: verify(api, login, terminal)
         self.fetch = api.copy_ticks_range
+        self.last_error = getattr(
+            api, "last_error", lambda: (None, "last_error_unavailable"))
         self.stream, self.clock = stream, clock
+        self.attempts, self.retry_sleep = attempts, retry_sleep
         self.check()
+
+    @staticmethod
+    def _utc(value):
+        """MetaTrader5 requires UTC datetimes for CopyTicksRange.
+
+        The shadow runner works in raw epoch seconds.  Passing those integers
+        through happened to work for some recent WDO ranges but failed with
+        ``Terminal: Call failed`` for the opening range and for DOL.  Convert
+        explicitly at this boundary so producer and witness use the same SDK
+        contract.
+        """
+        if isinstance(value, datetime):
+            require(value.tzinfo is not None, "naive_copy_time")
+            return value.astimezone(timezone.utc)
+        require(type(value) in (int, float), "invalid_copy_time")
+        return datetime.fromtimestamp(value, timezone.utc)
+
+    @staticmethod
+    def _error(value):
+        if isinstance(value, tuple):
+            return list(value)
+        if isinstance(value, list):
+            return value
+        return [None, str(value)]
+
+    def _write(self, payload):
+        self.stream.write(json.dumps(payload, allow_nan=False) + "\n")
+        self.stream.flush()
 
     def copy_ticks_range(self, symbol, start, end, flags):
         self.check()
         require(symbol in (MINI, FULL), "wrong_symbol")
-        raw = self.fetch(symbol, start, end, flags)
-        receipt = self.clock()
-        self.check()
-        require(raw is not None, "copy_failed")
-        rows = Mt5ShadowRunner._rows(raw)
-        self.stream.write(json.dumps(dict(symbol=symbol, start=start, end=end,
-            received=receipt, rows=rows), allow_nan=False) + "\n")
-        self.stream.flush()
-        return rows
+        utc_start, utc_end = self._utc(start), self._utc(end)
+        require(utc_start <= utc_end, "invalid_copy_window")
+        last = None
+        for attempt in range(1, self.attempts + 1):
+            stage = "copy_ticks_range_attempt_" + str(attempt)
+            raw = self.fetch(symbol, utc_start, utc_end, flags)
+            receipt = self.clock()
+            try:
+                last = self._error(self.last_error())
+            except Exception as exc:
+                last = [None, "last_error_unavailable:" + type(exc).__name__]
+            self.check()
+            if raw is not None:
+                rows = Mt5ShadowRunner._rows(raw)
+                self._write(dict(kind="range", stage=stage, symbol=symbol,
+                    start=start, end=end, start_utc=utc_start.isoformat(),
+                    end_utc=utc_end.isoformat(), received=receipt,
+                    attempt=attempt, last_error=last, rows=rows))
+                return rows
+            self._write(dict(kind="copy_diagnostic", stage=stage,
+                symbol=symbol, start=start, end=end,
+                start_utc=utc_start.isoformat(), end_utc=utc_end.isoformat(),
+                received=receipt, attempt=attempt, last_error=last,
+                outcome="retry" if attempt < self.attempts else "abstain"))
+            if attempt < self.attempts:
+                self.retry_sleep(.15 * attempt)
+        # Never translate an SDK failure to an empty market interval.
+        raise ValueError("copy_failed:%s:%s:%s:%s" %
+                         (symbol, start, end, json.dumps(last)))
 
 
 def unproven(cutoff, now):
