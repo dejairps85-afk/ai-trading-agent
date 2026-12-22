@@ -100,6 +100,12 @@ class Session(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"outside"):
             observe(self.api,self.models,self.root,777,TERMINAL,lambda:START-86400)
 
+    def test_verify_reports_exact_identity_failure(self):
+        from session21 import verify
+        self.api.t.connected = False
+        with self.assertRaisesRegex(ValueError,"demo_terminal_disconnected"):
+            verify(self.api,777,TERMINAL)
+
     def test_live_gate_has_no_unproven_fallback(self):
         runner = type("Runner",(),{})()
         with self.assertRaisesRegex(ValueError,"coverage_source_required"):
