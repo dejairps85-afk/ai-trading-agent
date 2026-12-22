@@ -218,8 +218,11 @@ def observe(api, models, root, login, terminal, clock=time.time,
                 # Later polls retain the established two-second overlap used
                 # for SDK boundary/deduplication handling.
                 from_epoch = previous if first_poll else max(start, previous-2)
-                producer.poll(from_epoch=int(from_epoch)-CLOCK_SHIFT,
-                              to_epoch=int(now)-CLOCK_SHIFT)
+                # Preserve sub-second boundaries.  Truncating `now` before
+                # CopyTicksRange can make the producer compare a different
+                # effective range from the witness near a cutoff.
+                producer.poll(from_epoch=from_epoch-CLOCK_SHIFT,
+                              to_epoch=now-CLOCK_SHIFT)
                 first_poll = False
                 previous = now
                 sleep(POLL_SECONDS)
