@@ -59,7 +59,7 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unstable"):
             stable_interval(api,MINI,self.end-10000,self.end,
                 receipt_msc=self.end+50,segment=1,first_seq=0,
-                secret=self.secret)
+                secret=self.secret,max_reads=2)
 
     def test_wdo_25_vs_23_is_explicit_veto(self):
         api=Api()
@@ -75,7 +75,21 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"witness_range_unstable"):
             stable_interval(api,MINI,self.end-10000,self.end,
                 receipt_msc=self.end+50,segment=1,first_seq=0,
-                secret=self.secret)
+                secret=self.secret,max_reads=2)
+
+    def test_third_read_may_confirm_settled_second_read(self):
+        api=Api()
+        settled=list(api.rows)
+        calls=[0]
+        def settling(*args):
+            calls[0]+=1
+            return [] if calls[0] == 1 else list(settled)
+        api.copy_ticks_range=settling
+        payload=stable_interval(api,MINI,self.end-10000,self.end,
+            receipt_msc=self.end+50,segment=1,first_seq=0,
+            secret=self.secret,max_reads=3)
+        self.assertEqual(calls[0],3)
+        self.assertEqual(len(payload["trades"]),1)
 
     def test_no_overwrite(self):
         payload=self.make(); path=self.root/DAY/MINI/(str(self.end)+".json")
