@@ -42,7 +42,7 @@ def _trade_keys(raw):
 
 def stable_interval(api, symbol, start_msc, end_msc, *, receipt_msc,
                     segment, first_seq, secret, session_date=DAY,
-                    pause=lambda: None):
+                    pause=lambda: None, max_reads=3):
     """Build one signed half-open interval or fail closed.
 
     MT5 CopyTicksRange is inclusive at both ends.  The upper bound is therefore
@@ -55,15 +55,25 @@ def stable_interval(api, symbol, start_msc, end_msc, *, receipt_msc,
     raw_end = end_msc - CLOCK_SHIFT * 1000 - 1
     start = datetime.fromtimestamp(raw_start / 1000, timezone.utc)
     end = datetime.fromtimestamp(raw_end / 1000, timezone.utc)
-    first = api.copy_ticks_range(symbol, start, end, api.COPY_TICKS_ALL)
-    err1 = api.last_error()
-    pause()
-    second = api.copy_ticks_range(symbol, start, end, api.COPY_TICKS_ALL)
-    err2 = api.last_error()
-    require(first is not None and second is not None and err1[0] in (0, 1)
-            and err2[0] in (0, 1), "witness_copy_failed")
-    a, b = _trade_keys(first), _trade_keys(second)
-    require(a == b, "witness_range_unstable")
+    require(type(max_reads) is int and 2 <= max_reads <= 5,
+            "witness_max_reads")
+    prior = None
+    stable = None
+    for attempt in range(max_reads):
+        raw = api.copy_ticks_range(symbol, start, end, api.COPY_TICKS_ALL)
+        err = api.last_error()
+        require(raw is not None and err[0] in (0, 1), "witness_copy_failed")
+        current = _trade_keys(raw)
+        if prior is not None and current == prior:
+            stable = current
+            break
+        prior = current
+        if attempt + 1 < max_reads:
+            pause()
+    # A third read may confirm a settling second read.  No convergence still
+    # fails closed; no data are published or silently reconciled.
+    require(stable is not None, "witness_range_unstable")
+    a = stable
     last_seq = first_seq + len(a) - 1
     receipt = receipt_msc() if callable(receipt_msc) else receipt_msc
     require(type(receipt) is int and receipt >= end_msc,
@@ -154,8 +164,8 @@ def main():
         next_end = int(first_end * 1000)
         while time.time() < end:
             now_msc = int(time.time() * 1000)
-            if now_msc < next_end + 150:
-                time.sleep(.05)
+            if now_msc < next_end + 10:
+                time.sleep(.005)
                 continue
             for symbol in (MINI, FULL):
                 verify(api, args.login, args.terminal)
@@ -164,7 +174,7 @@ def main():
                     receipt_msc=lambda: int(time.time() * 1000), segment=1,
                     first_seq=next_seq[symbol], secret=secret,
                     session_date=args.session_date,
-                    pause=lambda: time.sleep(.02))
+                    pause=lambda: time.sleep(.005), max_reads=3)
                 publish(args.root / args.session_date / symbol / (str(next_end) + ".json"),
                         payload)
                 next_seq[symbol] = payload["last_seq"] + 1
