@@ -55,10 +55,19 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
             prior_segment = runner.connection_segment
         for record in records:
             reasons = {}
+            timing = {}
             try:
                 now = runner.clock()
                 cutoff = record["feature_cutoff_epoch"]
                 target = record["target_start_epoch"]
+                timing = {
+                    "gate_started_at_epoch": now,
+                    "delay_from_cutoff_s": now - cutoff,
+                    "margin_to_target_start_s": target - now,
+                    "snapshot_started_at_epoch": None,
+                    "snapshot_completed_at_epoch": None,
+                    "snapshot_duration_ms": None,
+                }
                 if not all(isfinite(t) for t in (now, cutoff, target)):
                     raise ValueError("invalid_timestamps")
                 now_ms, cutoff_ms = int(now * 1000), int(cutoff * 1000)
@@ -66,7 +75,13 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
                     supervisor.evaluate(now_ms, {}, GlobalHealth(clock_ok=False))
                     reasons = {m.name: "outside_causal_window" for m in models}
                 else:
+                    snapshot_started = runner.clock()
+                    timing["snapshot_started_at_epoch"] = snapshot_started
                     view = snapshot(cutoff_ms, now_ms)
+                    snapshot_completed = runner.clock()
+                    timing["snapshot_completed_at_epoch"] = snapshot_completed
+                    timing["snapshot_duration_ms"] = (
+                        snapshot_completed - snapshot_started) * 1000
                     if not isinstance(view, CoverageSnapshot) or not isinstance(
                         view.global_health, GlobalHealth
                     ):
@@ -106,11 +121,11 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
             for model in reasons:
                 features[model] = None
             record["features"] = features
-            record["quality"] = dict(record.get("quality") or {}, feed_gate={
-                name: {"allowed": name not in reasons,
-                       "reason": reasons.get(name, "ok")}
-                for name in model_dependencies
-            })
+            record["quality"] = dict(record.get("quality") or {},
+                causal_timing=timing,
+                feed_gate={name: {"allowed": name not in reasons,
+                                  "reason": reasons.get(name, "ok")}
+                           for name in model_dependencies})
         return records
 
     runner._closed_bin_records = checked
