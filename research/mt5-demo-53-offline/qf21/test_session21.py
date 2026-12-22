@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 from qf_mt5_calibration_shadow import Mt5ShadowRunner, _fixture_model
@@ -8,7 +10,7 @@ from qf_dol_watermark import CoverageProof
 from test_qf_demo_integrated import Api
 from test_demo_dispatch import TERMINAL
 from session21 import (DAY, MINI, FULL, PAIR, START, CLOCK_SHIFT, observe,
-    CoverageSnapshot, GlobalHealth, reserve, model_file, connect_gate)
+    CoverageSnapshot, GlobalHealth, Reader, reserve, model_file, connect_gate)
 from bridge21 import Pilot
 
 
@@ -105,7 +107,10 @@ class Session(unittest.TestCase):
     def test_readonly_raw_to_journal(self):
         from session21 import END
         def ticks(symbol, start, end, flags):
-            self.assertEqual(start,START-CLOCK_SHIFT)
+            self.assertIsInstance(start, datetime)
+            self.assertEqual(start.tzinfo, timezone.utc)
+            self.assertEqual(start.timestamp(), START-CLOCK_SHIFT)
+            start, end = int(start.timestamp()), int(end.timestamp())
             return [dict(time=t,bid=5639.5,ask=5640.5,last=5640.,volume=300,
                          time_msc=t*1000,flags=56|0x500,volume_real=300.)
                     for t in range(start,end+1)]
@@ -126,3 +131,48 @@ class Session(unittest.TestCase):
         self.assertTrue(any(e["type"]=="abstention" for e in events))
         self.assertFalse(any(e["type"]=="prediction" for e in events))
         self.assertFalse(self.api.sent)
+
+    def test_reader_retries_none_with_utc_datetimes_and_audit(self):
+        stream = StringIO()
+        calls = []
+        sleeps = []
+        def fetch(symbol, start, end, flags):
+            calls.append((symbol,start,end,flags))
+            if len(calls) < 3:
+                return None
+            return []
+        self.api.copy_ticks_range = fetch
+        self.api.last_error = lambda: (-1,"Terminal: Call failed")
+        reader = Reader(self.api,777,TERMINAL,stream,lambda:self.now,
+                        retry_sleep=sleeps.append)
+        self.assertEqual(reader.copy_ticks_range(MINI,100,110,0),[])
+        self.assertEqual(len(calls),3)
+        self.assertTrue(all(isinstance(c[1],datetime) and
+                            c[1].tzinfo == timezone.utc for c in calls))
+        self.assertEqual(sleeps,[.15,.3])
+        audit = [json.loads(x) for x in stream.getvalue().splitlines()]
+        self.assertEqual([x["outcome"] for x in audit[:2]],
+                         ["retry","retry"])
+        self.assertEqual(audit[-1]["kind"],"range")
+        self.assertEqual(audit[-1]["attempt"],3)
+
+    def test_reader_fails_closed_after_bounded_retries(self):
+        stream = StringIO()
+        calls = []
+        self.api.copy_ticks_range = lambda *args: calls.append(args)
+        self.api.last_error = lambda: (-1,"Terminal: Call failed")
+        reader = Reader(self.api,777,TERMINAL,stream,lambda:self.now,
+                        retry_sleep=lambda _:None)
+        with self.assertRaisesRegex(ValueError,"copy_failed:" + FULL):
+            reader.copy_ticks_range(FULL,100,110,0)
+        self.assertEqual(len(calls),3)
+        audit = [json.loads(x) for x in stream.getvalue().splitlines()]
+        self.assertEqual(len(audit),3)
+        self.assertEqual(audit[-1]["outcome"],"abstain")
+        self.assertFalse(any(x.get("kind") == "range" for x in audit))
+
+    def test_reader_rejects_naive_datetime(self):
+        reader = Reader(self.api,777,TERMINAL,StringIO(),lambda:self.now)
+        with self.assertRaisesRegex(ValueError,"naive_copy_time"):
+            reader.copy_ticks_range(MINI,datetime(2026,12,22),
+                                    datetime(2026,12,22,0,0,1),0)
