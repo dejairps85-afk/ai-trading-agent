@@ -14,6 +14,7 @@ from qf_producer_feed_gate import CoverageSnapshot, install_feed_gate
 DAY = "2026-12-21"
 WINDOW = session_window(DAY)
 START, END = WINDOW["start_epoch_raw"], WINDOW["end_epoch_raw"]
+BIN_SECONDS = 10
 
 
 def require(ok, reason):
@@ -129,6 +130,22 @@ def connect_gate(producer, snapshot):
                              snapshot=snapshot)
 
 
+def bootstrap_from(now, start):
+    """Return at most the latest closed bin when joining a live session.
+
+    A late observer must not assume that its terminal can serve the opening
+    history.  Start from one recently closed interval and earn all additional
+    history prospectively.  Downstream feature and coverage gates remain
+    responsible for abstaining until their full warmup is proven.
+    """
+    require(type(now) in (int, float) and type(start) in (int, float),
+            "invalid_bootstrap_clock")
+    if now < start + BIN_SECONDS:
+        return start
+    closed_end = (int(now) // BIN_SECONDS) * BIN_SECONDS
+    return max(start, closed_end - BIN_SECONDS)
+
+
 def reserve(root, session_date=DAY):
     path = Path(root) / ("QF-" + session_date)
     path.mkdir(exist_ok=False)
@@ -156,7 +173,12 @@ def observe(api, models, root, login, terminal, clock=time.time,
         try:
             connect_gate(producer, snapshot_factory(producer))
             print("CLEAR_DEMO_OBSERVATION_ONLY", session_date, flush=True)
-            previous = max(start, now - 900)
+            previous = bootstrap_from(now, start)
+            stream.write(json.dumps(dict(kind="bootstrap", now=now,
+                session_start=start, from_epoch=previous,
+                policy="latest_closed_bin_then_prospective_warmup")) + "\n")
+            stream.flush()
+            first_poll = True
             while True:
                 now = clock()
                 if now >= end:
@@ -166,8 +188,13 @@ def observe(api, models, root, login, terminal, clock=time.time,
                     sleep(min(2, start-now))
                     continue
                 require(now >= previous, "clock_regression")
-                producer.poll(from_epoch=int(max(start, previous-2))-CLOCK_SHIFT,
+                # The first request is exactly one recent closed interval.
+                # Later polls retain the established two-second overlap used
+                # for SDK boundary/deduplication handling.
+                from_epoch = previous if first_poll else max(start, previous-2)
+                producer.poll(from_epoch=int(from_epoch)-CLOCK_SHIFT,
                               to_epoch=int(now)-CLOCK_SHIFT)
+                first_poll = False
                 previous = now
                 sleep(.4)
         finally:
