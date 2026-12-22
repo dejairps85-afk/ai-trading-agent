@@ -1540,6 +1540,21 @@ class Mt5ShadowRunner:
                 "last_build_quality":
                     self.funnel["last_build_quality"],
                 "session_window": self.funnel["session_window"]}
+        if "coverage" in self.funnel:
+            coverage = self.funnel["coverage"]
+            snap["coverage"] = dict(
+                coverage,
+                blocked_by_reason=dict(coverage.get("blocked_by_reason", {})))
+        if "precheck" in self.funnel:
+            precheck = self.funnel["precheck"]
+            snap["precheck"] = dict(
+                precheck,
+                by_status=dict(precheck.get("by_status", {})),
+                by_reason=dict(precheck.get("by_reason", {})),
+                cutoff_attempts=dict(precheck.get("cutoff_attempts", {})),
+                recent=[dict(x) for x in precheck.get("recent", [])],
+                latest=dict(precheck["latest"])
+                    if precheck.get("latest") else None)
         for sym, ft in self.funnel["ticks"].items():
             snap["ticks"][sym] = dict(
                 ft, rejected=dict(ft["rejected"]),
