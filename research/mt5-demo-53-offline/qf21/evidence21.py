@@ -79,9 +79,10 @@ class Evidence:
                         require(row["time"]==row["time_msc"]//1000,"stamp")
                         used.append(Mt5ShadowRunner._key(row))
                 require(used==reference,"buffer_mismatch")
-                stamp=r.watermarks_msc[s]+CLOCK_SHIFT*1000
-                require(cutoff<=stamp<=now,"stale")
-                stamps[s]=stamp
+                # Freshness comes from the authenticated receipt of complete
+                # coverage, not from waiting for a later trade.  A legitimate
+                # no-trade interval must still be closable on time.
+                stamps[s]=a.received
                 proofs[s]=CoverageProof(s,cutoff,a.received,self.source,True)
             if self.segment != r.connection_segment or self.last != cutoff-10000:
                 self.consistent=0
@@ -90,14 +91,17 @@ class Evidence:
             self.consistent+=1
             if self.consistent<3:
                 self._metric("warmup")
-                return CoverageSnapshot(health)
+                return CoverageSnapshot(health, evidence_status="warmup")
             self._metric("ready")
-            return CoverageSnapshot(health,proofs,{},stamps)
+            return CoverageSnapshot(health,proofs,{},stamps,
+                                    evidence_status="ready")
         except Exception as exc:
             self.last=None
             self.consistent=0
             self._metric("blocked", str(exc))
-            return CoverageSnapshot(GlobalHealth(connection_ok=False))
+            return CoverageSnapshot(GlobalHealth(connection_ok=False),
+                                    evidence_status="blocked",
+                                    evidence_reason=str(exc))
 
     def _metric(self, status, reason=None):
         if not hasattr(self.runner, "funnel"):
