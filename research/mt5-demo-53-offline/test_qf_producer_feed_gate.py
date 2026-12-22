@@ -80,13 +80,40 @@ class ProducerGateTest(unittest.TestCase):
             "target_start_epoch":33311,"target_deadline_epoch":33322,
             "features":{"pair":[0.0]*len(manifest["feature_names"])},
             "candidate_sides":{"pair":-1}}]
+        def no_proof(cutoff,now):
+            return CoverageSnapshot(GlobalHealth())
+        no_proof.supports_preclosure=True
         install_feed_gate(runner,model_dependencies={'pair':('WDOF27','DOLF27')},
-                          snapshot=lambda cutoff,now:CoverageSnapshot(GlobalHealth()))
+                          snapshot=no_proof)
         result=runner.poll(from_epoch=33300,to_epoch=33311)
         self.assertEqual(result['orders_sent'],0)
         self.assertEqual(runner.prediction_log[0]['type'],'abstention')
         self.assertIn('no_coverage_proof',runner.prediction_log[0]['quality']['feed_gate']['pair']['reason'])
         self.assertEqual(result['funnel']['journal']['acks'],1)
+        self.assertGreaterEqual(result['funnel']['precheck']['calls'],1)
+        self.assertIn('before_target',result['funnel']['precheck']['latest'])
+
+    def test_funnel_snapshot_exports_coverage_diagnostics(self):
+        class ReadOnlyFixture:
+            COPY_TICKS_ALL=0
+            ACCOUNT_TRADE_MODE_DEMO=0
+            def account_info(self):
+                return SimpleNamespace(login=1,trade_mode=0,
+                    server='ClearInvestimentos-DEMO',trade_allowed=True)
+            def terminal_info(self):
+                return SimpleNamespace(trade_allowed=True)
+        manifest=_fixture_model("qf008-rf-classifier-v1","paired_original")
+        runner=Mt5ShadowRunner(ReadOnlyFixture(),
+            {'pair':(manifest,manifest['manifest_sha256'])},mini='WDOF27',
+            full='DOLF27',session_date='2026-12-16',shift_seconds=0,
+            hypothesis='test',allow_fixture=True,prospective=True,
+            clock=lambda:33310.5)
+        runner.funnel['coverage']={'calls':3,'ready':1,'warmup':2,
+            'blocked':0,'blocked_by_reason':{'buffer_mismatch':4},
+            'source':'test'}
+        snap=runner._funnel_snapshot()
+        self.assertEqual(snap['coverage']['calls'],3)
+        self.assertEqual(snap['coverage']['blocked_by_reason']['buffer_mismatch'],4)
 
     def test_trade_in_window_arrived_after_decision(self):
         self.blocked('late_tick_in_window',late=True)
@@ -135,6 +162,7 @@ class ProducerGateTest(unittest.TestCase):
                     for s in ('WDO','DOL')}
             return CoverageSnapshot(GlobalHealth(),proofs,{},
                 {'WDO':decision,'DOL':decision},evidence_status='ready')
+        snapshot.supports_preclosure=True
         install_feed_gate(runner,model_dependencies={'pair':('WDO','DOL')},
                           snapshot=snapshot,warmup_checks=1)
         recs=runner._closed_bin_records()
