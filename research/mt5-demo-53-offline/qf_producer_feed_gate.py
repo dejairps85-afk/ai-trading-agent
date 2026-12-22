@@ -47,6 +47,32 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
     snapshot_cache = {}
     prechecked = set()
 
+    def note_precheck(cutoff, started, completed, view, error=None):
+        status = (view.evidence_status if isinstance(view, CoverageSnapshot)
+                  else "exception" if error else "invalid_snapshot")
+        reason = (view.evidence_reason if isinstance(view, CoverageSnapshot)
+                  else error)
+        if not hasattr(runner, "funnel"):
+            runner.funnel = {}
+        metric = runner.funnel.setdefault("precheck", {
+            "calls": 0, "by_status": {}, "by_reason": {},
+            "cutoff_attempts": {}, "recent": []})
+        metric["calls"] += 1
+        metric["by_status"][status] = metric["by_status"].get(status, 0) + 1
+        if reason:
+            metric["by_reason"][reason] = metric["by_reason"].get(reason, 0) + 1
+        key = str(cutoff)
+        metric["cutoff_attempts"][key] = metric["cutoff_attempts"].get(key, 0) + 1
+        event = {"cutoff_msc": cutoff, "attempt": metric["cutoff_attempts"][key],
+                 "started_msc": int(started * 1000),
+                 "completed_msc": int(completed * 1000),
+                 "duration_ms": (completed-started)*1000,
+                 "before_target": completed*1000 < cutoff+1000,
+                 "status": status, "reason": reason}
+        metric["latest"] = event
+        metric["recent"].append(event)
+        del metric["recent"][:-100]
+
     def checked():
         nonlocal supervisor, prior_segment
         # The independent witness may prove a closed interval before a sparse
@@ -54,13 +80,19 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
         # producer does not confuse "no later trade" with "bin still open".
         pre_now = runner.clock()
         pre_cutoff_ms = (int(pre_now) // 10) * 10000
-        if (pre_cutoff_ms not in prechecked
+        if (getattr(snapshot, "supports_preclosure", False) is True
+                and pre_cutoff_ms not in prechecked
                 and pre_cutoff_ms <= int(pre_now * 1000) < pre_cutoff_ms + 1000):
+            pre_error = None
             try:
                 pre_view = snapshot(pre_cutoff_ms, int(pre_now * 1000))
             except (AttributeError, KeyError, TypeError, ValueError,
-                    RuntimeError, OSError):
+                    RuntimeError, OSError) as exc:
                 pre_view = None
+                pre_error = type(exc).__name__ + ":" + str(exc)
+            pre_completed = runner.clock()
+            note_precheck(pre_cutoff_ms, pre_now, pre_completed,
+                          pre_view, pre_error)
             if isinstance(pre_view, CoverageSnapshot) and \
                     pre_view.evidence_status in ("warmup", "ready"):
                 prechecked.add(pre_cutoff_ms)
@@ -69,8 +101,9 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
                     s in pre_view.proofs for s in symbols
                 ):
                     proven = getattr(runner, "proven_closed_until_msc", {})
-                    runner.proven_closed_until_msc = dict(proven, **{
-                        s: pre_cutoff_ms for s in symbols})
+                    updated = dict(proven)
+                    updated.update({s: pre_cutoff_ms for s in symbols})
+                    runner.proven_closed_until_msc = updated
         records = original()
         if runner.connection_segment != prior_segment:
             # Do not grant a reconnect a clean ACTIVE state.
