@@ -28,6 +28,8 @@ class Evidence:
     The provider guarantees contiguous per-symbol sequences and completeness
     of [start,end). Recheck the exact trades used by the original paired arm.
     """
+    supports_preclosure = True
+
     def __init__(self, runner, provider, checks, source):
         require(bool(source) and callable(provider) and callable(checks), "source")
         self.runner, self.provider, self.checks, self.source = runner, provider, checks, source
