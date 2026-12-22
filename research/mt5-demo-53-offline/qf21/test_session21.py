@@ -106,6 +106,27 @@ class Session(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"demo_terminal_disconnected"):
             verify(self.api,777,TERMINAL)
 
+    def test_reader_recovers_transient_disconnect_but_not_identity_change(self):
+        stream=StringIO()
+        calls=[0]
+        original=self.api.terminal_info
+        def terminal_info():
+            calls[0]+=1
+            info=original()
+            info.connected = calls[0] >= 2
+            return info
+        self.api.terminal_info=terminal_info
+        sleeps=[]
+        Reader(self.api,777,TERMINAL,stream,lambda:self.now,
+               retry_sleep=sleeps.append)
+        self.assertEqual(sleeps,[.1])
+        audit=[json.loads(x) for x in stream.getvalue().splitlines()]
+        self.assertEqual(audit[0]["reason"],"demo_terminal_disconnected")
+        self.api.a.login=778
+        with self.assertRaisesRegex(ValueError,"demo_login_changed"):
+            Reader(self.api,777,TERMINAL,StringIO(),lambda:self.now,
+                   retry_sleep=lambda _:None)
+
     def test_live_gate_has_no_unproven_fallback(self):
         runner = type("Runner",(),{})()
         with self.assertRaisesRegex(ValueError,"coverage_source_required"):
