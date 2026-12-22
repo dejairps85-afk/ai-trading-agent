@@ -2,6 +2,7 @@
 No native MT5 response is an attestation. No production source is shipped.
 """
 from dataclasses import dataclass
+from collections import Counter
 from math import isfinite
 from session21 import (MINI, FULL, DAY, START, END, CLOCK_SHIFT, GlobalHealth,
                        CoverageSnapshot, Mt5ShadowRunner, require)
@@ -80,7 +81,32 @@ class Evidence:
                     if a.start<=t<a.end and row["flags"] & (8|16|32|64):
                         require(row["time"]==row["time_msc"]//1000,"stamp")
                         used.append(Mt5ShadowRunner._key(row))
-                require(used==reference,"buffer_mismatch")
+                # Two MT5 installations may return equal-timestamp trades in
+                # a different order.  The producer already deduplicates by
+                # multiset; coverage must require the exact same keys and
+                # multiplicities, not an incidental SDK ordering.
+                producer_multiset, witness_multiset = Counter(used), Counter(reference)
+                if producer_multiset != witness_multiset:
+                    common = producer_multiset & witness_multiset
+                    missing = witness_multiset - producer_multiset
+                    excess = producer_multiset - witness_multiset
+                    def bounds(rows):
+                        stamps = [int(row[0]) for row in rows]
+                        return (min(stamps), max(stamps)) if stamps else (None, None)
+                    def flags(rows):
+                        return dict(Counter(int(row[6]) for row in rows))
+                    p_first,p_last=bounds(used)
+                    w_first,w_last=bounds(reference)
+                    detail=("buffer_mismatch:%s:producer=%d:witness=%d:"
+                            "intersection=%d:missing=%d:excess=%d:"
+                            "producer_first=%s:producer_last=%s:"
+                            "witness_first=%s:witness_last=%s:"
+                            "producer_flags=%s:witness_flags=%s" %
+                            (s,len(used),len(reference),sum(common.values()),
+                             sum(missing.values()),sum(excess.values()),
+                             p_first,p_last,w_first,w_last,
+                             flags(used),flags(reference)))
+                    raise ValueError(detail)
                 # Freshness comes from the authenticated receipt of complete
                 # coverage, not from waiting for a later trade.  A legitimate
                 # no-trade interval must still be closable on time.
