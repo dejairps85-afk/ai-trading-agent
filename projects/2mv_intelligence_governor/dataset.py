@@ -40,7 +40,7 @@ def inspect_csv(path: str | Path) -> list[SessionCoverage]:
     """Reports coverage without turning invalid/reconstructed values into data."""
     counters: dict[str, Counter[str]] = {}
     totals: Counter[str] = Counter()
-    accepted: Counter[str] = Counter()
+    raw_by_session: dict[str, list[dict[str, str]]] = {}
     with open(path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         file_missing = FULL_REQUIRED - set(reader.fieldnames or ())
@@ -50,33 +50,32 @@ def inspect_csv(path: str | Path) -> list[SessionCoverage]:
         for raw in reader:
             session = (raw.get("session") or "__missing__").strip() or "__missing__"
             totals[session] += 1
-            reasons = counters.setdefault(session, Counter())
-            missing = [key for key in FULL_REQUIRED if not (raw.get(key) or "").strip()]
-            if missing:
-                reasons["missing_value"] += 1
-                continue
-            if any((raw.get(key) or "").strip().lower() != "independent"
-                   for key in ("volume_provenance", "aggression_provenance",
-                               "spread_provenance")):
-                reasons["unproven_provenance"] += 1
-                continue
-            if raw["session_status"].strip().lower() == "censored":
-                reasons["censored_session"] += 1
-                continue
-            if raw["session_status"].strip().lower() != "complete":
-                reasons["invalid_session_status"] += 1
-                continue
+            raw_by_session.setdefault(session, []).append(raw)
+    reports: list[SessionCoverage] = []
+    for session in sorted(totals):
+        rows = raw_by_session[session]
+        reasons = counters.setdefault(session, Counter())
+        row_reasons = [_row_reasons(raw) for raw in rows]
+        parsed_times: list[datetime | None] = []
+        for raw in rows:
             try:
-                for key in ("close", "high", "low", "volume", "aggression",
-                            "spread_ticks", "pnl_reais", "peak_pnl_reais",
-                            "consecutive_losses", "data_age_ms"):
-                    _number(raw, key)
-            except DatasetValidationError as exc:
-                reasons[exc.reason] += 1
-                continue
-            accepted[session] += 1
-    return [SessionCoverage(session, totals[session], accepted[session], dict(counters[session]))
-            for session in sorted(totals)]
+                parsed_times.append(datetime.fromisoformat(raw["timestamp"].replace("Z", "+00:00")))
+            except (KeyError, ValueError):
+                parsed_times.append(None)
+        for index in range(1, len(parsed_times)):
+            previous, current = parsed_times[index - 1], parsed_times[index]
+            if previous is not None and current is not None and current <= previous:
+                row_reasons[index].append("non_monotonic_timestamp")
+        censored = any((raw.get("session_status") or "").strip().lower() == "censored"
+                       for raw in rows)
+        if censored:
+            reasons["censored_session"] += len(rows)
+        for values in row_reasons:
+            for reason in sorted(set(values)):
+                reasons[reason] += 1
+        accepted = 0 if censored else sum(not values for values in row_reasons)
+        reports.append(SessionCoverage(session, totals[session], accepted, dict(reasons)))
+    return reports
 
 
 @dataclass(frozen=True)
@@ -118,6 +117,41 @@ def _number(raw: dict[str, str], key: str) -> float:
     return parsed
 
 
+def _row_reasons(raw: dict[str, str]) -> list[str]:
+    reasons: list[str] = []
+    if any(not (raw.get(key) or "").strip() for key in FULL_REQUIRED):
+        reasons.append("missing_value")
+    try:
+        timestamp = datetime.fromisoformat((raw.get("timestamp") or "").replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            reasons.append("timezone_required")
+    except ValueError:
+        reasons.append("invalid_timestamp")
+    status = (raw.get("session_status") or "").strip().lower()
+    if status not in {"complete", "censored"}:
+        reasons.append("invalid_session_status")
+    if any((raw.get(key) or "").strip().lower() != "independent"
+           for key in ("volume_provenance", "aggression_provenance", "spread_provenance")):
+        reasons.append("unproven_provenance")
+    numbers: dict[str, float] = {}
+    for key in ("close", "high", "low", "volume", "aggression", "spread_ticks",
+                "pnl_reais", "peak_pnl_reais", "consecutive_losses", "data_age_ms"):
+        try:
+            numbers[key] = _number(raw, key)
+        except DatasetValidationError as exc:
+            reasons.append(exc.reason)
+    if {"low", "close", "high"} <= numbers.keys() and (
+            numbers["high"] < numbers["low"]
+            or not numbers["low"] <= numbers["close"] <= numbers["high"]):
+        reasons.append("invalid_ohlc")
+    if any(numbers.get(key, 0) < 0 for key in ("volume", "spread_ticks", "data_age_ms")):
+        reasons.append("negative_value")
+    streak = numbers.get("consecutive_losses")
+    if streak is not None and (streak < 0 or not streak.is_integer()):
+        reasons.append("invalid_streak")
+    return sorted(set(reasons))
+
+
 def load_csv(path: str | Path) -> list[MarketRow]:
     rows: list[MarketRow] = []
     with open(path, newline="", encoding="utf-8-sig") as handle:
@@ -126,6 +160,9 @@ def load_csv(path: str | Path) -> list[MarketRow]:
         if missing:
             raise DatasetValidationError("missing_columns", str(sorted(missing)))
         for raw in reader:
+            reasons = _row_reasons(raw)
+            if reasons:
+                raise DatasetValidationError(reasons[0], ",".join(reasons))
             try:
                 ts = datetime.fromisoformat(raw["timestamp"].replace("Z", "+00:00"))
             except (TypeError, ValueError) as exc:
@@ -134,13 +171,6 @@ def load_csv(path: str | Path) -> list[MarketRow]:
                 raise DatasetValidationError("timezone_required", raw["timestamp"])
             session = (raw.get("session") or "").strip()
             status = (raw.get("session_status") or "").strip().lower()
-            if not session:
-                raise DatasetValidationError("missing_value", "session")
-            if status not in {"complete", "censored"}:
-                raise DatasetValidationError("invalid_session_status", status)
-            for field in ("volume_provenance", "aggression_provenance", "spread_provenance"):
-                if (raw.get(field) or "").strip().lower() != "independent":
-                    raise DatasetValidationError("unproven_provenance", field)
             rows.append(MarketRow(
                 timestamp=ts,
                 close=_number(raw, "close"), high=_number(raw, "high"),
@@ -153,11 +183,6 @@ def load_csv(path: str | Path) -> list[MarketRow]:
                 data_age_ms=_number(raw, "data_age_ms"),
                 session=session, session_status=status,
             ))
-    for row in rows:
-        if row.high < row.low or not (row.low <= row.close <= row.high):
-            raise DatasetValidationError("invalid_ohlc", row.timestamp.isoformat())
-        if row.volume < 0 or row.spread_ticks < 0 or row.data_age_ms < 0:
-            raise DatasetValidationError("negative_value", row.timestamp.isoformat())
     if any(b.timestamp <= a.timestamp for a, b in zip(rows, rows[1:])):
         raise DatasetValidationError("non_monotonic_timestamp")
     return rows
