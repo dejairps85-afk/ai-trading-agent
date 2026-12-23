@@ -22,6 +22,7 @@ class ProjectTests(unittest.TestCase):
         raw = {
             "schema_version": "qf-gov-profit-observer-v1",
             "observer_version": "test-v1", "environment": "REPLAY",
+            "clock_context": "historical_replay",
             "symbol": "WINFUT", "chart": "RENKO8R", "session": "2026-09-30",
             "brick_seq": 1, "event_timestamp_brt": "2026-09-30T09:00:00-03:00",
             "received_at_utc": "2026-09-30T12:00:00.100+00:00",
@@ -255,6 +256,46 @@ class ProjectTests(unittest.TestCase):
             bridge.ingest(self.observer_event(brick_seq=1))
             bridge.ingest(self.observer_event(brick_seq=4))
             self.assertEqual(2, bridge.coverage_report()["2026-09-30"]["brick_gap"])
+
+    def test_profit_bridge_non_object_json_abstains_without_stopping_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            lines = ["null", "[]", "42", "true", '"text"',
+                     __import__("json").dumps(self.observer_event())]
+            results = bridge.ingest_lines(lines)
+            self.assertEqual(6, len(results))
+            self.assertTrue(all(item.reason == "json_object_required"
+                                for item in results[:5]))
+            self.assertEqual("accepted", results[-1].status)
+
+    def test_profit_bridge_restart_rehydrates_dedup_and_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bridge.jsonl"
+            first = ProfitObserverBridge(path)
+            first.ingest(self.observer_event(brick_seq=1))
+            restarted = ProfitObserverBridge(path)
+            duplicate = restarted.ingest(self.observer_event(brick_seq=1))
+            restarted.ingest(self.observer_event(brick_seq=4))
+            self.assertEqual("duplicate", duplicate.status)
+            self.assertEqual(2, restarted.coverage_report()["2026-09-30"]["brick_gap"])
+
+    def test_profit_bridge_validates_clock_context_and_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            wrong_context = bridge.ingest(self.observer_event(clock_context="live_simulator"))
+            wrong_brt = bridge.ingest(self.observer_event(
+                event_timestamp_brt="2026-09-30T09:00:00-04:00"))
+            wrong_utc = bridge.ingest(self.observer_event(
+                received_at_utc="2026-09-30T09:00:00-03:00"))
+            self.assertEqual("clock_context_mismatch", wrong_context.reason)
+            self.assertEqual("event_offset_not_brt", wrong_brt.reason)
+            self.assertEqual("receipt_offset_not_utc", wrong_utc.reason)
+
+    def test_independent_book_requires_quotes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            result = bridge.ingest(self.observer_event(book_provenance="independent"))
+            self.assertEqual("independent_book_missing_quotes", result.reason)
 
 
 if __name__ == "__main__":
