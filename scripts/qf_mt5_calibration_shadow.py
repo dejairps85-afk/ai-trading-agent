@@ -1386,8 +1386,10 @@ class Mt5ShadowRunner:
             precheck = snapshot["precheck"]
             heartbeat_funnel["precheck"] = {
                 k: v for k, v in precheck.items()
-                if k not in ("recent", "latest")
+                if k not in ("recent", "latest", "cutoff_attempts")
             }
+            heartbeat_funnel["precheck"]["cutoff_attempts_tracked"] = \
+                len(precheck.get("cutoff_attempts", {}))
         pending_reasons = Counter(
             reason for values in self.pending_outcomes.values()
             for reason in values.values())
