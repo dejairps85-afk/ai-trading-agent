@@ -13,6 +13,8 @@ Supervisor inteligente separado do 2MV 8R. O robô original não é alterado.
 7. `cli.py`: gera modelo e relatório walk-forward reproduzíveis.
 8. `reduced.py`: fallback explícito de seis variáveis, exclusivamente shadow.
 9. `cutoff.py`: aprende horário/valor somente no treino e avalia prospectivamente.
+10. `profit_bridge.py`: ponte append-only somente leitura para eventos exportados
+    por interface suportada do Profit; sempre shadow/hold.
 
 ## Estados e ações
 
