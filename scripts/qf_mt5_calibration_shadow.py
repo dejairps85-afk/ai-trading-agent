@@ -225,43 +225,48 @@ class ShadowJournal:
 
     def __init__(self, path):
         self.path = path
-        self.entries = []
+        self.count = 0
+        self.last_hash = None
+        self.header = None
+        self._memory_entries = [] if not path else None
         self.recovered_partial_lines = 0
         if path and os.path.exists(path):
-            with open(path, "rb") as fh:
-                raw = fh.read()
-            lines = raw.split(b"\n")
             good_bytes = 0
-            for i, line in enumerate(lines):
-                if not line.strip():
-                    continue
-                try:
-                    entry = json.loads(line.decode())
-                except (ValueError, UnicodeDecodeError):
-                    if any(l.strip() for l in lines[i + 1:]):
-                        raise ValueError("journal_corrompido_meio")
-                    self.recovered_partial_lines += 1
-                    with open(path, "r+b") as fh:
-                        fh.truncate(good_bytes)
-                    break
-                self._verify(entry)
-                self.entries.append(entry)
-                good_bytes += len(line) + 1
+            with open(path, "rb") as fh:
+                while True:
+                    line = fh.readline()
+                    if not line:
+                        break
+                    if not line.strip():
+                        good_bytes = fh.tell()
+                        continue
+                    try:
+                        entry = json.loads(line.decode())
+                    except (ValueError, UnicodeDecodeError):
+                        if fh.read().strip():
+                            raise ValueError("journal_corrompido_meio")
+                        self.recovered_partial_lines += 1
+                        with open(path, "r+b") as out:
+                            out.truncate(good_bytes)
+                        break
+                    self._verify(entry)
+                    if self.count == 0:
+                        self.header = entry
+                    self.count += 1
+                    self.last_hash = entry["entry_hash"]
+                    good_bytes = fh.tell()
         self._fh = open(path, "ab") if path else None
 
     def _verify(self, entry):
-        prev = self.entries[-1]["entry_hash"] if self.entries else None
-        if entry.get("seq") != len(self.entries) or \
-                entry.get("prev_hash") != prev:
+        if entry.get("seq") != self.count or \
+                entry.get("prev_hash") != self.last_hash:
             raise ValueError("journal_cadeia_divergente")
         body = {k: v for k, v in entry.items() if k != "entry_hash"}
         if _canonical_sha256(body) != entry.get("entry_hash"):
             raise ValueError("journal_hash_divergente")
 
     def append(self, entry):
-        entry = dict(entry, seq=len(self.entries),
-                     prev_hash=(self.entries[-1]["entry_hash"]
-                                if self.entries else None))
+        entry = dict(entry, seq=self.count, prev_hash=self.last_hash)
         entry["entry_hash"] = _canonical_sha256(entry)
         if self._fh is not None:
             self._fh.write((json.dumps(entry, ensure_ascii=False,
@@ -269,8 +274,36 @@ class ShadowJournal:
                             + "\n").encode("utf-8"))
             self._fh.flush()
             os.fsync(self._fh.fileno())
-        self.entries.append(entry)
+        if self.count == 0:
+            self.header = entry
+        self.count += 1
+        self.last_hash = entry["entry_hash"]
+        if self._memory_entries is not None:
+            self._memory_entries.append(entry)
         return entry
+
+    def iter_entries(self, start=0):
+        if self._memory_entries is not None:
+            for entry in self._memory_entries[start:]:
+                yield entry
+            return
+        if not self.path or not os.path.exists(self.path):
+            return
+        with open(self.path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if entry.get("seq", -1) >= start:
+                    yield entry
+
+    def read_from(self, start=0):
+        return list(self.iter_entries(start))
+
+    @property
+    def entries(self):
+        """Compatibilidade para relatórios/testes; não retém o journal em RAM."""
+        return self.read_from(0)
 
     def ensure_header(self, header):
         """Cabecalho seq0 fixa sessao/contrato/pins (Chat 7742810843).
@@ -278,10 +311,10 @@ class ShadowJournal:
         Journal existente com cabecalho divergente (ou sem cabecalho)
         e recusado: nao misturar sessoes/modelos no mesmo arquivo.
         """
-        if not self.entries:
+        if self.count == 0:
             return self.append(dict(header, type="header",
                                     version=VERSION))
-        first = self.entries[0]
+        first = self.header
         if first.get("type") != "header":
             raise ValueError("journal_sem_cabecalho_v4")
         for field in ("session_date", "mini", "full", "asset",
@@ -295,6 +328,8 @@ class ShadowJournal:
         if self._fh is not None:
             self._fh.close()
             self._fh = None
+
+
 
 
 def _check_pairs(y, p):
@@ -1100,11 +1135,11 @@ class Mt5ShadowRunner:
     def _recover(self):
         """Reinicio: bins/modelos do journal nao sao re-preditos."""
         self.counters["journal_recovered_entries"] = \
-            len(self.journal.entries)
+            self.journal.count
         self.counters["journal_recovered_partial_lines"] = \
             self.journal.recovered_partial_lines
         sides = {}
-        for e in self.journal.entries:
+        for e in self.journal.iter_entries():
             if e.get("type") in ("prediction", "abstention"):
                 self.prediction_log.append(e)
                 if e.get("session") == self.session_date and \
@@ -1120,7 +1155,7 @@ class Mt5ShadowRunner:
                 if h == HORIZON_S:
                     self.outcomes.setdefault(e["key"], {})[
                         e["target"]] = e
-        for e in self.journal.entries:
+        for e in self.journal.iter_entries():
             if e.get("type") == "connection_provenance":
                 self.connection_segment = max(
                     self.connection_segment, e.get("segment") or 1)
@@ -1319,19 +1354,55 @@ class Mt5ShadowRunner:
             len(hs) for v in self.outcomes_by_horizon.values()
             for hs in v.values())
         self.funnel["journal"]["heartbeat_entries"] += 1
+        snapshot = self._funnel_snapshot()
+        heartbeat_funnel = {
+            "ticks": {
+                sym: {
+                    "received": row.get("received", 0),
+                    "accepted": row.get("accepted", 0),
+                    "rejected": dict(row.get("rejected", {})),
+                    "buffered": row.get("buffered", 0),
+                } for sym, row in snapshot["ticks"].items()
+            },
+            "bins": dict(snapshot["bins"]),
+            "features": {
+                name: dict(row)
+                for name, row in snapshot["features"].items()
+            },
+            "predict": {
+                name: dict(row)
+                for name, row in snapshot["predict"].items()
+            },
+            "journal": dict(snapshot["journal"]),
+            "session_window": snapshot["session_window"],
+            "provider_query_window": snapshot.get("provider_query_window"),
+        }
+        if "coverage" in snapshot:
+            coverage = snapshot["coverage"]
+            heartbeat_funnel["coverage"] = {
+                k: v for k, v in coverage.items() if k != "recent"
+            }
+        if "precheck" in snapshot:
+            precheck = snapshot["precheck"]
+            heartbeat_funnel["precheck"] = {
+                k: v for k, v in precheck.items()
+                if k not in ("recent", "latest")
+            }
+        pending_reasons = Counter(
+            reason for values in self.pending_outcomes.values()
+            for reason in values.values())
         self.journal.append({
             "type": "heartbeat", "poll": self.polls,
-            "funnel": self._funnel_snapshot(),
-            "funnel_diagnosis": funnel_diagnosis(
-                self._funnel_snapshot()),
+            "funnel": heartbeat_funnel,
+            "funnel_diagnosis": funnel_diagnosis(snapshot),
             "at_epoch": self.clock(),
             "connection_segment": self.connection_segment,
             "account_mode": self.provenance["account_mode"],
             "account_server": self.provenance["account_server"],
             "watermarks_msc": dict(self.watermarks_msc),
             "counters": dict(self.counters),
-            "pending_outcomes": {k: dict(v) for k, v in
-                                 self.pending_outcomes.items()}})
+            "pending_outcomes_total": sum(pending_reasons.values()),
+            "pending_outcomes_by_reason": dict(pending_reasons)})
         return {"poll": self.polls, "watermarks_msc":
                 dict(self.watermarks_msc),
                 "heartbeat": dict(self.heartbeat),
