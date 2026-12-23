@@ -119,6 +119,14 @@ def parse_event(raw: dict) -> ObserverEvent:
         raise BridgeValidationError("event_offset_not_brt")
     if receipt.utcoffset() != timedelta(0):
         raise BridgeValidationError("receipt_offset_not_utc")
+    session = str(raw["session"])
+    if session != event_time.date().isoformat():
+        raise BridgeValidationError("session_date_mismatch")
+    # A replay event may be old, but it can never be received before its
+    # represented market instant. Historical replay deliberately has no live
+    # freshness; this ordering check is still required.
+    if receipt < event_time.astimezone(timezone.utc):
+        raise BridgeValidationError("receipt_before_event")
     values = {key: _finite(raw[key], key) for key in
               ("open", "high", "low", "close", "volume", "aggression")}
     if values["high"] < values["low"] or not (
@@ -139,7 +147,7 @@ def parse_event(raw: dict) -> ObserverEvent:
         raise BridgeValidationError("independent_book_missing_quotes")
     event = ObserverEvent(
         SCHEMA_VERSION, str(raw["observer_version"]), environment, clock_context,
-        raw["symbol"], raw["chart"], str(raw["session"]), raw["brick_seq"],
+        raw["symbol"], raw["chart"], session, raw["brick_seq"],
         event_time, receipt, values["open"], values["high"], values["low"],
         values["close"], values["volume"], values["aggression"],
         market_provenance, bid, ask, book_provenance)
@@ -173,6 +181,10 @@ class ProfitObserverBridge:
                 if kind == "abstention":
                     stats[str(record.get("reason") or "unknown")] += 1
                     continue
+                if kind == "observer_delivery":
+                    for name, count in (record.get("coverage_deltas") or {}).items():
+                        stats[str(name)] += int(count)
+                    continue
                 if kind != "observer_event":
                     continue
                 event = record.get("event") or {}
@@ -186,7 +198,14 @@ class ProfitObserverBridge:
                 self.latest_by_brick[key] = identity
                 self.revisions[key] = max(self.revisions[key], revision)
                 self.last_seq[session] = max(seq, self.last_seq.get(session, seq))
-                stats[str(record.get("status") or "accepted")] += 1
+                deltas = record.get("coverage_deltas")
+                if isinstance(deltas, dict):
+                    for name, count in deltas.items():
+                        stats[str(name)] += int(count)
+                else:
+                    # Backward-compatible reconstruction for journals written
+                    # before coverage deltas became explicit.
+                    stats[str(record.get("status") or "accepted")] += 1
 
     def ingest(self, raw: dict) -> BridgeOutcome:
         try:
@@ -203,11 +222,20 @@ class ProfitObserverBridge:
         key = (event.session, event.brick_seq)
         if identity in self.identities:
             session_stats["duplicate_reevaluation"] += 1
+            self.audit.append({
+                "kind": "observer_delivery", "session": event.session,
+                "status": "duplicate", "reason": "duplicate_reevaluation",
+                "effective_action": "hold", "event_sha256": identity,
+                "coverage_deltas": {"duplicate_reevaluation": 1},
+            })
             return BridgeOutcome("duplicate", "duplicate_reevaluation", "hold",
                                  identity, self.revisions[key])
+        coverage_deltas: Counter[str] = Counter()
         last = self.last_seq.get(event.session)
         if last is not None and event.brick_seq > last + 1:
-            session_stats["brick_gap"] += event.brick_seq - last - 1
+            gap = event.brick_seq - last - 1
+            session_stats["brick_gap"] += gap
+            coverage_deltas["brick_gap"] += gap
         if last is not None and event.brick_seq < last:
             session_stats["out_of_order"] += 1
             self.audit.append({"kind": "abstention", "session": event.session,
@@ -219,21 +247,26 @@ class ProfitObserverBridge:
             self.revisions[key] += 1
             status, reason = "revision", "brick_reevaluation_changed"
             session_stats["revision"] += 1
+            coverage_deltas["revision"] += 1
         else:
             status, reason = "accepted", "observer_event"
             session_stats["accepted"] += 1
+            coverage_deltas["accepted"] += 1
         if event.market_provenance != "independent":
             session_stats["unproven_market_provenance"] += 1
+            coverage_deltas["unproven_market_provenance"] += 1
             status, reason = "shadow_only", "unproven_market_provenance"
         if event.book_provenance != "independent":
             session_stats["unproven_book_provenance"] += 1
+            coverage_deltas["unproven_book_provenance"] += 1
         self.identities.add(identity)
         self.latest_by_brick[key] = identity
         self.last_seq[event.session] = max(event.brick_seq, last or event.brick_seq)
         self.audit.append({
             "kind": "observer_event", "status": status, "reason": reason,
             "effective_action": "hold", "event_sha256": identity,
-            "revision": self.revisions[key], "event": {
+            "revision": self.revisions[key],
+            "coverage_deltas": dict(coverage_deltas), "event": {
                 **asdict(event),
                 "event_timestamp_brt": event.event_timestamp_brt.isoformat(),
                 "received_at_utc": event.received_at_utc.isoformat(),
