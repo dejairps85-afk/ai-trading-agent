@@ -9,6 +9,8 @@ Supervisor inteligente separado do 2MV 8R. O robô original não é alterado.
 3. `governor.py`: treina um baseline explicável e aplica política de risco.
 4. `walkforward.py`: treina em sessões anteriores e testa na sessão seguinte.
 5. `runtime.py`: roda em `SHADOW` ou `SIMULATOR`, com auditoria encadeada por SHA-256.
+6. `evaluation.py`: compara os mesmos trades do 2MV original com os que o supervisor teria permitido, sem inventar operações.
+7. `cli.py`: gera modelo e relatório walk-forward reproduzíveis.
 
 ## Estados e ações
 
@@ -39,3 +41,12 @@ python -m unittest -v
 ```
 
 O classificador de centróides é o baseline auditável. Modelos mais complexos só poderão substituí-lo se melhorarem a validação walk-forward sem piorar drawdown, cobertura e estabilidade.
+
+## Comandos
+
+```bash
+python cli.py walkforward mercado.csv relatorio.json
+python cli.py train mercado.csv modelo.json
+```
+
+Para a comparação financeira, o CSV de trades precisa conter `session,entry_timestamp,exit_timestamp,net_pnl`. Uma entrada bloqueada é removida da contraprova; o avaliador nunca cria um trade que o 2MV original não realizou.
