@@ -6,6 +6,7 @@ from pathlib import Path
 from dataset import MarketRow, build_samples
 from governor import Action, CentroidRegimeClassifier, FeatureVector, Regime, SimulatorPolicy
 from runtime import AuditLog, GovernorRuntime, RuntimeConfig
+from evaluation import compare, performance, Trade
 
 
 def feature(volume=2.0, efficiency=0.8, age=10):
@@ -53,6 +54,25 @@ class ProjectTests(unittest.TestCase):
         restored = CentroidRegimeClassifier.from_state(model.state())
         self.assertEqual(model.predict(feature()).regime,
                          restored.predict(feature()).regime)
+
+    def test_performance_drawdown(self):
+        result = performance([100, -40, -90, 50])
+        self.assertEqual(130, result.max_drawdown)
+        self.assertEqual(20, result.net_pnl)
+
+    def test_counterfactual_never_invents_trade(self):
+        start = datetime(2026, 9, 1, 9, tzinfo=timezone.utc)
+        samples = []
+        from dataset import Sample
+        for i in range(2):
+            samples.append(Sample(start + timedelta(minutes=i), "s1",
+                                  feature(2, .8), 100, 110))
+        trades = [Trade("s1", start + timedelta(seconds=30),
+                        start + timedelta(minutes=1), 25.0)]
+        result = compare(samples, trades, self.model(),
+                         SimulatorPolicy(min_confidence=0))
+        self.assertEqual(1, result.baseline.trades)
+        self.assertLessEqual(result.governed.trades, result.baseline.trades)
 
 
 if __name__ == "__main__":
