@@ -95,17 +95,25 @@ class Evidence:
                         return (min(stamps), max(stamps)) if stamps else (None, None)
                     def flags(rows):
                         return dict(Counter(int(row[6]) for row in rows))
+                    def examples(counter):
+                        # Compact exact keys reveal whether the divergence is
+                        # at a boundary, duplicate multiplicity, price/volume
+                        # or flags without weakening the multiset equality.
+                        return [(list(key), count) for key, count in
+                                sorted(counter.items())[:3]]
                     p_first,p_last=bounds(used)
                     w_first,w_last=bounds(reference)
                     detail=("buffer_mismatch:%s:producer=%d:witness=%d:"
                             "intersection=%d:missing=%d:excess=%d:"
                             "producer_first=%s:producer_last=%s:"
                             "witness_first=%s:witness_last=%s:"
-                            "producer_flags=%s:witness_flags=%s" %
+                            "producer_flags=%s:witness_flags=%s:"
+                            "missing_examples=%s:excess_examples=%s" %
                             (s,len(used),len(reference),sum(common.values()),
                              sum(missing.values()),sum(excess.values()),
                              p_first,p_last,w_first,w_last,
-                             flags(used),flags(reference)))
+                             flags(used),flags(reference),
+                             examples(missing),examples(excess)))
                     raise ValueError(detail)
                 # Freshness comes from the authenticated receipt of complete
                 # coverage, not from waiting for a later trade.  A legitimate
