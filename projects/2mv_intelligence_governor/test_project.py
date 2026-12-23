@@ -279,6 +279,31 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual("duplicate", duplicate.status)
             self.assertEqual(2, restarted.coverage_report()["2026-09-30"]["brick_gap"])
 
+    def test_profit_bridge_restart_preserves_complete_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bridge.jsonl"
+            first = ProfitObserverBridge(path)
+            first.ingest(self.observer_event(brick_seq=1))
+            first.ingest(self.observer_event(brick_seq=1))
+            first.ingest(self.observer_event(brick_seq=4))
+            first.ingest(self.observer_event(brick_seq=4, close=105))
+            before = first.coverage_report()
+            after = ProfitObserverBridge(path).coverage_report()
+            self.assertEqual(before, after)
+
+    def test_profit_bridge_session_matches_event_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            result = bridge.ingest(self.observer_event(session="2026-10-01"))
+            self.assertEqual("session_date_mismatch", result.reason)
+
+    def test_historical_replay_event_cannot_be_future_of_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            result = bridge.ingest(self.observer_event(
+                received_at_utc="2026-09-30T11:59:59+00:00"))
+            self.assertEqual("receipt_before_event", result.reason)
+
     def test_profit_bridge_validates_clock_context_and_offsets(self):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
