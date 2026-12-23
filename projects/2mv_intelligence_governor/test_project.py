@@ -140,6 +140,66 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(DatasetValidationError, "missing_value"):
                 load_csv(path)
 
+    def test_inspector_rejects_domain_and_timezone_errors(self):
+        header = ("timestamp,session,session_status,close,high,low,volume,"
+                  "volume_provenance,aggression,aggression_provenance,spread_ticks,"
+                  "spread_provenance,pnl_reais,peak_pnl_reais,consecutive_losses,data_age_ms\n")
+        row = ("2026-09-30T09:00:00,s1,complete,105,101,99,-1,independent,"
+               "2,independent,1,independent,0,0,-1,10\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.csv"
+            path.write_text(header + row, encoding="utf-8")
+            report = inspect_csv(path)[0]
+            self.assertEqual(0, report.accepted)
+            for reason in ("timezone_required", "invalid_ohlc", "negative_value",
+                           "invalid_streak"):
+                self.assertIn(reason, report.abstention_reasons)
+
+    def test_fractional_streak_is_rejected(self):
+        header = ("timestamp,session,session_status,close,high,low,volume,"
+                  "volume_provenance,aggression,aggression_provenance,spread_ticks,"
+                  "spread_provenance,pnl_reais,peak_pnl_reais,consecutive_losses,data_age_ms\n")
+        row = ("2026-09-30T09:00:00-03:00,s1,complete,100,101,99,1,independent,"
+               "2,independent,1,independent,0,0,1.5,10\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.csv"
+            path.write_text(header + row, encoding="utf-8")
+            with self.assertRaisesRegex(DatasetValidationError, "invalid_streak"):
+                load_csv(path)
+
+    def test_cutoff_rejects_overlap_and_non_posterior_test(self):
+        policy = learn_cutoff([EquityPoint("2026-09-23", 600, 100),
+                               EquityPoint("2026-09-23", 700, -20)], [600], [100])
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            evaluate_cutoff(policy, [EquityPoint("2026-09-23", 600, 110)])
+        with self.assertRaisesRegex(ValueError, "strictly posterior"):
+            evaluate_cutoff(policy, [EquityPoint("2026-09-22", 600, 110)])
+
+    def test_old_snapshot_is_stale_at_trade_time(self):
+        from dataset import Sample
+        start = datetime(2026, 9, 1, 9, tzinfo=timezone.utc)
+        samples = [Sample(start, "s1", feature(2, .8, age=10), 100, 110)]
+        trades = [Trade("s1", start + timedelta(minutes=60),
+                        start + timedelta(minutes=61), 25.0)]
+        result = compare(samples, trades, self.model(),
+                         SimulatorPolicy(min_confidence=0, max_data_age_ms=1500))
+        self.assertEqual(0, result.allowed)
+        self.assertEqual(1, result.blocked)
+
+    def test_audit_log_reopen_continues_chain_and_tamper_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            first = AuditLog(path)
+            digest = first.append({"event": 1})
+            reopened = AuditLog(path)
+            self.assertEqual(digest, reopened.previous)
+            reopened.append({"event": 2})
+            lines = path.read_text(encoding="utf-8").splitlines()
+            tampered = lines[0].replace('"event": 1', '"event": 9')
+            path.write_text(tampered + "\n" + lines[1] + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                AuditLog(path)
+
 
 if __name__ == "__main__":
     unittest.main()
