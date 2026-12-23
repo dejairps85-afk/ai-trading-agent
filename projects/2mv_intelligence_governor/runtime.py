@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from governor import Action, CentroidRegimeClassifier, FeatureVector, SimulatorPolicy
@@ -55,6 +56,8 @@ class AuditLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({**record, "sha256": digest}, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         self.previous = digest
         return digest
 
