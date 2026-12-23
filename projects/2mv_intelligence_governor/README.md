@@ -11,6 +11,8 @@ Supervisor inteligente separado do 2MV 8R. O robô original não é alterado.
 5. `runtime.py`: roda em `SHADOW` ou `SIMULATOR`, com auditoria encadeada por SHA-256.
 6. `evaluation.py`: compara os mesmos trades do 2MV original com os que o supervisor teria permitido, sem inventar operações.
 7. `cli.py`: gera modelo e relatório walk-forward reproduzíveis.
+8. `reduced.py`: fallback explícito de seis variáveis, exclusivamente shadow.
+9. `cutoff.py`: aprende horário/valor somente no treino e avalia prospectivamente.
 
 ## Estados e ações
 
@@ -20,11 +22,15 @@ Ações limitadas: liberar, bloquear novas entradas, proteger lucro, zerar apena
 
 ## Formato mínimo do CSV
 
-Colunas obrigatórias: `timestamp,close,volume,spread_ticks`.
+O modo completo exige timestamps com fuso, sessão/status, OHLC, volume,
+agressão, spread, PnL/pico/perdas, idade do dado e procedência independente
+de volume/agressão/spread. Ausência, `NaN`, valor inválido ou procedência
+reconstruída são rejeitados — nunca substituídos por zero.
 
 Opcionais recomendadas: `high,low,aggression,pnl_reais,peak_pnl_reais,consecutive_losses,data_age_ms,session`.
 
-Os timestamps precisam ser estritamente crescentes. Sessões são separadas por `session` ou pela data do timestamp.
+Os timestamps precisam ser estritamente crescentes. Janelas e horizontes são
+construídos dentro de cada sessão; sessões censuradas são excluídas.
 
 ## Segurança
 
