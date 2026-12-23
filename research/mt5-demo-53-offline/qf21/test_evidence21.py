@@ -76,6 +76,8 @@ class Tests(unittest.TestCase):
         detail=next(k for k in reasons if k.startswith("buffer_mismatch:"))
         self.assertIn(FULL,detail)
         self.assertIn("producer=1:witness=1:intersection=0",detail)
+        self.assertIn("missing_examples=",detail)
+        self.assertIn("excess_examples=",detail)
 
     def test_complete_empty_interval_is_valid_after_warmup(self):
         def empty():
