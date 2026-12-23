@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -30,6 +30,7 @@ class ObserverEvent:
     schema_version: str
     observer_version: str
     environment: str
+    clock_context: str
     symbol: str
     chart: str
     session: str
@@ -48,7 +49,9 @@ class ObserverEvent:
     book_provenance: str = "unknown"
 
     @property
-    def age_ms(self) -> float:
+    def age_ms(self) -> float | None:
+        if self.clock_context == "historical_replay":
+            return None
         return (self.received_at_utc - self.event_timestamp_brt.astimezone(
             timezone.utc)).total_seconds() * 1000
 
@@ -88,8 +91,10 @@ def _aware(value: str, name: str) -> datetime:
 
 
 def parse_event(raw: dict) -> ObserverEvent:
+    if not isinstance(raw, dict):
+        raise BridgeValidationError("json_object_required")
     required = {"schema_version", "observer_version", "environment", "symbol",
-                "chart", "session", "brick_seq", "event_timestamp_brt",
+                "clock_context", "chart", "session", "brick_seq", "event_timestamp_brt",
                 "received_at_utc", "open", "high", "low", "close", "volume",
                 "aggression", "market_provenance", "book_provenance"}
     missing = sorted(key for key in required if key not in raw or raw[key] in (None, ""))
@@ -100,12 +105,20 @@ def parse_event(raw: dict) -> ObserverEvent:
     environment = str(raw["environment"]).upper()
     if environment not in ALLOWED_ENVIRONMENTS:
         raise BridgeValidationError("environment_forbidden", environment)
+    clock_context = str(raw["clock_context"])
+    expected_context = "historical_replay" if environment == "REPLAY" else "live_simulator"
+    if clock_context != expected_context:
+        raise BridgeValidationError("clock_context_mismatch")
     if raw["symbol"] not in {"WINFUT", "WIN"} or raw["chart"] != "RENKO8R":
         raise BridgeValidationError("wrong_instrument_or_chart")
     if type(raw["brick_seq"]) is not int or raw["brick_seq"] < 0:
         raise BridgeValidationError("invalid_brick_seq")
     event_time = _aware(raw["event_timestamp_brt"], "event_timestamp_brt")
     receipt = _aware(raw["received_at_utc"], "received_at_utc")
+    if event_time.utcoffset() != timedelta(hours=-3):
+        raise BridgeValidationError("event_offset_not_brt")
+    if receipt.utcoffset() != timedelta(0):
+        raise BridgeValidationError("receipt_offset_not_utc")
     values = {key: _finite(raw[key], key) for key in
               ("open", "high", "low", "close", "volume", "aggression")}
     if values["high"] < values["low"] or not (
@@ -122,13 +135,15 @@ def parse_event(raw: dict) -> ObserverEvent:
     ask = None if raw.get("ask") is None else _finite(raw["ask"], "ask")
     if (bid is None) != (ask is None) or (bid is not None and ask < bid):
         raise BridgeValidationError("invalid_book")
+    if book_provenance == "independent" and (bid is None or ask is None):
+        raise BridgeValidationError("independent_book_missing_quotes")
     event = ObserverEvent(
-        SCHEMA_VERSION, str(raw["observer_version"]), environment,
+        SCHEMA_VERSION, str(raw["observer_version"]), environment, clock_context,
         raw["symbol"], raw["chart"], str(raw["session"]), raw["brick_seq"],
         event_time, receipt, values["open"], values["high"], values["low"],
         values["close"], values["volume"], values["aggression"],
         market_provenance, bid, ask, book_provenance)
-    if event.age_ms < 0:
+    if event.age_ms is not None and event.age_ms < 0:
         raise BridgeValidationError("receipt_before_event")
     return event
 
@@ -143,12 +158,42 @@ class ProfitObserverBridge:
         self.revisions: Counter[tuple[str, int]] = Counter()
         self.last_seq: dict[str, int] = {}
         self.coverage: dict[str, Counter[str]] = {}
+        self._rehydrate()
+
+    def _rehydrate(self) -> None:
+        if not self.audit.path.exists():
+            return
+        with self.audit.path.open(encoding="utf-8") as handle:
+            for line in handle:
+                record = json.loads(line)
+                kind = record.get("kind")
+                session = str(record.get("session") or
+                              (record.get("event") or {}).get("session") or "__unknown__")
+                stats = self.coverage.setdefault(session, Counter())
+                if kind == "abstention":
+                    stats[str(record.get("reason") or "unknown")] += 1
+                    continue
+                if kind != "observer_event":
+                    continue
+                event = record.get("event") or {}
+                identity = record.get("event_sha256")
+                seq = event.get("brick_seq")
+                if not isinstance(identity, str) or type(seq) is not int:
+                    raise ValueError("invalid observer event in audit")
+                key = (session, seq)
+                revision = int(record.get("revision", 0))
+                self.identities.add(identity)
+                self.latest_by_brick[key] = identity
+                self.revisions[key] = max(self.revisions[key], revision)
+                self.last_seq[session] = max(seq, self.last_seq.get(session, seq))
+                stats[str(record.get("status") or "accepted")] += 1
 
     def ingest(self, raw: dict) -> BridgeOutcome:
         try:
             event = parse_event(raw)
         except BridgeValidationError as exc:
-            session = str(raw.get("session") or "__unknown__")
+            session = str(raw.get("session") or "__unknown__") if isinstance(raw, dict) \
+                else "__unknown__"
             self.coverage.setdefault(session, Counter())[exc.reason] += 1
             self.audit.append({"kind": "abstention", "session": session,
                                "reason": exc.reason, "effective_action": "hold"})
@@ -165,6 +210,9 @@ class ProfitObserverBridge:
             session_stats["brick_gap"] += event.brick_seq - last - 1
         if last is not None and event.brick_seq < last:
             session_stats["out_of_order"] += 1
+            self.audit.append({"kind": "abstention", "session": event.session,
+                               "reason": "out_of_order", "effective_action": "hold",
+                               "event_sha256": identity})
             return BridgeOutcome("abstained", "out_of_order", "hold", identity, 0)
         previous = self.latest_by_brick.get(key)
         if previous is not None:
@@ -204,6 +252,14 @@ class ProfitObserverBridge:
                 self.audit.append({"kind": "abstention", "session": "__unknown__",
                                    "reason": "invalid_json", "effective_action": "hold"})
                 outcomes.append(BridgeOutcome("abstained", "invalid_json", "hold", None, 0))
+                continue
+            if not isinstance(raw, dict):
+                self.coverage.setdefault("__unknown__", Counter())["json_object_required"] += 1
+                self.audit.append({"kind": "abstention", "session": "__unknown__",
+                                   "reason": "json_object_required",
+                                   "effective_action": "hold"})
+                outcomes.append(BridgeOutcome("abstained", "json_object_required",
+                                              "hold", None, 0))
                 continue
             outcomes.append(self.ingest(raw))
         return outcomes
