@@ -149,4 +149,13 @@ class Evidence:
         coverage[status] += 1
         if reason:
             reasons = coverage["blocked_by_reason"]
-            reasons[reason] = reasons.get(reason, 0) + 1
+            category = str(reason).split(":", 1)[0]
+            reasons[category] = reasons.get(category, 0) + 1
+            journal = getattr(self.runner, "journal", None)
+            if journal is not None and hasattr(journal, "append"):
+                journal.append({
+                    "type": "coverage_diagnostic",
+                    "status": status,
+                    "reason": category,
+                    "detail": str(reason)[:4096],
+                })
