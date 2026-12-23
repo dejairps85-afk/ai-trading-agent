@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
-from qf_mt5_calibration_shadow import Mt5ShadowRunner, _fixture_model
+from qf_mt5_calibration_shadow import (Mt5ShadowRunner, _fixture_model,
+    session_window)
 from qf_dol_watermark import CoverageProof
 from test_qf_demo_integrated import Api
 from test_demo_dispatch import TERMINAL
@@ -136,6 +137,20 @@ class Session(unittest.TestCase):
         self.assertEqual(bootstrap_from(START+60.3,START),START+50)
         self.assertEqual(bootstrap_from(START+9.9,START),START)
         self.assertEqual(bootstrap_from(START+10,START),START)
+
+    def test_operational_window_is_not_provider_shifted(self):
+        _pilot, runner = self.cycle()
+        wall = session_window(DAY, 0)
+        provider = session_window(DAY, CLOCK_SHIFT)
+        self.assertEqual(runner.funnel["session_window"], wall)
+        self.assertEqual(runner.funnel["provider_query_window"], provider)
+        self.assertEqual(wall["end_labels_if_epoch_utc"]["utc"][:16],
+                         "2026-12-21T17:00")
+        self.assertEqual(wall["end_labels_if_epoch_utc"]
+                         ["america_porto_velho"][:16],
+                         "2026-12-21T13:00")
+        self.assertEqual(provider["end_epoch_raw"],
+                         wall["end_epoch_raw"] - CLOCK_SHIFT)
 
     def test_readonly_raw_to_journal(self):
         from session21 import END
