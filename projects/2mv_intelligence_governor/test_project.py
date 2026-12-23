@@ -9,6 +9,7 @@ from runtime import AuditLog, GovernorRuntime, RuntimeConfig
 from evaluation import compare, performance, Trade
 from cutoff import EquityPoint, evaluate_cutoff, learn_cutoff
 from reduced import ReducedFeatures, ReducedShadowClassifier
+from profit_bridge import ProfitObserverBridge
 
 
 def feature(volume=2.0, efficiency=0.8, age=10):
@@ -17,6 +18,20 @@ def feature(volume=2.0, efficiency=0.8, age=10):
 
 
 class ProjectTests(unittest.TestCase):
+    def observer_event(self, **changes):
+        raw = {
+            "schema_version": "qf-gov-profit-observer-v1",
+            "observer_version": "test-v1", "environment": "REPLAY",
+            "symbol": "WINFUT", "chart": "RENKO8R", "session": "2026-09-30",
+            "brick_seq": 1, "event_timestamp_brt": "2026-09-30T09:00:00-03:00",
+            "received_at_utc": "2026-09-30T12:00:00.100+00:00",
+            "open": 100, "high": 108, "low": 96, "close": 104,
+            "volume": 1000, "aggression": 50,
+            "market_provenance": "independent", "book_provenance": "unknown",
+            "bid": None, "ask": None,
+        }
+        raw.update(changes)
+        return raw
     def model(self):
         model = CentroidRegimeClassifier()
         model.fit([(feature(2, .8), Regime.LIQUID_DIRECTIONAL),
@@ -199,6 +214,47 @@ class ProjectTests(unittest.TestCase):
             path.write_text(tampered + "\n" + lines[1] + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
                 AuditLog(path)
+
+    def test_profit_bridge_is_shadow_only_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            first = bridge.ingest(self.observer_event())
+            duplicate = bridge.ingest(self.observer_event())
+            self.assertEqual("hold", first.effective_action)
+            self.assertEqual("duplicate", duplicate.status)
+
+    def test_profit_bridge_changed_reevaluation_is_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            bridge.ingest(self.observer_event())
+            revised = bridge.ingest(self.observer_event(close=105))
+            self.assertEqual("revision", revised.status)
+            self.assertEqual(1, revised.revision)
+
+    def test_profit_bridge_rejects_real_and_naive_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            real = bridge.ingest(self.observer_event(environment="REAL"))
+            naive = bridge.ingest(self.observer_event(
+                event_timestamp_brt="2026-09-30T09:00:00"))
+            self.assertEqual("environment_forbidden", real.reason)
+            self.assertEqual("timezone_required", naive.reason)
+
+    def test_reconstructed_market_never_enables_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            result = bridge.ingest(self.observer_event(
+                market_provenance="replay_reconstructed", bid=100, ask=105,
+                book_provenance="replay_reconstructed"))
+            self.assertEqual("shadow_only", result.status)
+            self.assertEqual("hold", result.effective_action)
+
+    def test_profit_bridge_counts_gap_without_inventing_bricks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ProfitObserverBridge(Path(tmp) / "bridge.jsonl")
+            bridge.ingest(self.observer_event(brick_seq=1))
+            bridge.ingest(self.observer_event(brick_seq=4))
+            self.assertEqual(2, bridge.coverage_report()["2026-09-30"]["brick_gap"])
 
 
 if __name__ == "__main__":
