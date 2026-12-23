@@ -60,10 +60,17 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
         metric["calls"] += 1
         metric["by_status"][status] = metric["by_status"].get(status, 0) + 1
         if reason:
-            metric["by_reason"][reason] = metric["by_reason"].get(reason, 0) + 1
+            category = str(reason).split(":", 1)[0]
+            metric["by_reason"][category] = \
+                metric["by_reason"].get(category, 0) + 1
         key = str(cutoff)
-        metric["cutoff_attempts"][key] = metric["cutoff_attempts"].get(key, 0) + 1
-        event = {"cutoff_msc": cutoff, "attempt": metric["cutoff_attempts"][key],
+        attempts = metric["cutoff_attempts"]
+        if key not in attempts and len(attempts) >= 64:
+            del attempts[next(iter(attempts))]
+            metric["cutoff_attempts_evicted"] = \
+                metric.get("cutoff_attempts_evicted", 0) + 1
+        attempts[key] = attempts.get(key, 0) + 1
+        event = {"cutoff_msc": cutoff, "attempt": attempts[key],
                  "started_msc": int(started * 1000),
                  "completed_msc": int(completed * 1000),
                  "duration_ms": (completed-started)*1000,
@@ -72,6 +79,19 @@ def install_feed_gate(runner, *, model_dependencies, snapshot,
         metric["latest"] = event
         metric["recent"].append(event)
         del metric["recent"][:-100]
+        if reason:
+            journal = getattr(runner, "journal", None)
+            if journal is not None and hasattr(journal, "append"):
+                journal.append({
+                    "type": "precheck_diagnostic",
+                    "cutoff_msc": cutoff,
+                    "status": status,
+                    "reason": category,
+                    "detail": str(reason)[:4096],
+                    "duration_ms": event["duration_ms"],
+                    "before_target": event["before_target"],
+                })
+
 
     def checked():
         nonlocal supervisor, prior_segment
