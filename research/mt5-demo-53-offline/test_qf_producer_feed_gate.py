@@ -7,6 +7,27 @@ from qf_mt5_calibration_shadow import Mt5ShadowRunner, _fixture_model, shadow_in
 from qf_producer_feed_gate import CoverageSnapshot, install_feed_gate
 
 class ProducerGateTest(unittest.TestCase):
+    def test_precheck_maps_are_bounded_and_reasons_categorized(self):
+        now = [33310.1]
+        runner = SimpleNamespace(
+            prospective=True, models={}, mini='WDO', full='DOL',
+            _closed_bin_records=lambda: [], clock=lambda: now[0],
+            connection_segment=1)
+        def blocked(cutoff, decision):
+            return CoverageSnapshot(
+                GlobalHealth(connection_ok=False),
+                evidence_status='blocked',
+                evidence_reason=f'buffer_mismatch:cutoff={cutoff}')
+        blocked.supports_preclosure = True
+        install_feed_gate(runner, model_dependencies={}, snapshot=blocked)
+        for i in range(100):
+            now[0] = 33310.1 + i * 10
+            runner._closed_bin_records()
+        metric = runner.funnel['precheck']
+        self.assertLessEqual(len(metric['cutoff_attempts']), 64)
+        self.assertGreater(metric['cutoff_attempts_evicted'], 0)
+        self.assertEqual(['buffer_mismatch'], list(metric['by_reason']))
+
     def run_fixture(self, *, flags=GlobalHealth(), p='good', stamp=33310500,
                     now=33310.5, late=False):
         manifest = _fixture_model("qf008-rf-classifier-v1", "paired_original")
