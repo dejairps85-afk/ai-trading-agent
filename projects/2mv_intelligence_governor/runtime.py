@@ -27,6 +27,26 @@ class AuditLog:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.previous = "0" * 64
+        if self.path.exists():
+            self._resume_verified()
+
+    def _resume_verified(self) -> None:
+        previous = "0" * 64
+        with self.path.open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                try:
+                    record = json.loads(line)
+                    digest = record.pop("sha256")
+                except (json.JSONDecodeError, KeyError) as exc:
+                    raise ValueError(f"invalid audit record at line {line_number}") from exc
+                if record.get("previous") != previous:
+                    raise ValueError(f"broken audit chain at line {line_number}")
+                encoded = json.dumps(record, sort_keys=True, separators=(",", ":"))
+                expected = hashlib.sha256(encoded.encode()).hexdigest()
+                if digest != expected:
+                    raise ValueError(f"audit hash mismatch at line {line_number}")
+                previous = digest
+        self.previous = previous
 
     def append(self, payload: dict) -> str:
         record = {"previous": self.previous, **payload}
