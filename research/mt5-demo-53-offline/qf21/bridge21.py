@@ -18,7 +18,7 @@ class Pilot(IntegratedRunner):
         self.ready = independently_ready
         self.verify_demo = lambda: verify(api, login, terminal)
         connect_gate(producer, snapshot)
-        self.cursor = len(producer.journal.entries)
+        self.cursor = producer.journal.count
         super().__init__(api, login=login, terminal_data_path=terminal,
                          ledger=ledger, authorized_session=DAY, clock=clock,
                          armed=armed, clock_verified=False, poll_seconds=.1)
@@ -26,7 +26,8 @@ class Pilot(IntegratedRunner):
     def read_latest_signal(self, path, clock_verified=False):
         # Use the same immutable snapshot for validation and dispatch.
         rows = self._read_entries(path)
-        require(rows == self.producer.journal.entries and rows[-1].get("entry_hash"),
+        require(len(rows) == self.producer.journal.count
+                and rows[-1].get("entry_hash") == self.producer.journal.last_hash,
                 "journal_mismatch")
         h = rows[0]
         require(h["session_date"] == DAY and h["mini"] == MINI and h["full"] == FULL
@@ -63,8 +64,8 @@ class Pilot(IntegratedRunner):
         state = self._state()
         if state and state[1] not in WAITING_PHASES:
             return self.run_once(self.producer.journal.path)
-        if not any(r["type"] in ("prediction","abstention")
-                   for r in self.producer.journal.entries[self.cursor:]):
-            self.cursor = len(self.producer.journal.entries)
+        recent = self.producer.journal.read_from(self.cursor)
+        if not any(r["type"] in ("prediction","abstention") for r in recent):
+            self.cursor = self.producer.journal.count
             return "no_new_bin"
         return self.run_once(self.producer.journal.path)
