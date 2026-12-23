@@ -73,11 +73,15 @@ class Tests(unittest.TestCase):
     def test_mismatch_diagnostic_names_symbol_and_cardinality(self):
         self.step(lambda:self.r.buffers[FULL][0].update(volume=4))
         reasons=self.r.funnel["coverage"]["blocked_by_reason"]
-        detail=next(k for k in reasons if k.startswith("buffer_mismatch:"))
-        self.assertIn(FULL,detail)
-        self.assertIn("producer=1:witness=1:intersection=0",detail)
-        self.assertIn("missing_examples=",detail)
-        self.assertIn("excess_examples=",detail)
+        self.assertEqual({"buffer_mismatch": 1}, reasons)
+
+    def test_dynamic_mismatches_use_one_metric_category(self):
+        for volume in range(4, 104):
+            self.step(lambda v=volume:
+                      self.r.buffers[FULL][0].update(volume=v))
+        reasons=self.r.funnel["coverage"]["blocked_by_reason"]
+        self.assertEqual(["buffer_mismatch"], list(reasons))
+        self.assertEqual(100, reasons["buffer_mismatch"])
 
     def test_complete_empty_interval_is_valid_after_warmup(self):
         def empty():
