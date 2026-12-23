@@ -1019,8 +1019,12 @@ class Mt5ShadowRunner:
                                        "acks": 0, "outcome_entries": 0,
                                        "heartbeat_entries": 0},
             "last_build_quality": None,
-            "session_window": session_window(session_date,
-                                             shift_seconds)}
+            # Operational wall-clock window is always real B3 time.  The
+            # provider query window may be shifted by the declared feed-label
+            # hypothesis and must never be used as a process stop deadline.
+            "session_window": session_window(session_date, 0),
+            "provider_query_window": session_window(session_date,
+                                                    shift_seconds)}
         self.polls = 0
         self.pending_outcomes = {}
         for name, (manifest, pin) in models.items():
@@ -1539,7 +1543,9 @@ class Mt5ShadowRunner:
                 "journal": dict(self.funnel["journal"]),
                 "last_build_quality":
                     self.funnel["last_build_quality"],
-                "session_window": self.funnel["session_window"]}
+                "session_window": self.funnel["session_window"],
+                "provider_query_window":
+                    self.funnel["provider_query_window"]}
         if "coverage" in self.funnel:
             coverage = self.funnel["coverage"]
             snap["coverage"] = dict(
