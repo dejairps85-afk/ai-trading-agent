@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -70,6 +70,8 @@ def compare(samples: Iterable[Sample], trades: Iterable[Trade],
     sample_index = 0
     latest: Sample | None = None
     for trade in original:
+        if trade.entry_timestamp.tzinfo is None or trade.exit_timestamp.tzinfo is None:
+            raise ValueError("trade timestamps require timezone")
         while (sample_index < len(ordered_samples)
                and ordered_samples[sample_index].timestamp <= trade.entry_timestamp):
             latest = ordered_samples[sample_index]
@@ -77,8 +79,14 @@ def compare(samples: Iterable[Sample], trades: Iterable[Trade],
         if latest is None or latest.session != trade.session:
             unmatched += 1
             continue
+        if latest.timestamp.tzinfo is None or latest.timestamp > trade.entry_timestamp:
+            blocked += 1
+            continue
+        elapsed_ms = (trade.entry_timestamp - latest.timestamp).total_seconds() * 1000
+        effective = replace(latest.features,
+                            data_age_ms=latest.features.data_age_ms + elapsed_ms)
         prediction = model.predict(latest.features)
-        decision = policy.decide(latest.features, prediction, account_mode="SIMULATOR")
+        decision = policy.decide(effective, prediction, account_mode="SIMULATOR")
         if decision.action is Action.ALLOW:
             governed.append(trade.net_pnl)
             allowed += 1
