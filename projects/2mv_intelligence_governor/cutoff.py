@@ -61,6 +61,11 @@ def learn_cutoff(points: Iterable[EquityPoint], candidate_minutes: Iterable[int]
 
 def evaluate_cutoff(policy: CutoffPolicy, points: Iterable[EquityPoint]) -> CutoffResult:
     grouped = _sessions(points)
+    overlap = set(grouped) & set(policy.training_sessions)
+    if overlap:
+        raise ValueError(f"train/test session overlap: {sorted(overlap)}")
+    if grouped and min(grouped) <= max(policy.training_sessions):
+        raise ValueError("test sessions must be strictly posterior to training")
     original = protected = 0.0
     triggered = excluded = 0
     for values in grouped.values():
