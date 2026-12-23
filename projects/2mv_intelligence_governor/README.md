@@ -1,47 +1,41 @@
 # 2MV Intelligence Governor
 
-Projeto isolado para supervisionar o robô **2MV 8R**, sem alterar seu código original.
+Supervisor inteligente separado do 2MV 8R. O robô original não é alterado.
 
-## Objetivo
+## Pipeline
 
-Classificar o regime do WIN e decidir, dentro de limites pré-validados, se o 2MV 8R deve:
+1. `dataset.py`: lê CSV cronológico e cria somente variáveis disponíveis no instante da decisão.
+2. `labels.py`: usa o deslocamento posterior apenas como rótulo de treino.
+3. `governor.py`: treina um baseline explicável e aplica política de risco.
+4. `walkforward.py`: treina em sessões anteriores e testa na sessão seguinte.
+5. `runtime.py`: roda em `SHADOW` ou `SIMULATOR`, com auditoria encadeada por SHA-256.
 
-- operar normalmente;
-- bloquear novas entradas;
-- proteger lucro após horário/regime adverso;
-- encerrar somente uma posição de Simulador;
-- permanecer suspenso por dados insuficientes.
+## Estados e ações
 
-A primeira versão é treinável e auditável. Ela **não altera parâmetros livremente durante o pregão**.
+Regimes: direcional líquido, líquido brigado, lateral lento, estressado e desconhecido.
 
-## Estados
+Ações limitadas: liberar, bloquear novas entradas, proteger lucro, zerar apenas no Simulador ou aguardar. O supervisor nunca aumenta contratos nem amplia stop.
 
-- `LIQUID_DIRECTIONAL`: liquidez e deslocamento adequados.
-- `LIQUID_CHOPPY`: volume presente, mas pouco deslocamento/alta devolução.
-- `SLOW_SIDEWAYS`: baixa liquidez e lateralidade.
-- `STRESSED`: spread, volatilidade ou dados anormais.
-- `UNKNOWN`: evidência insuficiente.
+## Formato mínimo do CSV
 
-## Variáveis iniciais
+Colunas obrigatórias: `timestamp,close,volume,spread_ticks`.
 
-Volume/agressão, spread, ATR, volatilidade realizada, eficiência do movimento, velocidade, horário, operações, resultado, pico, devolução e sequência de perdas.
+Opcionais recomendadas: `high,low,aggression,pnl_reais,peak_pnl_reais,consecutive_losses,data_age_ms,session`.
+
+Os timestamps precisam ser estritamente crescentes. Sessões são separadas por `session` ou pela data do timestamp.
 
 ## Segurança
 
-- `account_mode=SIMULATOR` é obrigatório para qualquer interferência.
-- Conta real é negada por código nesta fase.
-- Falta/atraso de dados resulta em veto.
-- A IA não pode aumentar contratos, ampliar stop ou reativar após trava diária.
-- Toda decisão inclui motivo, confiança, versão do modelo e snapshot das entradas.
+- A execução aceita apenas `account_mode=SIMULATOR`.
+- `SHADOW` nunca interfere: registra recomendação, mas a ação efetiva é `hold`.
+- Dados atrasados, baixa confiança, trava diária ou regime desconhecido bloqueiam novas entradas.
+- Conta real exige outro ciclo de engenharia, evidência fora da amostra e autorização explícita futura; não há caminho real nesta versão.
 
-## Validação
+## Testes
 
-1. Extrair os replays já conciliados do 8R.
-2. Rotular regimes sem usar informação futura.
-3. Treinar em janela passada.
-4. Validar nos pregões seguintes (walk-forward).
-5. Rodar em shadow sem interferência.
-6. Liberar intervenção apenas no Simulador.
-7. Considerar conta real somente depois de validação fora da amostra, estabilidade e autorização expressa de Dejair.
+```bash
+cd projects/2mv_intelligence_governor
+python -m unittest -v
+```
 
-NOCA poderá ser avaliado futuramente apenas como camada operacional/observacional, nunca como classificador financeiro.
+O classificador de centróides é o baseline auditável. Modelos mais complexos só poderão substituí-lo se melhorarem a validação walk-forward sem piorar drawdown, cobertura e estabilidade.
